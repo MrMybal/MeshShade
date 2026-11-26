@@ -1,0 +1,46 @@
+{
+  "$schema": "https://raw.githubusercontent.com/MrMybal/CyInstaller/main/schema/cyinstaller.schema.json",
+  "schema_version": 1,
+  "app": {
+    "id": "mrmybal.meshshade",
+    "name": "MeshShade",
+    "publisher": "CyberAlien",
+    "description": {
+      "en": "3D modeling, sculpting, CAD and Vulkan rendering.",
+      "fr": "Modélisation 3D, sculpture, CAO et rendu Vulkan."
+    },
+    "icon": "assets/meshshade.ico",
+    "license": "assets/LICENSE"
+  },
+  "source": { "github": "MrMybal/MeshShade" },
+  "platforms": {
+    "windows": { "archs": ["x64"], "main_executable": "MeshShade.exe" }
+  },
+  "install": {
+    "scopes": ["user"],
+    "default_scope": "user",
+    "default_dir": { "user": "{programs}/MeshShade" },
+    "allow_custom_dir": true
+  },
+  "paths": {
+    "config": "{localappdata}/MeshShade",
+    "data": "{localappdata}/MeshShade/data",
+    "cache": "{localappdata}/MeshShade/cache",
+    "logs": "{localappdata}/MeshShade/logs"
+  },
+  "files": { "mutable": [] },
+  "integration": {
+    "shortcuts": [
+      { "location": "start_menu", "name": "{app.name}", "target": "{install_dir}/MeshShade.exe" }
+    ]
+  },
+  "processes": { "close_strategy": "graceful", "graceful_timeout_s": 30 },
+  "update": {
+    "channels": ["stable"],
+    "check_interval_hours": 24,
+    "confirm_startup": true
+  },
+  "signing": {
+    "publisher_key": "ed25519:n9D2cJoiXI8p//4OFwlUZN88B7cwAbLVWWYZZzpx9oY="
+  }
+}

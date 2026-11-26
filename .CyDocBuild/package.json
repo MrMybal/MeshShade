@@ -1,0 +1,8 @@
+{
+  "name": "meshshade-documentation",
+  "version": "0.10.1",
+  "private": true,
+  "engines": { "node": ">=22" },
+  "scripts": { "build": "cydoc build cydoc.config.json", "check": "cydoc check cydoc.config.json" },
+  "devDependencies": { "cydoc": "file:vendor/cydoc-0.1.0.tgz" }
+}

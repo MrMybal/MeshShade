@@ -1,0 +1,274 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+#include "meshshade/rig.hpp"
+
+#include <glm/gtc/matrix_transform.hpp>
+#include <glm/gtc/matrix_inverse.hpp>
+#include <algorithm>
+#include <cmath>
+#include <limits>
+#include <numeric>
+#include <stdexcept>
+#include <unordered_map>
+
+namespace meshshade {
+namespace {
+using glm::vec3;
+using glm::mat4;
+
+mat4 pose_matrix(const ObjectPose& pose) {
+    return glm::translate(mat4(1), pose.position) * glm::mat4_cast(object_orientation(pose.rotation)) *
+           glm::scale(mat4(1), pose.scale);
+}
+
+float segment_distance(vec3 point, const Bone& bone) {
+    const auto segment = bone.tail - bone.head;
+    const auto along = std::clamp(glm::dot(point - bone.head, segment) / glm::dot(segment, segment), .04f, .96f);
+    const auto displacement = point - (bone.head + along * segment);
+    return glm::dot(displacement, displacement);
+}
+}
+
+glm::mat4 bone_rest(const Bone& bone) {
+    const auto direction = glm::normalize(bone.tail - bone.head);
+    const vec3 up = std::abs(direction.z) < .95f ? vec3(0, 0, 1) : vec3(1, 0, 0);
+    const auto right = glm::normalize(glm::cross(direction, up));
+    const auto roll = glm::angleAxis(glm::radians(bone.roll), direction);
+    return mat4(glm::vec4(roll * right, 0), glm::vec4(direction, 0),
+                glm::vec4(roll * glm::cross(right, direction), 0), glm::vec4(bone.head, 1));
+}
+
+std::vector<JointTransform> evaluate_rig(const Rig& rig, int frame) {
+    std::vector<JointTransform> out(rig.bones.size());
+    std::vector<unsigned char> ready(rig.bones.size());
+    std::unordered_map<BoneId, std::size_t> slots;
+    for (std::size_t i = 0; i < rig.bones.size(); ++i) slots.emplace(rig.bones[i].id, i);
+    const auto evaluate = [&](const auto& self, std::size_t index) -> void {
+        if (ready[index]) return;
+        const auto& bone = rig.bones[index];
+        auto& result = out[index];
+        result.rest = bone_rest(bone);
+        result.pose = result.rest * pose_matrix(evaluate_track(bone.pose,
+            bone.keys ? std::span<const TransformKey>(*bone.keys) : std::span<const TransformKey>{}, frame));
+        if (bone.parent) {
+            const auto parent = slots.at(bone.parent);
+            self(self, parent);
+            result.pose = out[parent].pose * glm::affineInverse(out[parent].rest) * result.pose;
+        }
+        ready[index] = 1;
+    };
+    for (std::size_t i = 0; i < out.size(); ++i) evaluate(evaluate, i);
+    return out;
+}
+
+IkSolution solve_ik(Rig rig, BoneId tip, vec3 target, int frame, int links, int iterations, float tolerance) {
+    for (auto& joint : rig.bones) {
+        if (!joint.keys) continue;
+        joint.pose = evaluate_track(joint.pose, *joint.keys, frame);
+        joint.keys.reset();
+    }
+    std::vector<std::size_t> chain;
+    while (tip && static_cast<int>(chain.size()) < links) {
+        const auto joint = std::ranges::find(rig.bones, tip, &Bone::id);
+        if (joint == rig.bones.end()) throw std::invalid_argument("Invalid IK chain");
+        chain.push_back(static_cast<std::size_t>(joint - rig.bones.begin()));
+        tip = joint->parent;
+    }
+    if (chain.empty()) throw std::invalid_argument("IK requires a tip bone");
+    const auto end = chain.front();
+    const auto length = glm::length(rig.bones[end].tail - rig.bones[end].head);
+    auto matrices = evaluate_rig(rig, 0);
+    auto point = vec3(matrices[end].pose * glm::vec4(0, length, 0, 1));
+    for (int step = 0; step < iterations && glm::length(point - target) > tolerance; ++step) {
+        bool moved = false;
+        for (const auto index : chain) {
+            auto& joint = rig.bones[index];
+            const auto origin = matrices[index].pose * glm::affineInverse(pose_matrix(joint.pose));
+            const auto to_joint = glm::affineInverse(origin);
+            const auto from = vec3(to_joint * glm::vec4(point, 1)) - joint.pose.position;
+            const auto to = vec3(to_joint * glm::vec4(target, 1)) - joint.pose.position;
+            if (glm::dot(from, from) < 1e-12f || glm::dot(to, to) < 1e-12f) continue;
+            const auto a = glm::normalize(from), b = glm::normalize(to);
+            const auto alignment = std::clamp(glm::dot(a, b), -1.f, 1.f);
+            auto axis = glm::cross(a, b);
+            const auto sine = glm::length(axis);
+            if (sine < 1e-7f) {
+                if (alignment > 0) continue;
+                const auto up = std::abs(a.z) < .95f ? vec3(0, 0, 1) : vec3(1, 0, 0);
+                axis = glm::cross(a, up);
+            }
+            const auto delta = glm::angleAxis(std::atan2(sine, alignment), glm::normalize(axis));
+            joint.pose.rotation = glm::degrees(glm::eulerAngles(delta * object_orientation(joint.pose.rotation)));
+            matrices = evaluate_rig(rig, 0);
+            point = vec3(matrices[end].pose * glm::vec4(0, length, 0, 1));
+            moved = true;
+            if (glm::length(point - target) <= tolerance) break;
+        }
+        if (!moved) break;
+    }
+    IkSolution result;
+    result.tip = point;
+    result.error = glm::length(point - target);
+    for (const auto index : chain) result.poses.emplace_back(rig.bones[index].id, rig.bones[index].pose);
+    return result;
+}
+
+std::vector<SkinWeights> bind_skin(const Mesh& mesh, const Rig& rig, float falloff) {
+    std::vector<SkinWeights> result(mesh.vertices.size());
+    if (rig.bones.empty()) return result;
+    float length = 0;
+    for (const auto& bone : rig.bones) length += glm::length(bone.tail - bone.head);
+    const float smoothing = std::max(1e-8f, std::pow(length * .05f / static_cast<float>(rig.bones.size()), 2.f));
+    for (std::size_t vertex = 0; vertex < mesh.vertices.size(); ++vertex) {
+        auto& weights = result[vertex];
+        std::array<float, 4> distances;
+        distances.fill(std::numeric_limits<float>::infinity());
+        for (const auto& bone : rig.bones) {
+            const float distance = segment_distance(mesh.vertices[vertex].position, bone);
+            const auto farther = std::ranges::upper_bound(distances, distance);
+            if (farther == distances.end()) continue;
+            const auto slot = static_cast<std::size_t>(farther - distances.begin());
+            for (std::size_t i = 3; i > slot; --i) {
+                distances[i] = distances[i - 1];
+                weights[i] = weights[i - 1];
+            }
+            distances[slot] = distance;
+            weights[slot].bone = bone.id;
+        }
+        float sum = 0;
+        for (std::size_t i = 0; i < weights.size() && weights[i].bone; ++i) {
+            weights[i].weight = std::pow((distances[0] + smoothing) / (distances[i] + smoothing), falloff);
+            if (weights[i].weight < 1e-6f) weights[i] = {};
+            sum += weights[i].weight;
+        }
+        for (auto& weight : weights) weight.weight /= sum;
+    }
+    return result;
+}
+
+std::vector<SkinWeights> transfer_skin(const Mesh& before, const Mesh& after, std::span<const SkinWeights> skin) {
+    // Median-split indices allow remeshing and subdivision to retain the authored weights of the nearest rest vertex.
+    std::vector<std::uint32_t> order(before.vertices.size());
+    std::iota(order.begin(), order.end(), 0u);
+    const auto position = [&](std::uint32_t index) { return before.vertices[index].position; };
+    const auto build = [&](const auto& self, std::size_t begin, std::size_t end, int axis) -> void {
+        if (end - begin < 2) return;
+        const auto middle = begin + (end - begin) / 2;
+        std::nth_element(order.begin() + begin, order.begin() + middle, order.begin() + end,
+            [&](auto a, auto b) {
+                const auto first = position(a)[axis], second = position(b)[axis];
+                return first < second || (first == second && a < b);
+            });
+        self(self, begin, middle, (axis + 1) % 3);
+        self(self, middle + 1, end, (axis + 1) % 3);
+    };
+    build(build, 0, order.size(), 0);
+    std::vector<SkinWeights> result;
+    result.reserve(after.vertices.size());
+    for (const auto& vertex : after.vertices) {
+        std::uint32_t nearest = 0;
+        float best = std::numeric_limits<float>::infinity();
+        const auto search = [&](const auto& self, std::size_t begin, std::size_t end, int axis) -> void {
+            if (begin == end || best == 0) return;
+            const auto middle = begin + (end - begin) / 2;
+            const auto index = order[middle];
+            const auto delta = vertex.position - position(index);
+            const auto distance = glm::dot(delta, delta);
+            if (distance < best) { best = distance; nearest = index; }
+            const float split = delta[axis];
+            const auto next = (axis + 1) % 3;
+            if (split < 0) {
+                self(self, begin, middle, next);
+                if (split * split < best) self(self, middle + 1, end, next);
+            } else {
+                self(self, middle + 1, end, next);
+                if (split * split < best) self(self, begin, middle, next);
+            }
+        };
+        search(search, 0, order.size(), 0);
+        result.push_back(skin[nearest]);
+    }
+    return result;
+}
+
+std::shared_ptr<const Mesh> deform_skin(const Mesh& mesh, const Rig& rig, int frame) {
+    if (!rig.skin || rig.skin->size() != mesh.vertices.size()) return {};
+    const bool edited = std::ranges::any_of(rig.bones, [frame](const Bone& bone) {
+        return bone.pose != ObjectPose{} || (frame > 0 && bone.keys);
+    });
+    if (!edited) return {};
+    const auto joints = evaluate_rig(rig, frame);
+    struct PaletteEntry { mat4 transform; glm::mat3 normal; };
+    std::vector<PaletteEntry> palette;
+    std::unordered_map<BoneId, std::size_t> slots;
+    palette.reserve(joints.size());
+    for (std::size_t i = 0; i < joints.size(); ++i) {
+        const auto transform = joints[i].pose * glm::affineInverse(joints[i].rest);
+        slots.emplace(rig.bones[i].id, i);
+        palette.push_back({transform, glm::inverseTranspose(glm::mat3(transform))});
+    }
+    auto output = std::make_shared<Mesh>(mesh);
+    for (std::size_t i = 0; i < output->vertices.size(); ++i) {
+        const auto& source = mesh.vertices[i];
+        if (std::ranges::none_of((*rig.skin)[i], [](const Influence& item) { return item.weight > 0; })) continue;
+        const glm::vec4 point(source.position, 1);
+        vec3 position(0), normal(0);
+        for (const auto& influence : (*rig.skin)[i]) {
+            if (influence.weight <= 0) continue;
+            const auto& entry = palette[slots.at(influence.bone)];
+            position += vec3(entry.transform * point) * influence.weight;
+            normal += entry.normal * source.normal * influence.weight;
+        }
+        output->vertices[i].position = position;
+        output->vertices[i].normal = glm::dot(normal, normal) > 1e-12f ? glm::normalize(normal) : source.normal;
+    }
+    return output;
+}
+
+float skin_weight(const SkinWeights& vertex, BoneId bone) {
+    const auto found = std::ranges::find(vertex, bone, &Influence::bone);
+    return found == vertex.end() ? 0.f : found->weight;
+}
+
+void set_skin_weight(SkinWeights& vertex, BoneId bone, float target, BoneId fallback) {
+    auto selected = std::ranges::find(vertex, bone, &Influence::bone);
+    if (selected == vertex.end()) {
+        if (target == 0) return;
+        selected = std::ranges::min_element(vertex, {}, &Influence::weight);
+    }
+    float remainder = 0;
+    for (auto it = vertex.begin(); it != vertex.end(); ++it)
+        if (it != selected) remainder += it->weight;
+    if (remainder < 1e-8f) {
+        vertex = {{{bone, fallback ? target : 1.f}, {fallback, fallback ? 1.f - target : 0.f}}};
+    } else {
+        for (auto it = vertex.begin(); it != vertex.end(); ++it)
+            if (it != selected) it->weight = it->weight / remainder * (1.f - target);
+        *selected = {bone, target};
+    }
+    for (auto& influence : vertex) if (influence.weight == 0) influence.bone = 0;
+}
+
+bool paint_skin(const Mesh& mesh, std::vector<SkinWeights>& skin, BoneId bone, BoneId fallback,
+                std::span<const BrushDab> dabs, float radius, float strength) {
+    // A dab sequence is accumulated per vertex, yielding one consistent normalized edit.
+    const float radius2 = radius * radius;
+    bool changed = false;
+    for (std::size_t i = 0; i < mesh.vertices.size(); ++i) {
+        float amount = 0;
+        for (const auto& dab : dabs) {
+            const auto delta = mesh.vertices[i].position - dab.center;
+            const float influence = std::max(0.f, 1.f - glm::dot(delta, delta) / radius2);
+            amount += influence * influence * dab.pressure;
+        }
+        if (amount == 0) continue;
+        const auto before = skin_weight(skin[i], bone);
+        const auto target = std::clamp(before + strength * amount, 0.f, 1.f);
+        if (before == target) continue;
+        if (target < before && !fallback) continue;
+        set_skin_weight(skin[i], bone, target, fallback);
+        changed = true;
+    }
+    return changed;
+}
+
+} // namespace meshshade

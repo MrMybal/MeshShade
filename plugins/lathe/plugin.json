@@ -1,0 +1,21 @@
+{
+  "api": 1,
+  "id": "lathe",
+  "version": "1.0.0",
+  "description": "Create a closed turned vessel from a radial profile.",
+  "entry": "lathe.py",
+  "tools": [{
+    "name": "vessel",
+    "description": "Revolve a cup-shaped profile around the Z axis.",
+    "mode": "mesh",
+    "input": {
+      "type": "object",
+      "properties": {
+        "radius": {"type": "number", "minimum": 0.05, "maximum": 100},
+        "height": {"type": "number", "minimum": 0.05, "maximum": 100},
+        "segments": {"type": "integer", "minimum": 12, "maximum": 160}
+      },
+      "additionalProperties": false
+    }
+  }]
+}

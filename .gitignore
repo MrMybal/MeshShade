@@ -1,0 +1,14 @@
+/build*/
+/out/
+*.key
+*.pfx
+*.p12
+.env
+.env.*
+.CyDocBuild/node_modules/
+.CyDocBuild/.npm-cache/
+.CyDocBuild/internal/
+__pycache__/
+*.meshshade
+*.user
+imgui.ini

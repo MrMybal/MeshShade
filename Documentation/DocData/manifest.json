@@ -1,0 +1,524 @@
+{
+  "schemaVersion": 1,
+  "name": "MeshShade",
+  "logo": "assets/meshshade.png",
+  "version": "0.10.1",
+  "defaultLocale": "en",
+  "locales": [
+    {
+      "code": "en",
+      "label": "English"
+    },
+    {
+      "code": "fr",
+      "label": "Français"
+    }
+  ],
+  "aliases": {},
+  "pages": [
+    {
+      "id": "automation",
+      "title": "CLI, SDK and MCP",
+      "description": "Automate mesh creation and connect tooling to a document.",
+      "section": "MeshShade manual",
+      "parent": "overview",
+      "order": 6,
+      "revision": "1",
+      "locale": "en",
+      "html": "<h1 id=\"cli-sdk-and-mcp\">CLI, SDK and MCP<a class=\"heading-anchor\" href=\"#/en/automation/cli-sdk-and-mcp\" aria-label=\"Link to CLI, SDK and MCP\">#</a></h1><h2 id=\"cli\">CLI and SDK<a class=\"heading-anchor\" href=\"#/en/automation/cli\" aria-label=\"Link to CLI and SDK\">#</a></h2><div class=\"code-block\"><div class=\"code-toolbar\"><span>text</span><button type=\"button\" data-copy-code>Copy</button></div><pre><code class=\"language-text\"><span class=\"code-line\" id=\"L1\" data-line=\"1\">meshshade-cli describe</span><span class=\"code-line\" id=\"L2\" data-line=\"2\">meshshade-cli invoke scene.inspect</span><span class=\"code-line\" id=\"L3\" data-line=\"3\">meshshade-cli mcp</span></code></pre></div><p><code>describe</code> returns operation schemas. <code>invoke</code> runs one operation. <code>jsonl</code> keeps a document in memory across calls. In C++, link <code>MeshShade::SDK</code> and use <code>meshshade::Session::tools()</code>. To add a native operation, call <code>Session::register_extension(...)</code>.</p>\n<p>The Python client ships in <code>bin/resources/meshshade_sdk.py</code>.</p>\n<div class=\"code-block\"><div class=\"code-toolbar\"><span>python</span><button type=\"button\" data-copy-code>Copy</button></div><pre><code class=\"language-python\"><span class=\"code-line\" id=\"code-2-L1\" data-line=\"1\"><span class=\"token keyword\">from</span> meshshade_sdk <span class=\"token keyword\">import</span> Client</span><span class=\"code-line\" id=\"code-2-L2\" data-line=\"2\"> </span><span class=\"code-line\" id=\"code-2-L3\" data-line=\"3\"><span class=\"token keyword\">with</span> Client<span class=\"token punctuation\">(</span><span class=\"token string\">\"meshshade-cli.exe\"</span><span class=\"token punctuation\">)</span> <span class=\"token keyword\">as</span> app<span class=\"token punctuation\">:</span></span><span class=\"code-line\" id=\"code-2-L4\" data-line=\"4\">    mesh <span class=\"token operator\">=</span> app<span class=\"token punctuation\">.</span>invoke<span class=\"token punctuation\">(</span><span class=\"token string\">\"mesh.add\"</span><span class=\"token punctuation\">,</span> <span class=\"token builtin\">type</span><span class=\"token operator\">=</span><span class=\"token string\">\"box\"</span><span class=\"token punctuation\">,</span> name<span class=\"token operator\">=</span><span class=\"token string\">\"Example\"</span><span class=\"token punctuation\">)</span></span><span class=\"code-line\" id=\"code-2-L5\" data-line=\"5\">    <span class=\"token keyword\">print</span><span class=\"token punctuation\">(</span>mesh<span class=\"token punctuation\">[</span><span class=\"token string\">\"id\"</span><span class=\"token punctuation\">]</span><span class=\"token punctuation\">)</span></span></code></pre></div><p>The live Python SDK uses <code>Client(port=8765, token=...)</code>. The <code>/v1</code> endpoint requires <code>MESHSHADE_TOKEN</code>, a bearer credential with at least 32 characters.</p>\n<h2 id=\"mcp\">Local MCP<a class=\"heading-anchor\" href=\"#/en/automation/mcp\" aria-label=\"Link to Local MCP\">#</a></h2><p><code>meshshade-cli mcp</code> serves an independent document over stdio. To automate the open editor, run <code>meshshade --mcp-port 8765</code> and connect to <code>http://127.0.0.1:8765/mcp</code>. <code>/.well-known/cymcp</code> advertises the server and whether a token is required.</p>\n<table>\n<thead>\n<tr>\n<th>Profile</th>\n<th>Token on <code>/mcp</code></th>\n<th>Allowed tools</th>\n</tr>\n</thead>\n<tbody><tr>\n<td><code>free</code> (default)</td>\n<td>No</td>\n<td>All exposed tools</td>\n</tr>\n<tr>\n<td><code>local_controlled</code></td>\n<td>No</td>\n<td>Read-only tools</td>\n</tr>\n<tr>\n<td><code>token_only</code></td>\n<td>Yes</td>\n<td>All exposed tools</td>\n</tr>\n<tr>\n<td><code>protected</code></td>\n<td>Yes</td>\n<td>Read-only tools</td>\n</tr>\n</tbody></table>\n<p>Set <code>--mcp-profile PROFILE</code> or <code>MESHSHADE_MCP_PROFILE</code> for the current launch. The editor also reads a saved <code>access_profile</code> from <code>MeshShade/editor.json</code>. In Free, a local MCP client can create and change mesh geometry with the same exposed tools as the editor.</p>\n<h2 id=\"plugins\">Extensions and Ollama<a class=\"heading-anchor\" href=\"#/en/automation/plugins\" aria-label=\"Link to Extensions and Ollama\">#</a></h2><p>Python extensions live in <code>resources/plugins</code> or the directory selected by <code>MESHSHADE_PLUGINS</code>. Each declares its commands in <code>plugin.json</code> and runs in a separate process. Use <strong>Edit → Run Python extension</strong> to invoke a plugin. The bundled lathe plugin generates a vase.</p>\n<p><strong>Design assistant</strong> can ask a local Ollama model to propose a primitive assembly and validate it before applying it to the document. Use <code>MESHSHADE_OLLAMA_URL</code> and <code>MESHSHADE_OLLAMA_MODEL</code> to select the instance and model.</p>\n",
+      "text": "CLI, SDK and MCP # CLI and SDK # text Copy meshshade-cli describe meshshade-cli invoke scene.inspect meshshade-cli mcp describe returns operation schemas. invoke runs one operation. jsonl keeps a document in memory across calls. In C++, link MeshShade::SDK and use meshshade::Session::tools() . To add a native operation, call Session::register_extension(...) . The Python client ships in bin/resources/meshshade_sdk.py . python Copy from meshshade_sdk import Client with Client ( \"meshshade-cli.exe\" ) as app : mesh = app . invoke ( \"mesh.add\" , type = \"box\" , name = \"Example\" ) print ( mesh [ \"id\" ] ) The live Python SDK uses Client(port=8765, token=...) . The /v1 endpoint requires MESHSHADE_TOKEN , a bearer credential with at least 32 characters. Local MCP # meshshade-cli mcp serves an independent document over stdio. To automate the open editor, run meshshade --mcp-port 8765 and connect to http://127.0.0.1:8765/mcp . /.well-known/cymcp advertises the server and whether a token is required. Profile Token on /mcp Allowed tools free (default) No All exposed tools local_controlled No Read-only tools token_only Yes All exposed tools protected Yes Read-only tools Set --mcp-profile PROFILE or MESHSHADE_MCP_PROFILE for the current launch. The editor also reads a saved access_profile from MeshShade/editor.json . In Free, a local MCP client can create and change mesh geometry with the same exposed tools as the editor. Extensions and Ollama # Python extensions live in resources/plugins or the directory selected by MESHSHADE_PLUGINS . Each declares its commands in plugin.json and runs in a separate process. Use Edit → Run Python extension to invoke a plugin. The bundled lathe plugin generates a vase. Design assistant can ask a local Ollama model to propose a primitive assembly and validate it before applying it to the document. Use MESHSHADE_OLLAMA_URL and MESHSHADE_OLLAMA_MODEL to select the instance and model. meshshade-cli describe meshshade-cli invoke scene.inspect meshshade-cli mcp from meshshade_sdk import Client with Client(\"meshshade-cli.exe\") as app: mesh = app.invoke(\"mesh.add\", type=\"box\", name=\"Example\") print(mesh[\"id\"])",
+      "headings": [
+        {
+          "id": "cli-sdk-and-mcp",
+          "text": "CLI, SDK and MCP",
+          "level": 1
+        },
+        {
+          "id": "cli",
+          "text": "CLI and SDK",
+          "level": 2
+        },
+        {
+          "id": "mcp",
+          "text": "Local MCP",
+          "level": 2
+        },
+        {
+          "id": "plugins",
+          "text": "Extensions and Ollama",
+          "level": 2
+        }
+      ],
+      "anchors": [
+        "L1",
+        "L2",
+        "L3",
+        "code-2-L1",
+        "code-2-L2",
+        "code-2-L3",
+        "code-2-L4",
+        "code-2-L5"
+      ],
+      "languages": [
+        "text",
+        "python"
+      ],
+      "code": "meshshade-cli describe\nmeshshade-cli invoke scene.inspect\nmeshshade-cli mcp\nfrom meshshade_sdk import Client\n\nwith Client(\"meshshade-cli.exe\") as app:\n    mesh = app.invoke(\"mesh.add\", type=\"box\", name=\"Example\")\n    print(mesh[\"id\"])",
+      "assets": [],
+      "links": [],
+      "kind": "guide"
+    },
+    {
+      "id": "engineering",
+      "title": "CAD, architecture and nodes",
+      "description": "Build exact solids, model a building and generate geometry from graphs.",
+      "section": "MeshShade manual",
+      "parent": "overview",
+      "order": 4,
+      "revision": "1",
+      "locale": "en",
+      "html": "<h1 id=\"cad-architecture-and-nodes\">CAD, architecture and nodes<a class=\"heading-anchor\" href=\"#/en/engineering/cad-architecture-and-nodes\" aria-label=\"Link to CAD, architecture and nodes\">#</a></h1><h2 id=\"cad\">CAD solids<a class=\"heading-anchor\" href=\"#/en/engineering/cad\" aria-label=\"Link to CAD solids\">#</a></h2><p>In <strong>CAD</strong>, open <strong>Sketch editor</strong> to define a profile, construction points and circular holes. Shift-click points in constraint order, then use <strong>Solve preview</strong> to see the solution and its remaining degrees of freedom. Choose <strong>Use profile</strong>, then <strong>Create solid</strong> or <strong>Update solid</strong>. Use STEP to exchange the exact Open CASCADE B-rep. <strong>Constrained plate</strong> is an editable example.</p>\n<p>The SDK command <code>cad.sketch_solve</code> returns solved coordinates, residual and degrees of freedom. Use the same sketch with <code>cad.set</code> and a <code>sketch_extrude</code> recipe to create the solid. Enable <code>require_fully_constrained</code> to require zero remaining degrees of freedom.</p>\n<h2 id=\"architecture\">Architecture<a class=\"heading-anchor\" href=\"#/en/engineering/architecture\" aria-label=\"Link to Architecture\">#</a></h2><p>Open <strong>Workshop</strong> to edit walls, slabs, beams or columns on named storeys. <strong>Room shell</strong> creates a floor and four walls. Select an X- or Y-oriented wall and add a rectangular door or window opening. Use IFC4 to exchange the building and openings. <strong>File → Export → Dimensioned plan</strong> writes a dimensioned SVG. Editable parameters on reimport use MeshShade&#39;s authoring properties.</p>\n<h2 id=\"nodes\">Geometry nodes<a class=\"heading-anchor\" href=\"#/en/engineering/nodes\" aria-label=\"Link to Geometry nodes\">#</a></h2><p>Build graphs from primitives, transforms, arrays, surface scattering, deformation, mirror, weld and subdivision. Select a node to edit its parameters in the inspector. <strong>Fit nodes</strong> frames the graph and <strong>Arrange nodes</strong> reorganizes its editors. Parameters, links and layout are saved in the document. Use <strong>Bake to mesh</strong> to sculpt or animate an evaluated solid or graph result. <code>graph.describe</code> lists operators and <code>graph.evaluate</code> inspects geometry at a node.</p>\n",
+      "text": "CAD, architecture and nodes # CAD solids # In CAD , open Sketch editor to define a profile, construction points and circular holes. Shift-click points in constraint order, then use Solve preview to see the solution and its remaining degrees of freedom. Choose Use profile , then Create solid or Update solid . Use STEP to exchange the exact Open CASCADE B-rep. Constrained plate is an editable example. The SDK command cad.sketch_solve returns solved coordinates, residual and degrees of freedom. Use the same sketch with cad.set and a sketch_extrude recipe to create the solid. Enable require_fully_constrained to require zero remaining degrees of freedom. Architecture # Open Workshop to edit walls, slabs, beams or columns on named storeys. Room shell creates a floor and four walls. Select an X- or Y-oriented wall and add a rectangular door or window opening. Use IFC4 to exchange the building and openings. File → Export → Dimensioned plan writes a dimensioned SVG. Editable parameters on reimport use MeshShade's authoring properties. Geometry nodes # Build graphs from primitives, transforms, arrays, surface scattering, deformation, mirror, weld and subdivision. Select a node to edit its parameters in the inspector. Fit nodes frames the graph and Arrange nodes reorganizes its editors. Parameters, links and layout are saved in the document. Use Bake to mesh to sculpt or animate an evaluated solid or graph result. graph.describe lists operators and graph.evaluate inspects geometry at a node.",
+      "headings": [
+        {
+          "id": "cad-architecture-and-nodes",
+          "text": "CAD, architecture and nodes",
+          "level": 1
+        },
+        {
+          "id": "cad",
+          "text": "CAD solids",
+          "level": 2
+        },
+        {
+          "id": "architecture",
+          "text": "Architecture",
+          "level": 2
+        },
+        {
+          "id": "nodes",
+          "text": "Geometry nodes",
+          "level": 2
+        }
+      ],
+      "anchors": [],
+      "languages": [],
+      "code": "",
+      "assets": [],
+      "links": [],
+      "kind": "guide"
+    },
+    {
+      "id": "install",
+      "title": "Install and update",
+      "description": "Install MeshShade on Windows, update it and keep your projects.",
+      "section": "MeshShade manual",
+      "parent": "overview",
+      "order": 2,
+      "revision": "1",
+      "locale": "en",
+      "html": "<h1 id=\"install-and-update\">Install and update<a class=\"heading-anchor\" href=\"#/en/install/install-and-update\" aria-label=\"Link to Install and update\">#</a></h1><h2 id=\"windows\">Windows x64<a class=\"heading-anchor\" href=\"#/en/install/windows\" aria-label=\"Link to Windows x64\">#</a></h2><p>Use the CyInstaller offline setup with a Vulkan 1.1-capable driver. The setup installs for the current user, normally in <code>%LOCALAPPDATA%\\Programs\\MeshShade</code>. Choose an empty folder for the initial installation. For a portable build, extract the complete archive and open <strong>MeshShade.exe</strong> at its root. Keep <code>bin/resources</code> and the examples beside the program.</p>\n<p>Blender-dependent tools launch a separate Blender process. Install Blender separately and set <code>MESHSHADE_BLENDER</code> to its executable if discovery misses it. The Windows package includes the Python runtime and engineering libraries used for STEP and IFC.</p>\n<h2 id=\"update\">Update and recover<a class=\"heading-anchor\" href=\"#/en/install/update\" aria-label=\"Link to Update and recover\">#</a></h2><p>In a managed installation, choose <strong>File → Check for updates…</strong>. If a release is available, <strong>Open CyInstaller</strong> opens its notes and installation choices. Save open work when MeshShade asks to close. CyInstaller verifies the package, installs it and relaunches the editor. If an update repeatedly fails to start without confirmation, CyInstaller offers the previous version when available.</p>\n<p>Preferences, recent files and the MCP profile are stored in <code>%LOCALAPPDATA%\\MeshShade</code>. Projects stay in the locations you chose when saving them. Run the setup again to repair an installation whose updater files are missing. Linux and macOS do not have tested setup packages for this version.</p>\n",
+      "text": "Install and update # Windows x64 # Use the CyInstaller offline setup with a Vulkan 1.1-capable driver. The setup installs for the current user, normally in %LOCALAPPDATA%\\Programs\\MeshShade . Choose an empty folder for the initial installation. For a portable build, extract the complete archive and open MeshShade.exe at its root. Keep bin/resources and the examples beside the program. Blender-dependent tools launch a separate Blender process. Install Blender separately and set MESHSHADE_BLENDER to its executable if discovery misses it. The Windows package includes the Python runtime and engineering libraries used for STEP and IFC. Update and recover # In a managed installation, choose File → Check for updates… . If a release is available, Open CyInstaller opens its notes and installation choices. Save open work when MeshShade asks to close. CyInstaller verifies the package, installs it and relaunches the editor. If an update repeatedly fails to start without confirmation, CyInstaller offers the previous version when available. Preferences, recent files and the MCP profile are stored in %LOCALAPPDATA%\\MeshShade . Projects stay in the locations you chose when saving them. Run the setup again to repair an installation whose updater files are missing. Linux and macOS do not have tested setup packages for this version.",
+      "headings": [
+        {
+          "id": "install-and-update",
+          "text": "Install and update",
+          "level": 1
+        },
+        {
+          "id": "windows",
+          "text": "Windows x64",
+          "level": 2
+        },
+        {
+          "id": "update",
+          "text": "Update and recover",
+          "level": 2
+        }
+      ],
+      "anchors": [],
+      "languages": [],
+      "code": "",
+      "assets": [],
+      "links": [],
+      "kind": "guide"
+    },
+    {
+      "id": "materials",
+      "title": "Paint, simulate and render",
+      "description": "Work with PBR layers and maps, physics caches and Vulkan rendering.",
+      "section": "MeshShade manual",
+      "parent": "overview",
+      "order": 5,
+      "revision": "1",
+      "locale": "en",
+      "html": "<h1 id=\"paint-simulate-and-render\">Paint, simulate and render<a class=\"heading-anchor\" href=\"#/en/materials/paint-simulate-and-render\" aria-label=\"Link to Paint, simulate and render\">#</a></h1><h2 id=\"paint\">PBR painting<a class=\"heading-anchor\" href=\"#/en/materials/paint\" aria-label=\"Link to PBR painting\">#</a></h2><p>Use <strong>Paint → 3D</strong>, <strong>Split</strong> or <strong>UV</strong>. Edit color, roughness, metalness, normals and other supported channels on the same surface. Layers offer masks, opacity and blending. Use <strong>Simulate spread</strong> for diffusion and runoff on the UV islands, <strong>Contact deposition</strong> to project a brush path, and <strong>Baked emitter contact</strong> to use a cached rigid-body trajectory. Painting uses 512 × 512 textures per material. Try <strong>Aster</strong> for layered painting or <strong>Enamel</strong> for painted normals.</p>\n<p>The <strong>Material</strong> tab imports Shaderixel presets and maps by a common filename prefix. <strong>Bake mesh maps</strong> uses Shaderixel&#39;s baker for occlusion, convexity, concavity and thickness. Keep the UVs in the 0–1 tile. Use the DirectX option when importing an ORM map with the corresponding normal orientation.</p>\n<h2 id=\"physics\">Physics<a class=\"heading-anchor\" href=\"#/en/materials/physics\" aria-label=\"Link to Physics\">#</a></h2><p>Assign collision, rigid-body, cloth, soft-body or particle settings in <strong>Physics</strong>, then select <strong>Bake simulation</strong>. For a liquid or gas, add a <strong>Fluid domain</strong> and at least one source of the same type. Use the timeline to inspect the baked cache. <strong>Rest pose</strong> displays the source geometry, while <strong>Apply current pose</strong> commits the selected frame as an undoable edit. Fluid bakes support up to 60 frames at a resolution of 16–48. Other bakes support up to 240 frames.</p>\n<h2 id=\"render\">Vulkan render<a class=\"heading-anchor\" href=\"#/en/materials/render\" aria-label=\"Link to Vulkan render\">#</a></h2><p>Use <strong>Path</strong> for progressive previews. MeshShade uses GPU ray queries when Vulkan supports them, with a Vulkan BVH backend available on other supported devices. Configure lights under <strong>Edit → Scene lighting</strong>. <strong>Render</strong> exports a PNG from the current camera. The render settings offer up to 4096 × 4096 pixels and 64 samples, with GPU denoising for path tracing.</p>\n",
+      "text": "Paint, simulate and render # PBR painting # Use Paint → 3D , Split or UV . Edit color, roughness, metalness, normals and other supported channels on the same surface. Layers offer masks, opacity and blending. Use Simulate spread for diffusion and runoff on the UV islands, Contact deposition to project a brush path, and Baked emitter contact to use a cached rigid-body trajectory. Painting uses 512 × 512 textures per material. Try Aster for layered painting or Enamel for painted normals. The Material tab imports Shaderixel presets and maps by a common filename prefix. Bake mesh maps uses Shaderixel's baker for occlusion, convexity, concavity and thickness. Keep the UVs in the 0–1 tile. Use the DirectX option when importing an ORM map with the corresponding normal orientation. Physics # Assign collision, rigid-body, cloth, soft-body or particle settings in Physics , then select Bake simulation . For a liquid or gas, add a Fluid domain and at least one source of the same type. Use the timeline to inspect the baked cache. Rest pose displays the source geometry, while Apply current pose commits the selected frame as an undoable edit. Fluid bakes support up to 60 frames at a resolution of 16–48. Other bakes support up to 240 frames. Vulkan render # Use Path for progressive previews. MeshShade uses GPU ray queries when Vulkan supports them, with a Vulkan BVH backend available on other supported devices. Configure lights under Edit → Scene lighting . Render exports a PNG from the current camera. The render settings offer up to 4096 × 4096 pixels and 64 samples, with GPU denoising for path tracing.",
+      "headings": [
+        {
+          "id": "paint-simulate-and-render",
+          "text": "Paint, simulate and render",
+          "level": 1
+        },
+        {
+          "id": "paint",
+          "text": "PBR painting",
+          "level": 2
+        },
+        {
+          "id": "physics",
+          "text": "Physics",
+          "level": 2
+        },
+        {
+          "id": "render",
+          "text": "Vulkan render",
+          "level": 2
+        }
+      ],
+      "anchors": [],
+      "languages": [],
+      "code": "",
+      "assets": [],
+      "links": [],
+      "kind": "guide"
+    },
+    {
+      "id": "modeling",
+      "title": "Model, sculpt and animate",
+      "description": "Edit mesh components, build retopology and animate objects or rigs.",
+      "section": "MeshShade manual",
+      "parent": "overview",
+      "order": 3,
+      "revision": "1",
+      "locale": "en",
+      "html": "<h1 id=\"model-sculpt-and-animate\">Model, sculpt and animate<a class=\"heading-anchor\" href=\"#/en/modeling/model-sculpt-and-animate\" aria-label=\"Link to Model, sculpt and animate\">#</a></h1><h2 id=\"mesh\">Mesh modeling<a class=\"heading-anchor\" href=\"#/en/modeling/mesh\" aria-label=\"Link to Mesh modeling\">#</a></h2><p>In <strong>Model</strong>, press <strong>Tab</strong> to switch between object and component modes, and <strong>1</strong>, <strong>2</strong> or <strong>3</strong> for vertices, edges or faces. Use <strong>Shift</strong> to extend selections and <strong>B</strong> for box selection. <strong>G</strong>, <strong>R</strong> and <strong>S</strong> select the transform gizmos. <strong>Shift</strong> enables snapping during the transform and <strong>Escape</strong> cancels it. <strong>Shift+D</strong> duplicates the object.</p>\n<p>Use <strong>Edge → Select loop</strong>, <strong>Select ring</strong> or <strong>Loop cut</strong> on connected quad strips. Use <strong>Bridge loops</strong> or <strong>Fill holes</strong> for open boundaries. Stack mirror, subdivision, shell and array operations in <strong>Tools → Modifiers</strong>. Reorder stages with <strong>Up</strong> and <strong>Down</strong>, commit modified parameters with <strong>Apply settings</strong>, and use <strong>Bake stack</strong> to replace the base mesh with the evaluated result. The <strong>Vent grille</strong> example shows this workflow.</p>\n<h2 id=\"surface\">Retopology and sculpture<a class=\"heading-anchor\" href=\"#/en/modeling/surface\" aria-label=\"Link to Retopology and sculpture\">#</a></h2><p>Open <strong>Surface cage</strong> in <strong>Retopo</strong>. In <strong>Quad draw</strong>, place four corners on the reference in contour order, reusing nearby points. <strong>Grid patch</strong> subdivides the corners into projected quads. <strong>Move</strong> slides points, <strong>Weld on snap</strong> merges nearby points, and controls under <strong>Surface and relaxation</strong> offset, relax or reproject the cage. <strong>Finish cage</strong> creates an editable mesh. Use QuadriFlow for automatic retopology on a compatible surface.</p>\n<p>In <strong>Sculpt</strong>, drag a brush across the mesh. Hold <strong>Shift</strong> to smooth or <strong>Alt</strong> to invert a stroke. <strong>Topology</strong> manages levels and voxel remeshing. <strong>Mask</strong> protects regions, and <strong>Mask controls</strong> filters the mask or extracts it to a separate editable mesh with thickness. Compatible Windows Ink pen events supply pressure.</p>\n<h2 id=\"animation\">Animation and exchange<a class=\"heading-anchor\" href=\"#/en/modeling/animation\" aria-label=\"Link to Animation and exchange\">#</a></h2><p>Open <strong>Rotor test</strong> or <strong>Flex arm</strong>. Pick a timeline frame and press <strong>I</strong> to insert a key. Press <strong>Space</strong> to play the range. Drag a key to change its time, or edit individual channels and Bézier handles in <strong>Curves</strong>. In <strong>Armature</strong>, create parented bones, bind the mesh, then paint a bone&#39;s weights. Pose individual bones or aim a chain with inverse kinematics.</p>\n<p>Import BLEND, GLB, glTF, OBJ, STL, PLY and FBX through <strong>File → Import</strong>. Export BLEND, GLB, OBJ, STL or PLY. BLEND preserves editable quad faces and armature data. GLB exports triangulated geometry with supported joints, weights and sampled animation. Blender controller graphs and constraints are not reconstructed on import.</p>\n",
+      "text": "Model, sculpt and animate # Mesh modeling # In Model , press Tab to switch between object and component modes, and 1 , 2 or 3 for vertices, edges or faces. Use Shift to extend selections and B for box selection. G , R and S select the transform gizmos. Shift enables snapping during the transform and Escape cancels it. Shift+D duplicates the object. Use Edge → Select loop , Select ring or Loop cut on connected quad strips. Use Bridge loops or Fill holes for open boundaries. Stack mirror, subdivision, shell and array operations in Tools → Modifiers . Reorder stages with Up and Down , commit modified parameters with Apply settings , and use Bake stack to replace the base mesh with the evaluated result. The Vent grille example shows this workflow. Retopology and sculpture # Open Surface cage in Retopo . In Quad draw , place four corners on the reference in contour order, reusing nearby points. Grid patch subdivides the corners into projected quads. Move slides points, Weld on snap merges nearby points, and controls under Surface and relaxation offset, relax or reproject the cage. Finish cage creates an editable mesh. Use QuadriFlow for automatic retopology on a compatible surface. In Sculpt , drag a brush across the mesh. Hold Shift to smooth or Alt to invert a stroke. Topology manages levels and voxel remeshing. Mask protects regions, and Mask controls filters the mask or extracts it to a separate editable mesh with thickness. Compatible Windows Ink pen events supply pressure. Animation and exchange # Open Rotor test or Flex arm . Pick a timeline frame and press I to insert a key. Press Space to play the range. Drag a key to change its time, or edit individual channels and Bézier handles in Curves . In Armature , create parented bones, bind the mesh, then paint a bone's weights. Pose individual bones or aim a chain with inverse kinematics. Import BLEND, GLB, glTF, OBJ, STL, PLY and FBX through File → Import . Export BLEND, GLB, OBJ, STL or PLY. BLEND preserves editable quad faces and armature data. GLB exports triangulated geometry with supported joints, weights and sampled animation. Blender controller graphs and constraints are not reconstructed on import.",
+      "headings": [
+        {
+          "id": "model-sculpt-and-animate",
+          "text": "Model, sculpt and animate",
+          "level": 1
+        },
+        {
+          "id": "mesh",
+          "text": "Mesh modeling",
+          "level": 2
+        },
+        {
+          "id": "surface",
+          "text": "Retopology and sculpture",
+          "level": 2
+        },
+        {
+          "id": "animation",
+          "text": "Animation and exchange",
+          "level": 2
+        }
+      ],
+      "anchors": [],
+      "languages": [],
+      "code": "",
+      "assets": [],
+      "links": [],
+      "kind": "guide"
+    },
+    {
+      "id": "overview",
+      "title": "Get started",
+      "description": "Open MeshShade, navigate a scene and discover the workspaces.",
+      "section": "MeshShade manual",
+      "order": 1,
+      "revision": "1",
+      "locale": "en",
+      "html": "<h1 id=\"get-started\">Get started<a class=\"heading-anchor\" href=\"#/en/overview/get-started\" aria-label=\"Link to Get started\">#</a></h1><p>MeshShade is a Vulkan 3D editor for mesh modeling, sculpting, animation, procedural geometry, CAD and architecture. The editor, SDK, CLI and MCP share the same operations and document format.</p>\n<h2 id=\"open-project\">Open a project<a class=\"heading-anchor\" href=\"#/en/overview/open-project\" aria-label=\"Link to Open a project\">#</a></h2><p>Launch <strong>MeshShade.exe</strong> at the root of the Windows package. On the start screen, choose <strong>New project</strong>, <strong>Open project</strong>, a recent file or a demo. Drop a supported 3D file onto the window to import it. Save a new document as <code>.meshshade</code> to keep source meshes, modifiers, sculpt levels, keyframes, paint layers and engineering metadata editable.</p>\n<figure data-cydoc-module=\"image\" data-cydoc-id=\"workspace\" data-config=\"{&quot;id&quot;:&quot;workspace&quot;,&quot;src&quot;:&quot;assets/workspace.png&quot;,&quot;alt&quot;:&quot;MeshShade retopology workspace with a projected cage, the scene and the tool panels&quot;,&quot;controls&quot;:&quot;minimal&quot;}\"><img src=\"assets/workspace.png\" alt=\"MeshShade retopology workspace with a projected cage, the scene and the tool panels\" loading=\"lazy\" decoding=\"async\"></figure><h2 id=\"navigation\">Navigation<a class=\"heading-anchor\" href=\"#/en/overview/navigation\" aria-label=\"Link to Navigation\">#</a></h2><p>Right-drag to orbit, middle-drag to pan and scroll to zoom. Press <strong>F</strong> to frame the selection. Use the workspace tabs to switch tools, the scene panel to select objects and the inspector to change their properties. Press <strong>Ctrl+Shift+F</strong> to search commands.</p>\n<ul>\n<li><a href=\"#/en/install\">Installation and updates</a></li>\n<li><a href=\"#/en/modeling\">Modeling and animation</a></li>\n<li><a href=\"#/en/engineering\">CAD, architecture and nodes</a></li>\n<li><a href=\"#/en/materials\">Paint, simulation and rendering</a></li>\n<li><a href=\"#/en/automation\">CLI, SDK and MCP</a></li>\n</ul>\n",
+      "text": "Get started # MeshShade is a Vulkan 3D editor for mesh modeling, sculpting, animation, procedural geometry, CAD and architecture. The editor, SDK, CLI and MCP share the same operations and document format. Open a project # Launch MeshShade.exe at the root of the Windows package. On the start screen, choose New project , Open project , a recent file or a demo. Drop a supported 3D file onto the window to import it. Save a new document as .meshshade to keep source meshes, modifiers, sculpt levels, keyframes, paint layers and engineering metadata editable. Navigation # Right-drag to orbit, middle-drag to pan and scroll to zoom. Press F to frame the selection. Use the workspace tabs to switch tools, the scene panel to select objects and the inspector to change their properties. Press Ctrl+Shift+F to search commands. Installation and updates Modeling and animation CAD, architecture and nodes Paint, simulation and rendering CLI, SDK and MCP",
+      "headings": [
+        {
+          "id": "get-started",
+          "text": "Get started",
+          "level": 1
+        },
+        {
+          "id": "open-project",
+          "text": "Open a project",
+          "level": 2
+        },
+        {
+          "id": "navigation",
+          "text": "Navigation",
+          "level": 2
+        }
+      ],
+      "anchors": [],
+      "languages": [],
+      "code": "",
+      "assets": [
+        "assets/workspace.png"
+      ],
+      "links": [
+        "#/en/install",
+        "#/en/modeling",
+        "#/en/engineering",
+        "#/en/materials",
+        "#/en/automation"
+      ],
+      "kind": "media"
+    },
+    {
+      "id": "automation",
+      "title": "CLI, SDK et MCP",
+      "description": "Automatiser la création de maillages et connecter des outils au document.",
+      "section": "Manuel MeshShade",
+      "parent": "overview",
+      "order": 6,
+      "sourceRevision": "1",
+      "locale": "fr",
+      "html": "<h1 id=\"cli-sdk-et-mcp\">CLI, SDK et MCP<a class=\"heading-anchor\" href=\"#/fr/automation/cli-sdk-et-mcp\" aria-label=\"Lien vers CLI, SDK et MCP\">#</a></h1><h2 id=\"cli\">CLI et SDK<a class=\"heading-anchor\" href=\"#/fr/automation/cli\" aria-label=\"Lien vers CLI et SDK\">#</a></h2><div class=\"code-block\"><div class=\"code-toolbar\"><span>text</span><button type=\"button\" data-copy-code>Copier</button></div><pre><code class=\"language-text\"><span class=\"code-line\" id=\"L1\" data-line=\"1\">meshshade-cli describe</span><span class=\"code-line\" id=\"L2\" data-line=\"2\">meshshade-cli invoke scene.inspect</span><span class=\"code-line\" id=\"L3\" data-line=\"3\">meshshade-cli mcp</span></code></pre></div><p><code>describe</code> retourne les schémas des opérations. <code>invoke</code> exécute une opération. <code>jsonl</code> garde le document en mémoire entre les appels. En C++, lier <code>MeshShade::SDK</code> et utiliser <code>meshshade::Session::tools()</code>. Pour ajouter une opération native, appeler <code>Session::register_extension(...)</code>.</p>\n<p>Le client Python est livré dans <code>bin/resources/meshshade_sdk.py</code>.</p>\n<div class=\"code-block\"><div class=\"code-toolbar\"><span>python</span><button type=\"button\" data-copy-code>Copier</button></div><pre><code class=\"language-python\"><span class=\"code-line\" id=\"code-2-L1\" data-line=\"1\"><span class=\"token keyword\">from</span> meshshade_sdk <span class=\"token keyword\">import</span> Client</span><span class=\"code-line\" id=\"code-2-L2\" data-line=\"2\"> </span><span class=\"code-line\" id=\"code-2-L3\" data-line=\"3\"><span class=\"token keyword\">with</span> Client<span class=\"token punctuation\">(</span><span class=\"token string\">\"meshshade-cli.exe\"</span><span class=\"token punctuation\">)</span> <span class=\"token keyword\">as</span> app<span class=\"token punctuation\">:</span></span><span class=\"code-line\" id=\"code-2-L4\" data-line=\"4\">    mesh <span class=\"token operator\">=</span> app<span class=\"token punctuation\">.</span>invoke<span class=\"token punctuation\">(</span><span class=\"token string\">\"mesh.add\"</span><span class=\"token punctuation\">,</span> <span class=\"token builtin\">type</span><span class=\"token operator\">=</span><span class=\"token string\">\"box\"</span><span class=\"token punctuation\">,</span> name<span class=\"token operator\">=</span><span class=\"token string\">\"Exemple\"</span><span class=\"token punctuation\">)</span></span><span class=\"code-line\" id=\"code-2-L5\" data-line=\"5\">    <span class=\"token keyword\">print</span><span class=\"token punctuation\">(</span>mesh<span class=\"token punctuation\">[</span><span class=\"token string\">\"id\"</span><span class=\"token punctuation\">]</span><span class=\"token punctuation\">)</span></span></code></pre></div><p>Pour le SDK Python connecté à l’éditeur, utiliser <code>Client(port=8765, token=...)</code>. Le point d’entrée <code>/v1</code> exige <code>MESHSHADE_TOKEN</code>, un jeton Bearer d’au moins 32 caractères.</p>\n<h2 id=\"mcp\">MCP local<a class=\"heading-anchor\" href=\"#/fr/automation/mcp\" aria-label=\"Lien vers MCP local\">#</a></h2><p><code>meshshade-cli mcp</code> ouvre un document autonome en stdio. Pour automatiser l’éditeur ouvert, démarrer <code>meshshade --mcp-port 8765</code> puis connecter le client à <code>http://127.0.0.1:8765/mcp</code>. <code>/.well-known/cymcp</code> annonce le serveur et l’éventuelle obligation d’un jeton.</p>\n<table>\n<thead>\n<tr>\n<th>Profil</th>\n<th>Jeton sur <code>/mcp</code></th>\n<th>Outils autorisés</th>\n</tr>\n</thead>\n<tbody><tr>\n<td><code>free</code> (défaut)</td>\n<td>Non</td>\n<td>Tous les outils exposés</td>\n</tr>\n<tr>\n<td><code>local_controlled</code></td>\n<td>Non</td>\n<td>Outils en lecture seule</td>\n</tr>\n<tr>\n<td><code>token_only</code></td>\n<td>Oui</td>\n<td>Tous les outils exposés</td>\n</tr>\n<tr>\n<td><code>protected</code></td>\n<td>Oui</td>\n<td>Outils en lecture seule</td>\n</tr>\n</tbody></table>\n<p>Pour le lancement courant, choisir <code>--mcp-profile PROFILE</code> ou <code>MESHSHADE_MCP_PROFILE</code>. L’éditeur lit aussi le choix <code>access_profile</code> dans <code>MeshShade/editor.json</code>. En Free, un client MCP local peut créer et modifier la géométrie avec les outils exposés par l’éditeur.</p>\n<h2 id=\"plugins\">Extensions et Ollama<a class=\"heading-anchor\" href=\"#/fr/automation/plugins\" aria-label=\"Lien vers Extensions et Ollama\">#</a></h2><p>Les extensions Python se trouvent dans <code>resources/plugins</code> ou le dossier choisi par <code>MESHSHADE_PLUGINS</code>. Elles déclarent leurs commandes dans <code>plugin.json</code> et tournent chacune dans un processus séparé. <strong>Edit → Run Python extension</strong> lance une extension. L’extension de tournage livrée génère un vase.</p>\n<p><strong>Design assistant</strong> peut demander à un modèle Ollama local une proposition d’assemblage de primitives et la valider avant de l’appliquer. Utiliser <code>MESHSHADE_OLLAMA_URL</code> et <code>MESHSHADE_OLLAMA_MODEL</code> pour choisir l’instance et le modèle.</p>\n",
+      "text": "CLI, SDK et MCP # CLI et SDK # text Copier meshshade-cli describe meshshade-cli invoke scene.inspect meshshade-cli mcp describe retourne les schémas des opérations. invoke exécute une opération. jsonl garde le document en mémoire entre les appels. En C++, lier MeshShade::SDK et utiliser meshshade::Session::tools() . Pour ajouter une opération native, appeler Session::register_extension(...) . Le client Python est livré dans bin/resources/meshshade_sdk.py . python Copier from meshshade_sdk import Client with Client ( \"meshshade-cli.exe\" ) as app : mesh = app . invoke ( \"mesh.add\" , type = \"box\" , name = \"Exemple\" ) print ( mesh [ \"id\" ] ) Pour le SDK Python connecté à l’éditeur, utiliser Client(port=8765, token=...) . Le point d’entrée /v1 exige MESHSHADE_TOKEN , un jeton Bearer d’au moins 32 caractères. MCP local # meshshade-cli mcp ouvre un document autonome en stdio. Pour automatiser l’éditeur ouvert, démarrer meshshade --mcp-port 8765 puis connecter le client à http://127.0.0.1:8765/mcp . /.well-known/cymcp annonce le serveur et l’éventuelle obligation d’un jeton. Profil Jeton sur /mcp Outils autorisés free (défaut) Non Tous les outils exposés local_controlled Non Outils en lecture seule token_only Oui Tous les outils exposés protected Oui Outils en lecture seule Pour le lancement courant, choisir --mcp-profile PROFILE ou MESHSHADE_MCP_PROFILE . L’éditeur lit aussi le choix access_profile dans MeshShade/editor.json . En Free, un client MCP local peut créer et modifier la géométrie avec les outils exposés par l’éditeur. Extensions et Ollama # Les extensions Python se trouvent dans resources/plugins ou le dossier choisi par MESHSHADE_PLUGINS . Elles déclarent leurs commandes dans plugin.json et tournent chacune dans un processus séparé. Edit → Run Python extension lance une extension. L’extension de tournage livrée génère un vase. Design assistant peut demander à un modèle Ollama local une proposition d’assemblage de primitives et la valider avant de l’appliquer. Utiliser MESHSHADE_OLLAMA_URL et MESHSHADE_OLLAMA_MODEL pour choisir l’instance et le modèle. meshshade-cli describe meshshade-cli invoke scene.inspect meshshade-cli mcp from meshshade_sdk import Client with Client(\"meshshade-cli.exe\") as app: mesh = app.invoke(\"mesh.add\", type=\"box\", name=\"Exemple\") print(mesh[\"id\"])",
+      "headings": [
+        {
+          "id": "cli-sdk-et-mcp",
+          "text": "CLI, SDK et MCP",
+          "level": 1
+        },
+        {
+          "id": "cli",
+          "text": "CLI et SDK",
+          "level": 2
+        },
+        {
+          "id": "mcp",
+          "text": "MCP local",
+          "level": 2
+        },
+        {
+          "id": "plugins",
+          "text": "Extensions et Ollama",
+          "level": 2
+        }
+      ],
+      "anchors": [
+        "L1",
+        "L2",
+        "L3",
+        "code-2-L1",
+        "code-2-L2",
+        "code-2-L3",
+        "code-2-L4",
+        "code-2-L5"
+      ],
+      "languages": [
+        "text",
+        "python"
+      ],
+      "code": "meshshade-cli describe\nmeshshade-cli invoke scene.inspect\nmeshshade-cli mcp\nfrom meshshade_sdk import Client\n\nwith Client(\"meshshade-cli.exe\") as app:\n    mesh = app.invoke(\"mesh.add\", type=\"box\", name=\"Exemple\")\n    print(mesh[\"id\"])",
+      "assets": [],
+      "links": [],
+      "kind": "guide",
+      "revision": "c83905a325ad"
+    },
+    {
+      "id": "engineering",
+      "title": "CAO, architecture et nœuds",
+      "description": "Construire des solides exacts, modéliser un bâtiment et générer de la géométrie procédurale.",
+      "section": "Manuel MeshShade",
+      "parent": "overview",
+      "order": 4,
+      "sourceRevision": "1",
+      "locale": "fr",
+      "html": "<h1 id=\"cao-architecture-et-n-uds\">CAO, architecture et nœuds<a class=\"heading-anchor\" href=\"#/fr/engineering/cao-architecture-et-n-uds\" aria-label=\"Lien vers CAO, architecture et nœuds\">#</a></h1><h2 id=\"cad\">Solides CAO<a class=\"heading-anchor\" href=\"#/fr/engineering/cad\" aria-label=\"Lien vers Solides CAO\">#</a></h2><p>Dans <strong>CAD</strong>, ouvrir <strong>Sketch editor</strong> pour définir le profil, les points de construction et les trous circulaires. Cliquer avec Maj dans l’ordre des points à contraindre, puis utiliser <strong>Solve preview</strong> pour voir la solution et les degrés de liberté. Choisir <strong>Use profile</strong>, puis <strong>Create solid</strong> ou <strong>Update solid</strong>. Le format STEP échange le B-rep exact d’Open CASCADE. <strong>Constrained plate</strong> est un exemple éditable.</p>\n<p>La commande SDK <code>cad.sketch_solve</code> retourne les coordonnées résolues, le résidu et les degrés de liberté. Utiliser la même esquisse dans une recette <code>sketch_extrude</code> avec <code>cad.set</code> pour créer le solide. Activer <code>require_fully_constrained</code> pour exiger zéro degré de liberté.</p>\n<h2 id=\"architecture\">Architecture<a class=\"heading-anchor\" href=\"#/fr/engineering/architecture\" aria-label=\"Lien vers Architecture\">#</a></h2><p>Ouvrir <strong>Workshop</strong> pour éditer murs, dalles, poutres ou poteaux sur des étages nommés. <strong>Room shell</strong> crée un sol et quatre murs. Sélectionner un mur orienté X ou Y pour y placer une porte ou fenêtre rectangulaire. Utiliser IFC4 pour échanger le bâtiment et ses ouvertures. <strong>File → Export → Dimensioned plan</strong> écrit un SVG coté. Les paramètres éditables au réimport s’appuient sur les propriétés d’auteur MeshShade.</p>\n<h2 id=\"nodes\">Nœuds de géométrie<a class=\"heading-anchor\" href=\"#/fr/engineering/nodes\" aria-label=\"Lien vers Nœuds de géométrie\">#</a></h2><p>Combiner primitives, transformations, réseaux, dispersion surfacique, déformations, miroir, soudure et subdivision. Sélectionner un nœud pour modifier ses paramètres dans l’inspecteur. <strong>Fit nodes</strong> cadre le graphe et <strong>Arrange nodes</strong> réorganise sa disposition. Le document garde paramètres, liens et disposition. <strong>Bake to mesh</strong> convertit un solide ou un graphe évalué avant sculpture ou animation. <code>graph.describe</code> liste les opérateurs et <code>graph.evaluate</code> inspecte la géométrie d’un nœud.</p>\n",
+      "text": "CAO, architecture et nœuds # Solides CAO # Dans CAD , ouvrir Sketch editor pour définir le profil, les points de construction et les trous circulaires. Cliquer avec Maj dans l’ordre des points à contraindre, puis utiliser Solve preview pour voir la solution et les degrés de liberté. Choisir Use profile , puis Create solid ou Update solid . Le format STEP échange le B-rep exact d’Open CASCADE. Constrained plate est un exemple éditable. La commande SDK cad.sketch_solve retourne les coordonnées résolues, le résidu et les degrés de liberté. Utiliser la même esquisse dans une recette sketch_extrude avec cad.set pour créer le solide. Activer require_fully_constrained pour exiger zéro degré de liberté. Architecture # Ouvrir Workshop pour éditer murs, dalles, poutres ou poteaux sur des étages nommés. Room shell crée un sol et quatre murs. Sélectionner un mur orienté X ou Y pour y placer une porte ou fenêtre rectangulaire. Utiliser IFC4 pour échanger le bâtiment et ses ouvertures. File → Export → Dimensioned plan écrit un SVG coté. Les paramètres éditables au réimport s’appuient sur les propriétés d’auteur MeshShade. Nœuds de géométrie # Combiner primitives, transformations, réseaux, dispersion surfacique, déformations, miroir, soudure et subdivision. Sélectionner un nœud pour modifier ses paramètres dans l’inspecteur. Fit nodes cadre le graphe et Arrange nodes réorganise sa disposition. Le document garde paramètres, liens et disposition. Bake to mesh convertit un solide ou un graphe évalué avant sculpture ou animation. graph.describe liste les opérateurs et graph.evaluate inspecte la géométrie d’un nœud.",
+      "headings": [
+        {
+          "id": "cao-architecture-et-n-uds",
+          "text": "CAO, architecture et nœuds",
+          "level": 1
+        },
+        {
+          "id": "cad",
+          "text": "Solides CAO",
+          "level": 2
+        },
+        {
+          "id": "architecture",
+          "text": "Architecture",
+          "level": 2
+        },
+        {
+          "id": "nodes",
+          "text": "Nœuds de géométrie",
+          "level": 2
+        }
+      ],
+      "anchors": [],
+      "languages": [],
+      "code": "",
+      "assets": [],
+      "links": [],
+      "kind": "guide",
+      "revision": "868c5345accc"
+    },
+    {
+      "id": "install",
+      "title": "Installer et mettre à jour",
+      "description": "Installer MeshShade sous Windows, le mettre à jour et conserver les projets.",
+      "section": "Manuel MeshShade",
+      "parent": "overview",
+      "order": 2,
+      "sourceRevision": "1",
+      "locale": "fr",
+      "html": "<h1 id=\"installer-et-mettre-a-jour\">Installer et mettre à jour<a class=\"heading-anchor\" href=\"#/fr/install/installer-et-mettre-a-jour\" aria-label=\"Lien vers Installer et mettre à jour\">#</a></h1><h2 id=\"windows\">Windows x64<a class=\"heading-anchor\" href=\"#/fr/install/windows\" aria-label=\"Lien vers Windows x64\">#</a></h2><p>Utiliser le setup CyInstaller hors ligne avec un pilote compatible Vulkan 1.1. Le setup installe MeshShade pour l’utilisateur courant, généralement dans <code>%LOCALAPPDATA%\\Programs\\MeshShade</code>. Choisir une destination vide lors de la première installation. Pour utiliser le paquet portable, extraire l’archive entière puis ouvrir <strong>MeshShade.exe</strong> à la racine. Garder <code>bin/resources</code> et les exemples avec le programme.</p>\n<p>Les outils liés à Blender démarrent un processus Blender séparé. Installer Blender à part et renseigner <code>MESHSHADE_BLENDER</code> si la détection échoue. Le paquet Windows contient le runtime Python et les bibliothèques d’ingénierie nécessaires à STEP et IFC.</p>\n<h2 id=\"update\">Mise à jour et récupération<a class=\"heading-anchor\" href=\"#/fr/install/update\" aria-label=\"Lien vers Mise à jour et récupération\">#</a></h2><p>Dans une installation gérée, choisir <strong>File → Check for updates…</strong>. Si une version est disponible, <strong>Open CyInstaller</strong> affiche ses notes et les choix d’installation. Enregistrer le travail lorsque MeshShade demande de fermer. CyInstaller vérifie le paquet, l’installe et relance l’éditeur. Si une mise à jour échoue plusieurs fois avant la confirmation du démarrage, CyInstaller propose la version précédente lorsqu’elle est disponible.</p>\n<p>Les préférences, les fichiers récents et le profil MCP se trouvent dans <code>%LOCALAPPDATA%\\MeshShade</code>. Les projets restent aux emplacements choisis lors de l’enregistrement. Relancer le setup pour réparer les fichiers du moteur de mise à jour manquants. Les paquets d’installation Linux et macOS restent à valider pour cette version.</p>\n",
+      "text": "Installer et mettre à jour # Windows x64 # Utiliser le setup CyInstaller hors ligne avec un pilote compatible Vulkan 1.1. Le setup installe MeshShade pour l’utilisateur courant, généralement dans %LOCALAPPDATA%\\Programs\\MeshShade . Choisir une destination vide lors de la première installation. Pour utiliser le paquet portable, extraire l’archive entière puis ouvrir MeshShade.exe à la racine. Garder bin/resources et les exemples avec le programme. Les outils liés à Blender démarrent un processus Blender séparé. Installer Blender à part et renseigner MESHSHADE_BLENDER si la détection échoue. Le paquet Windows contient le runtime Python et les bibliothèques d’ingénierie nécessaires à STEP et IFC. Mise à jour et récupération # Dans une installation gérée, choisir File → Check for updates… . Si une version est disponible, Open CyInstaller affiche ses notes et les choix d’installation. Enregistrer le travail lorsque MeshShade demande de fermer. CyInstaller vérifie le paquet, l’installe et relance l’éditeur. Si une mise à jour échoue plusieurs fois avant la confirmation du démarrage, CyInstaller propose la version précédente lorsqu’elle est disponible. Les préférences, les fichiers récents et le profil MCP se trouvent dans %LOCALAPPDATA%\\MeshShade . Les projets restent aux emplacements choisis lors de l’enregistrement. Relancer le setup pour réparer les fichiers du moteur de mise à jour manquants. Les paquets d’installation Linux et macOS restent à valider pour cette version.",
+      "headings": [
+        {
+          "id": "installer-et-mettre-a-jour",
+          "text": "Installer et mettre à jour",
+          "level": 1
+        },
+        {
+          "id": "windows",
+          "text": "Windows x64",
+          "level": 2
+        },
+        {
+          "id": "update",
+          "text": "Mise à jour et récupération",
+          "level": 2
+        }
+      ],
+      "anchors": [],
+      "languages": [],
+      "code": "",
+      "assets": [],
+      "links": [],
+      "kind": "guide",
+      "revision": "468e3349c933"
+    },
+    {
+      "id": "materials",
+      "title": "Peindre, simuler et rendre",
+      "description": "Utiliser les couches PBR, les caches physiques et les modes de rendu Vulkan.",
+      "section": "Manuel MeshShade",
+      "parent": "overview",
+      "order": 5,
+      "sourceRevision": "1",
+      "locale": "fr",
+      "html": "<h1 id=\"peindre-simuler-et-rendre\">Peindre, simuler et rendre<a class=\"heading-anchor\" href=\"#/fr/materials/peindre-simuler-et-rendre\" aria-label=\"Lien vers Peindre, simuler et rendre\">#</a></h1><h2 id=\"paint\">Peinture PBR<a class=\"heading-anchor\" href=\"#/fr/materials/paint\" aria-label=\"Lien vers Peinture PBR\">#</a></h2><p>Choisir <strong>Paint → 3D</strong>, <strong>Split</strong> ou <strong>UV</strong>. Peindre couleur, rugosité, métal, normales et autres canaux pris en charge sur la même surface. Les couches ont des masques, une opacité et des modes de fusion. Utiliser <strong>Simulate spread</strong> pour la diffusion et le ruissellement sur les îlots UV, <strong>Contact deposition</strong> pour projeter le trajet d’une brosse, et <strong>Baked emitter contact</strong> pour exploiter le cache d’un corps rigide. La peinture utilise des textures de 512 × 512 par matériau. Essayer <strong>Aster</strong> pour les calques ou <strong>Enamel</strong> pour les normales.</p>\n<p>L’onglet <strong>Material</strong> importe les presets et cartes Shaderixel par préfixe commun. <strong>Bake mesh maps</strong> utilise le baker Shaderixel pour l’occlusion, la convexité, la concavité et l’épaisseur. Garder les UV dans la tuile 0–1. Utiliser l’option DirectX pour la carte ORM et l’orientation des normales correspondante.</p>\n<h2 id=\"physics\">Physique<a class=\"heading-anchor\" href=\"#/fr/materials/physics\" aria-label=\"Lien vers Physique\">#</a></h2><p>Configurer les collisions, corps rigides ou mous, tissus ou particules dans <strong>Physics</strong>, puis choisir <strong>Bake simulation</strong>. Pour un liquide ou un gaz, ajouter un <strong>Fluid domain</strong> et une source du même type. Utiliser la timeline pour inspecter le cache. <strong>Rest pose</strong> montre la géométrie source et <strong>Apply current pose</strong> applique l’image sélectionnée en une opération annulable. Les fluides vont jusqu’à 60 images à une résolution de 16 à 48. Les autres simulations vont jusqu’à 240 images.</p>\n<h2 id=\"render\">Rendu Vulkan<a class=\"heading-anchor\" href=\"#/fr/materials/render\" aria-label=\"Lien vers Rendu Vulkan\">#</a></h2><p>Utiliser <strong>Path</strong> pour la prévisualisation progressive. MeshShade utilise les ray queries sur les appareils Vulkan compatibles et propose un moteur BVH Vulkan sur les autres appareils pris en charge. Régler les lumières dans <strong>Edit → Scene lighting</strong>. <strong>Render</strong> exporte un PNG depuis la caméra courante. Les réglages vont jusqu’à 4096 × 4096 pixels et 64 échantillons, avec débruitage GPU pour le path tracing.</p>\n",
+      "text": "Peindre, simuler et rendre # Peinture PBR # Choisir Paint → 3D , Split ou UV . Peindre couleur, rugosité, métal, normales et autres canaux pris en charge sur la même surface. Les couches ont des masques, une opacité et des modes de fusion. Utiliser Simulate spread pour la diffusion et le ruissellement sur les îlots UV, Contact deposition pour projeter le trajet d’une brosse, et Baked emitter contact pour exploiter le cache d’un corps rigide. La peinture utilise des textures de 512 × 512 par matériau. Essayer Aster pour les calques ou Enamel pour les normales. L’onglet Material importe les presets et cartes Shaderixel par préfixe commun. Bake mesh maps utilise le baker Shaderixel pour l’occlusion, la convexité, la concavité et l’épaisseur. Garder les UV dans la tuile 0–1. Utiliser l’option DirectX pour la carte ORM et l’orientation des normales correspondante. Physique # Configurer les collisions, corps rigides ou mous, tissus ou particules dans Physics , puis choisir Bake simulation . Pour un liquide ou un gaz, ajouter un Fluid domain et une source du même type. Utiliser la timeline pour inspecter le cache. Rest pose montre la géométrie source et Apply current pose applique l’image sélectionnée en une opération annulable. Les fluides vont jusqu’à 60 images à une résolution de 16 à 48. Les autres simulations vont jusqu’à 240 images. Rendu Vulkan # Utiliser Path pour la prévisualisation progressive. MeshShade utilise les ray queries sur les appareils Vulkan compatibles et propose un moteur BVH Vulkan sur les autres appareils pris en charge. Régler les lumières dans Edit → Scene lighting . Render exporte un PNG depuis la caméra courante. Les réglages vont jusqu’à 4096 × 4096 pixels et 64 échantillons, avec débruitage GPU pour le path tracing.",
+      "headings": [
+        {
+          "id": "peindre-simuler-et-rendre",
+          "text": "Peindre, simuler et rendre",
+          "level": 1
+        },
+        {
+          "id": "paint",
+          "text": "Peinture PBR",
+          "level": 2
+        },
+        {
+          "id": "physics",
+          "text": "Physique",
+          "level": 2
+        },
+        {
+          "id": "render",
+          "text": "Rendu Vulkan",
+          "level": 2
+        }
+      ],
+      "anchors": [],
+      "languages": [],
+      "code": "",
+      "assets": [],
+      "links": [],
+      "kind": "guide",
+      "revision": "8ecd2e1f68f2"
+    },
+    {
+      "id": "modeling",
+      "title": "Modéliser, sculpter et animer",
+      "description": "Éditer les composants, reconstruire la topologie et animer objets ou armatures.",
+      "section": "Manuel MeshShade",
+      "parent": "overview",
+      "order": 3,
+      "sourceRevision": "1",
+      "locale": "fr",
+      "html": "<h1 id=\"modeliser-sculpter-et-animer\">Modéliser, sculpter et animer<a class=\"heading-anchor\" href=\"#/fr/modeling/modeliser-sculpter-et-animer\" aria-label=\"Lien vers Modéliser, sculpter et animer\">#</a></h1><h2 id=\"mesh\">Édition du maillage<a class=\"heading-anchor\" href=\"#/fr/modeling/mesh\" aria-label=\"Lien vers Édition du maillage\">#</a></h2><p>Dans <strong>Model</strong>, <strong>Tab</strong> alterne entre mode objet et composants. <strong>1</strong>, <strong>2</strong> et <strong>3</strong> sélectionnent sommets, arêtes et faces. <strong>Maj</strong> étend la sélection et <strong>B</strong> trace un rectangle. <strong>G</strong>, <strong>R</strong> et <strong>S</strong> choisissent les poignées de transformation. Pendant le geste, <strong>Maj</strong> active les incréments et <strong>Échap</strong> annule. <strong>Maj+D</strong> duplique l’objet.</p>\n<p>Choisir <strong>Edge → Select loop</strong>, <strong>Select ring</strong> ou <strong>Loop cut</strong> sur les bandes connectées de quads. Utiliser <strong>Bridge loops</strong> ou <strong>Fill holes</strong> sur les contours ouverts. Empiler le miroir, la subdivision, la coque et le réseau dans <strong>Tools → Modifiers</strong>. <strong>Up</strong> et <strong>Down</strong> modifient l’ordre, <strong>Apply settings</strong> enregistre les paramètres, et <strong>Bake stack</strong> remplace la base par le résultat évalué. L’exemple <strong>Vent grille</strong> illustre ce parcours.</p>\n<h2 id=\"surface\">Retopologie et sculpture<a class=\"heading-anchor\" href=\"#/fr/modeling/surface\" aria-label=\"Lien vers Retopologie et sculpture\">#</a></h2><p>Ouvrir <strong>Surface cage</strong> dans <strong>Retopo</strong>. Avec <strong>Quad draw</strong>, poser quatre coins sur la référence dans l’ordre du contour et réutiliser les points proches. <strong>Grid patch</strong> subdivise les coins en quads projetés. <strong>Move</strong> déplace les points, <strong>Weld on snap</strong> les soude, et <strong>Surface and relaxation</strong> décale, détend ou reprojette la cage. <strong>Finish cage</strong> crée le maillage éditable. QuadriFlow génère une retopologie automatique sur une surface compatible.</p>\n<p>Dans <strong>Sculpt</strong>, faire glisser une brosse sur le maillage. Maintenir <strong>Maj</strong> pour lisser ou <strong>Alt</strong> pour inverser le geste. <strong>Topology</strong> règle les niveaux et le remeshing voxel. <strong>Mask</strong> protège des zones et <strong>Mask controls</strong> filtre le masque ou l’extrait en maillage indépendant avec une épaisseur réglable. Les événements compatibles Windows Ink apportent la pression du stylet.</p>\n<h2 id=\"animation\">Animation et échange<a class=\"heading-anchor\" href=\"#/fr/modeling/animation\" aria-label=\"Lien vers Animation et échange\">#</a></h2><p>Ouvrir <strong>Rotor test</strong> ou <strong>Flex arm</strong>. Choisir une image dans la timeline puis presser <strong>I</strong> pour insérer une clé. <strong>Espace</strong> lit la plage. Glisser une clé pour changer son temps ou modifier les canaux et les poignées Bézier dans <strong>Curves</strong>. Dans <strong>Armature</strong>, créer des os avec parents, lier le maillage, puis peindre les poids d’un os. Poser les os seuls ou orienter une chaîne avec la cinématique inverse.</p>\n<p><strong>File → Import</strong> accepte BLEND, GLB, glTF, OBJ, STL, PLY et FBX. Les exports comprennent BLEND, GLB, OBJ, STL et PLY. BLEND préserve les quads éditables et les données de l’armature. GLB exporte la géométrie triangulée, les articulations et poids compatibles, ainsi que l’animation échantillonnée. La reconstruction des contrôleurs et contraintes Blender reste à intégrer.</p>\n",
+      "text": "Modéliser, sculpter et animer # Édition du maillage # Dans Model , Tab alterne entre mode objet et composants. 1 , 2 et 3 sélectionnent sommets, arêtes et faces. Maj étend la sélection et B trace un rectangle. G , R et S choisissent les poignées de transformation. Pendant le geste, Maj active les incréments et Échap annule. Maj+D duplique l’objet. Choisir Edge → Select loop , Select ring ou Loop cut sur les bandes connectées de quads. Utiliser Bridge loops ou Fill holes sur les contours ouverts. Empiler le miroir, la subdivision, la coque et le réseau dans Tools → Modifiers . Up et Down modifient l’ordre, Apply settings enregistre les paramètres, et Bake stack remplace la base par le résultat évalué. L’exemple Vent grille illustre ce parcours. Retopologie et sculpture # Ouvrir Surface cage dans Retopo . Avec Quad draw , poser quatre coins sur la référence dans l’ordre du contour et réutiliser les points proches. Grid patch subdivise les coins en quads projetés. Move déplace les points, Weld on snap les soude, et Surface and relaxation décale, détend ou reprojette la cage. Finish cage crée le maillage éditable. QuadriFlow génère une retopologie automatique sur une surface compatible. Dans Sculpt , faire glisser une brosse sur le maillage. Maintenir Maj pour lisser ou Alt pour inverser le geste. Topology règle les niveaux et le remeshing voxel. Mask protège des zones et Mask controls filtre le masque ou l’extrait en maillage indépendant avec une épaisseur réglable. Les événements compatibles Windows Ink apportent la pression du stylet. Animation et échange # Ouvrir Rotor test ou Flex arm . Choisir une image dans la timeline puis presser I pour insérer une clé. Espace lit la plage. Glisser une clé pour changer son temps ou modifier les canaux et les poignées Bézier dans Curves . Dans Armature , créer des os avec parents, lier le maillage, puis peindre les poids d’un os. Poser les os seuls ou orienter une chaîne avec la cinématique inverse. File → Import accepte BLEND, GLB, glTF, OBJ, STL, PLY et FBX. Les exports comprennent BLEND, GLB, OBJ, STL et PLY. BLEND préserve les quads éditables et les données de l’armature. GLB exporte la géométrie triangulée, les articulations et poids compatibles, ainsi que l’animation échantillonnée. La reconstruction des contrôleurs et contraintes Blender reste à intégrer.",
+      "headings": [
+        {
+          "id": "modeliser-sculpter-et-animer",
+          "text": "Modéliser, sculpter et animer",
+          "level": 1
+        },
+        {
+          "id": "mesh",
+          "text": "Édition du maillage",
+          "level": 2
+        },
+        {
+          "id": "surface",
+          "text": "Retopologie et sculpture",
+          "level": 2
+        },
+        {
+          "id": "animation",
+          "text": "Animation et échange",
+          "level": 2
+        }
+      ],
+      "anchors": [],
+      "languages": [],
+      "code": "",
+      "assets": [],
+      "links": [],
+      "kind": "guide",
+      "revision": "371eea9a6c16"
+    },
+    {
+      "id": "overview",
+      "title": "Premiers pas",
+      "description": "Ouvrir MeshShade, naviguer dans une scène et découvrir les espaces de travail.",
+      "section": "Manuel MeshShade",
+      "order": 1,
+      "sourceRevision": "1",
+      "locale": "fr",
+      "html": "<h1 id=\"premiers-pas\">Premiers pas<a class=\"heading-anchor\" href=\"#/fr/overview/premiers-pas\" aria-label=\"Lien vers Premiers pas\">#</a></h1><p>MeshShade est un éditeur 3D Vulkan pour la modélisation, la sculpture, l’animation, la géométrie procédurale, la CAO et l’architecture. L’interface, le SDK, la CLI et le MCP partagent les mêmes opérations et le même format de projet.</p>\n<h2 id=\"open-project\">Ouvrir un projet<a class=\"heading-anchor\" href=\"#/fr/overview/open-project\" aria-label=\"Lien vers Ouvrir un projet\">#</a></h2><p>Lancer <strong>MeshShade.exe</strong> à la racine du paquet Windows. Depuis l’accueil, choisir <strong>New project</strong>, <strong>Open project</strong>, un fichier récent ou un exemple. Déposer un fichier 3D pris en charge dans la fenêtre pour l’importer. Enregistrer au format <code>.meshshade</code> pour garder les maillages source, les modificateurs, les niveaux de sculpture, les clés, les calques et les données d’ingénierie éditables.</p>\n<figure data-cydoc-module=\"image\" data-cydoc-id=\"workspace\" data-config=\"{&quot;id&quot;:&quot;workspace&quot;,&quot;src&quot;:&quot;assets/workspace.png&quot;,&quot;alt&quot;:&quot;Espace de retopologie de MeshShade avec cage projetée, scène et panneaux d’outils&quot;,&quot;controls&quot;:&quot;minimal&quot;}\"><img src=\"assets/workspace.png\" alt=\"Espace de retopologie de MeshShade avec cage projetée, scène et panneaux d’outils\" loading=\"lazy\" decoding=\"async\"></figure><h2 id=\"navigation\">Navigation<a class=\"heading-anchor\" href=\"#/fr/overview/navigation\" aria-label=\"Lien vers Navigation\">#</a></h2><p>Faire glisser avec le clic droit pour orbiter, avec le clic du milieu pour déplacer la vue, et utiliser la molette pour zoomer. <strong>F</strong> cadre la sélection. Les onglets changent d’espace, le panneau Scène sélectionne les objets et l’inspecteur règle leurs propriétés. <strong>Ctrl+Maj+F</strong> ouvre la recherche de commandes.</p>\n<ul>\n<li><a href=\"#/fr/install\">Installation et mises à jour</a></li>\n<li><a href=\"#/fr/modeling\">Modélisation et animation</a></li>\n<li><a href=\"#/fr/engineering\">CAO, architecture et nœuds</a></li>\n<li><a href=\"#/fr/materials\">Peinture, simulation et rendu</a></li>\n<li><a href=\"#/fr/automation\">CLI, SDK et MCP</a></li>\n</ul>\n",
+      "text": "Premiers pas # MeshShade est un éditeur 3D Vulkan pour la modélisation, la sculpture, l’animation, la géométrie procédurale, la CAO et l’architecture. L’interface, le SDK, la CLI et le MCP partagent les mêmes opérations et le même format de projet. Ouvrir un projet # Lancer MeshShade.exe à la racine du paquet Windows. Depuis l’accueil, choisir New project , Open project , un fichier récent ou un exemple. Déposer un fichier 3D pris en charge dans la fenêtre pour l’importer. Enregistrer au format .meshshade pour garder les maillages source, les modificateurs, les niveaux de sculpture, les clés, les calques et les données d’ingénierie éditables. Navigation # Faire glisser avec le clic droit pour orbiter, avec le clic du milieu pour déplacer la vue, et utiliser la molette pour zoomer. F cadre la sélection. Les onglets changent d’espace, le panneau Scène sélectionne les objets et l’inspecteur règle leurs propriétés. Ctrl+Maj+F ouvre la recherche de commandes. Installation et mises à jour Modélisation et animation CAO, architecture et nœuds Peinture, simulation et rendu CLI, SDK et MCP",
+      "headings": [
+        {
+          "id": "premiers-pas",
+          "text": "Premiers pas",
+          "level": 1
+        },
+        {
+          "id": "open-project",
+          "text": "Ouvrir un projet",
+          "level": 2
+        },
+        {
+          "id": "navigation",
+          "text": "Navigation",
+          "level": 2
+        }
+      ],
+      "anchors": [],
+      "languages": [],
+      "code": "",
+      "assets": [
+        "assets/workspace.png"
+      ],
+      "links": [
+        "#/fr/install",
+        "#/fr/modeling",
+        "#/fr/engineering",
+        "#/fr/materials",
+        "#/fr/automation"
+      ],
+      "kind": "media",
+      "revision": "b7c6e7b56f2e"
+    }
+  ]
+}

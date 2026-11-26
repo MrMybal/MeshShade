@@ -1,0 +1,114 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+#include "pbr_maps.slang"
+#include "lights.slang"
+#include "material_layers.slang"
+
+struct View {
+    float4x4 clipFromWorld;
+    float4 offsetAndMode;
+    float4 colorAndRoughness;
+    float4 eyeAndMetallic;
+    float4 extra;
+};
+
+[[vk::push_constant]] ConstantBuffer<View> view;
+
+struct VertexIn {
+    [[vk::location(0)]] float3 position : POSITION;
+    [[vk::location(1)]] float3 normal : NORMAL;
+    [[vk::location(2)]] float2 uv : TEXCOORD0;
+    [[vk::location(3)]] float mask : TEXCOORD1;
+};
+
+struct Surface {
+    float4 clip : SV_Position;
+    [[vk::location(0)]] float3 world : TEXCOORD0;
+    [[vk::location(1)]] float3 normal : TEXCOORD1;
+    [[vk::location(2)]] float2 uv : TEXCOORD2;
+    [[vk::location(3)]] float mask : TEXCOORD3;
+};
+
+[shader("vertex")]
+Surface vertexMain(VertexIn input) {
+    Surface output;
+    output.world = input.position + view.offsetAndMode.xyz;
+    output.clip = mul(view.clipFromWorld, float4(output.world, 1.0));
+    output.normal = input.normal;
+    output.uv = input.uv;
+    output.mask = input.mask;
+    return output;
+}
+
+float gridLine(float2 xy) {
+    float2 delta = abs(frac(xy - 0.5) - 0.5) / max(fwidth(xy), 0.0001);
+    return 1.0 - min(min(delta.x, delta.y), 1.0);
+}
+
+[shader("fragment")]
+float4 fragmentMain(Surface surface) : SV_Target {
+    float3 eye = view.eyeAndMetallic.xyz;
+    if (view.offsetAndMode.w == 2.0) {
+        float2 xy = surface.world.xy;
+        float dist = length(surface.world - eye);
+        float minor = gridLine(xy * 2.0) * 0.022 * (1.0 - smoothstep(3.0, 16.0, dist));
+        float major = gridLine(xy * 0.5) * 0.045;
+        float3 backdrop = float3(0.094, 0.099, 0.101);
+        float3 grid = backdrop + max(minor, major);
+        float2 axes = 1.0 - smoothstep(0.0, fwidth(xy) * 1.5, abs(xy));
+        grid = lerp(grid, float3(0.30, 0.16, 0.13), axes.y * 0.46);
+        grid = lerp(grid, float3(0.14, 0.26, 0.17), axes.x * 0.46);
+        return float4(lerp(grid, backdrop, smoothstep(9.0, 34.0, dist)), 1.0);
+    }
+
+    float3 n = normalize(surface.normal);
+    if (view.offsetAndMode.w == 3.0) {
+        float weight = saturate(surface.mask);
+        float3 cold = lerp(float3(0.08, 0.16, 0.39), float3(0.06, 0.80, 0.67), min(weight * 2.0, 1.0));
+        float3 hot = lerp(cold, float3(1.0, 0.29, 0.05), saturate(weight * 2.0 - 1.0));
+        return float4(hot * (0.81 + 0.19 * abs(n.z)), 1.0);
+    }
+    float3 v = normalize(eye - surface.world);
+    float roughness = view.colorAndRoughness.w;
+    float metallic = view.eyeAndMetallic.w;
+    float3 base = view.colorAndRoughness.rgb;
+    float ao = 1.0;
+    float3 emission = float3(0.0);
+    smartMaterial(int(view.extra.y), int(view.extra.x), surface.uv, surface.world - view.offsetAndMode.xyz,
+                  n, base, roughness, metallic);
+    if (view.extra.x >= 0.0) {
+        int layer = int(view.extra.x);
+        base *= pow(mapSample(surface.uv, layer), 2.2);
+        float3 orm = mapSample(surface.uv, layer + 2);
+        ao = orm.r;
+        roughness *= orm.g;
+        metallic *= orm.b;
+        emission = pow(mapSample(surface.uv, layer + 3), 2.2);
+        n = mappedNormal(n, ddx(surface.world), ddy(surface.world), ddx(surface.uv),
+                         ddy(surface.uv), mapSample(surface.uv, layer + 1) * 2.0 - 1.0);
+    }
+    float3 dielectric = lerp(float3(0.042), base, metallic);
+    float hemisphere = saturate(0.5 + n.z * 0.5);
+    float facing = saturate(dot(n, v));
+    float rim = pow(1.0 - facing, 3.0);
+    float environment = lighting[0].y;
+    float3 result = (base * lerp(0.24, 0.63, hemisphere) * (1.0 - metallic * 0.56)
+                   + dielectric * (0.14 + 0.21 * hemisphere + 0.16 * rim)) * ao * environment + emission;
+    for (uint i = 0; i < uint(lighting[0].x); ++i) {
+        Light light = readLight(i);
+        float range, falloff;
+        float3 l = incident(light, surface.world, range, falloff);
+        float3 h = normalize(l + v);
+        float key = saturate(dot(n, l));
+        float softness = light.kind == 3 ? min(0.45, light.radius / max(range, 0.01)) : 0.0;
+        float gloss = lerp(165.0, 7.0, saturate(roughness + softness));
+        float sheen = pow(saturate(dot(n, h)), gloss) * key * (0.35 + 0.45 * (1.0 - roughness));
+        float3 fresnel = lerp(dielectric, float3(1.0), pow(1.0 - saturate(dot(v, h)), 5.0));
+        result += light.color * light.strength * falloff *
+                  (base * (0.62 - metallic * 0.38) * key * ao + fresnel * sheen);
+    }
+    result = pow(saturate(result / (0.73 + result)), 1.0 / 1.75);
+    if (view.offsetAndMode.w == 1.0)
+        result = lerp(result, float3(0.90, 0.69, 0.44), rim * 0.2);
+    result = lerp(result, float3(0.18, 0.38, 0.73), surface.mask * 0.68);
+    return float4(result, 1.0);
+}
