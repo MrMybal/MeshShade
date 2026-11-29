@@ -37,7 +37,7 @@ MeshShade is a native C++20 and Vulkan 3D editor for artists, technical designer
 
 ## Installation
 
-On Windows x64, download the offline setup from the [release files](https://github.com/MrMybal/MeshShade/releases/tag/v0.10.1), or extract the portable archive in full and launch **MeshShade.exe**. Use a Vulkan 1.1-capable driver. Install Blender separately if your workflow uses Blender-backed tools. The Windows package includes the runtime and Python libraries for STEP and IFC.
+On Windows x64, the offline setup offers `%LOCALAPPDATA%\Programs\MeshShade` for the current user. You can choose another empty folder where you have write access. For a portable copy, extract the entire archive and launch **MeshShade.exe**. Use a Vulkan 1.1-capable driver. Install Blender separately if your workflow uses Blender-backed tools. The Windows package includes the runtime and Python libraries for STEP and IFC. [Release files](https://github.com/MrMybal/MeshShade/releases/tag/v0.10.1)
 
 In a CyInstaller installation, use **File → Check for updates…** for the update menu. The hosted feed needs release files that CyInstaller can read without GitHub authentication. The offline setup supports installation from a downloaded release asset. [Installation manual](Documentation/Documentation.html#/en/install)
 
