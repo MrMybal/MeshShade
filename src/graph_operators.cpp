@@ -49,15 +49,15 @@ int axis_of(const Json& params) {
 } // namespace
 
 void reserve_copies(Mesh& out, const Mesh& source, std::size_t count) {
-    if (source.vertices.size() > 500000 / count || source.indices.size() > 3000000 / count)
+    if (source.vertices.size() > mesh_vertex_limit / count || source.indices.size() > mesh_index_limit / count)
         throw Error("GraphLimit", "Procedural result exceeds the mesh capacity");
     out.vertices.reserve(source.vertices.size() * count);
     out.indices.reserve(source.indices.size() * count);
 }
 
 void append(Mesh& destination, const Mesh& mesh, glm::vec3 offset, glm::mat3 basis, bool reflected) {
-    if (destination.vertices.size() + mesh.vertices.size() > 500000 ||
-        destination.indices.size() + mesh.indices.size() > 3000000)
+    if (destination.vertices.size() + mesh.vertices.size() > mesh_vertex_limit ||
+        destination.indices.size() + mesh.indices.size() > mesh_index_limit)
         throw Error("GraphLimit", "Procedural result exceeds the mesh capacity");
     const auto start = static_cast<std::uint32_t>(destination.vertices.size());
     for (auto vertex : mesh.vertices) {
@@ -65,7 +65,8 @@ void append(Mesh& destination, const Mesh& mesh, glm::vec3 offset, glm::mat3 bas
         vertex.normal = glm::normalize(basis * vertex.normal);
         destination.vertices.push_back(vertex);
     }
-    if (!mesh.face_sizes.empty() || !destination.face_sizes.empty()) {
+    if (!mesh.face_sizes.empty() || !destination.face_sizes.empty() ||
+        !mesh.face_materials.empty() || !destination.face_materials.empty()) {
         for (auto face : mesh_faces(mesh)) {
             if (reflected) std::reverse(face.vertices.begin() + 1, face.vertices.begin() + face.size);
             for (unsigned i = 0; i < face.size; ++i) face.vertices[i] += start;

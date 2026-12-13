@@ -1,4 +1,4 @@
-meshshade_source(cyui MrMybal/CyUI 6ef01cfcdb197f3a89d64618ce5ef8818c704728 ../CyImgui_Interface)
+meshshade_source(cyui MrMybal/CyUI 1e9ed1f5fb6981fb54644184766c44a3cb93691e ../CyImgui_Interface)
 meshshade_source(imgui ocornut/imgui b916186e66aa3c02b72c6ca17455516512ed8049 ../Cyngine/third_party/_deps/imgui)
 meshshade_source(glfw glfw/glfw d9d6f0f1f967807ffade6598ea9a631ebaf37a56 ../Cyngine/third_party/_deps/glfw)
 meshshade_source(vulkan_headers KhronosGroup/Vulkan-Headers b26454f3ccd67e704117a39295fa13935fd3804c ../Cyngine/third_party/_deps/vulkan_headers)
@@ -38,6 +38,7 @@ find_program(SLANGC_EXECUTABLE NAMES slangc HINTS "${MESHSHADE_SHADERIXEL_DIR}/e
 set(shader_products)
 set(viewport_shader_includes
     "${PROJECT_SOURCE_DIR}/shaders/pbr_maps.slang"
+    "${PROJECT_SOURCE_DIR}/shaders/pbr_lighting.slang"
     "${PROJECT_SOURCE_DIR}/shaders/lights.slang"
     "${PROJECT_SOURCE_DIR}/shaders/material_layers.slang"
     "${PROJECT_SOURCE_DIR}/shaders/shaderixel_masks.slang")

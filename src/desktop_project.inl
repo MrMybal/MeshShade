@@ -7,7 +7,7 @@
         documentation_file = install_root / "Documentation" / "Documentation.html";
         welcome = application && initial.empty();
         saved_stamp = session.document_stamp();
-        if (!smoke) profile_file = editor_profile_path();
+        if (!smoke) profile_file = editor_profile_path(updates);
         if (!profile_file.empty()) {
             try {
                 if (std::filesystem::exists(profile_file)) {
@@ -17,7 +17,10 @@
                     show_scene = profile.value("scene_panel", true);
                     show_inspector = profile.value("properties_panel", true);
                     for (const auto& recent : profile.value("recent", Json::array())) {
-                        if (recent.is_string()) recent_projects.push_back(path_of(recent));
+                        if (recent.is_string()) {
+                            auto path = profile_project(recent, updates.portable_root());
+                            if (!path.empty()) recent_projects.push_back(std::move(path));
+                        }
                         if (recent_projects.size() == 8) break;
                     }
                 }
@@ -65,11 +68,20 @@
         try {
             std::filesystem::create_directories(profile_file.parent_path());
             auto recent = Json::array();
-            for (const auto& path : recent_projects) recent.push_back(cymcp::path_utf8(path));
+            const auto stored_path = [&](const std::filesystem::path& path) {
+                if (!path.empty() && !updates.portable_root().empty()) {
+                    const auto relative = std::filesystem::weakly_canonical(path)
+                        .lexically_relative(updates.portable_root());
+                    if (!relative.empty() && relative != "." && *relative.begin() != "..")
+                        return cymcp::path_utf8(relative);
+                }
+                return cymcp::path_utf8(path);
+            };
+            for (const auto& path : recent_projects) recent.push_back(stored_path(path));
             auto settings = std::filesystem::exists(profile_file)
                 ? read_json(profile_file, 64 * 1024) : Json::object();
             if (!settings.is_object()) return;
-            settings.update({{"recent", recent}, {"dock_width", dock_width},
+            settings.update({{"recent", recent}, {"last_project", stored_path(project_path)}, {"dock_width", dock_width},
                 {"scene_fraction", scene_fraction}, {"scene_panel", show_scene}, {"properties_panel", show_inspector}});
             write_json(profile_file, settings, 64 * 1024);
         } catch (const std::exception&) {

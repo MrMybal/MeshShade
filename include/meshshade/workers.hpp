@@ -5,6 +5,7 @@
 #include <filesystem>
 
 namespace meshshade {
+inline constexpr std::size_t max_scene_bytes = 1024ull * 1024 * 1024;
 
 std::filesystem::path path_of(const cymcp::Json& value);
 cymcp::Json read_json(const std::filesystem::path& path, std::size_t limit);

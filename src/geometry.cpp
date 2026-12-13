@@ -270,6 +270,74 @@ Mesh make_primitive(Primitive primitive) {
     throw std::invalid_argument("Unknown primitive");
 }
 
+Mesh make_frame(vec3 dimensions, float thickness, float chamfer) {
+    // The four strips wrap from the front lip through the opening and around the back.
+    const auto ring = [&](float inset, float y) {
+        const float x = dimensions.x * .5f - inset, z = dimensions.z * .5f - inset;
+        const float c = chamfer;
+        if (c == 0) return std::vector<vec3>{{-x,y,-z}, {x,y,-z}, {x,y,z}, {-x,y,z}};
+        return std::vector<vec3>{{-x+c,y,-z}, {x-c,y,-z}, {x,y,-z+c}, {x,y,z-c},
+                                  {x-c,y,z}, {-x+c,y,z}, {-x,y,z-c}, {-x,y,-z+c}};
+    };
+    const float depth = dimensions.y * .5f;
+    const std::array rings{ring(0, -depth), ring(thickness, -depth), ring(thickness, depth), ring(0, depth)};
+    const auto count = rings.front().size();
+    Mesh mesh;
+    for (std::size_t row = 0; row < rings.size(); ++row) {
+        const auto& a = rings[row];
+        const auto& b = rings[(row + 1) % rings.size()];
+        const float v = float(row) / 4.f;
+        for (std::size_t i = 0; i < count; ++i) {
+            const auto next = (i + 1) % count;
+            const auto first = static_cast<std::uint32_t>(mesh.vertices.size());
+            const float u = float(i) / float(count), end = float(i + 1) / float(count);
+            mesh.vertices.push_back({a[i], {}, {u, v}});
+            mesh.vertices.push_back({a[next], {}, {end, v}});
+            mesh.vertices.push_back({b[next], {}, {end, v + .25f}});
+            mesh.vertices.push_back({b[i], {}, {u, v + .25f}});
+            append_face(mesh, {{first, first + 1, first + 2, first + 3}, 4});
+        }
+    }
+    calculate_normals(mesh);
+    return mesh;
+}
+
+Mesh make_cable(float length, float sag, float radius, unsigned segments, unsigned sides) {
+    Mesh mesh;
+    const auto stride = sides + 1;
+    for (unsigned j = 0; j <= segments; ++j) {
+        const float t = float(j) / float(segments);
+        const vec3 center{length * (t - .5f), 0, -4.f * sag * t * (1.f - t)};
+        const auto tangent = glm::normalize(vec3(length, 0, 4.f * sag * (2.f * t - 1.f)));
+        const vec3 axis{0, 1, 0};
+        const auto up = glm::cross(tangent, axis);
+        for (unsigned i = 0; i <= sides; ++i) {
+            const float u = float(i) / float(sides);
+            const float angle = i == sides ? 0.f : tau * u;
+            const auto normal = axis * std::cos(angle) + up * std::sin(angle);
+            mesh.vertices.push_back({center + radius * normal, normal, {u, .25f + .75f * t}});
+            if (i == sides || j == segments) continue;
+            const auto a = j * stride + i;
+            append_face(mesh, {{a, a + 1, a + 1 + stride, a + stride}, 4});
+        }
+    }
+    for (unsigned cap = 0; cap < 2; ++cap) {
+        const auto start = cap ? segments * stride : 0u;
+        const auto first = static_cast<unsigned>(mesh.vertices.size());
+        const glm::vec2 uv{cap ? .75f : .25f, .125f};
+        mesh.vertices.push_back({{cap ? length * .5f : -length * .5f, 0, 0}, {}, uv});
+        for (unsigned i = 0; i < sides; ++i) {
+            const float angle = tau * float(i) / float(sides);
+            const auto tex = uv + .12f * glm::vec2(std::cos(angle), std::sin(angle));
+            mesh.vertices.push_back({mesh.vertices[start + i].position, {}, tex});
+            const auto a = first + 1 + i, b = first + 1 + (i + 1) % sides;
+            append_face(mesh, {{first, cap ? a : b, cap ? b : a, 0}, 3});
+        }
+    }
+    calculate_normals(mesh);
+    return mesh;
+}
+
 void calculate_normals(Mesh& mesh) {
     for (auto& vertex : mesh.vertices) vertex.normal = vec3{};
     for (std::size_t i = 0; i < mesh.indices.size(); i += 3) {
@@ -294,7 +362,7 @@ std::vector<MeshFace> mesh_faces(const Mesh& mesh) {
     while (first < mesh.indices.size()) {
         const auto size = mesh.face_sizes.empty() ? std::uint8_t{3} : mesh.face_sizes[faces.size()];
         const auto* corners = mesh.indices.data() + first;
-        faces.push_back({{corners[0], corners[1], corners[2], size == 4 ? corners[5] : 0}, size});
+        faces.push_back({{corners[0], corners[1], corners[2], size == 4 ? corners[5] : 0}, size, mesh.slot(faces.size())});
         first += size == 4 ? 6 : 3;
     }
     return faces;
@@ -305,6 +373,8 @@ void append_face(Mesh& mesh, const MeshFace& face) {
     const auto& v = face.vertices;
     mesh.indices.insert(mesh.indices.end(), {v[0], v[1], v[2]});
     if (face.size == 4) mesh.indices.insert(mesh.indices.end(), {v[0], v[2], v[3]});
+    if (face.material && mesh.face_materials.empty()) mesh.face_materials.resize(mesh.face_sizes.size());
+    if (face.material || !mesh.face_materials.empty()) mesh.face_materials.push_back(face.material);
     mesh.face_sizes.push_back(face.size);
 }
 
@@ -535,7 +605,7 @@ Mesh extract_sculpt_mask(const Mesh& mesh, float threshold, float thickness) {
         return (static_cast<std::uint64_t>(std::min(a, b)) << 32) | std::max(a, b);
     };
     const auto append = [&](Vertex vertex) {
-        if (out.vertices.size() == 500000) throw std::length_error("Mask extraction exceeds the vertex limit");
+        if (out.vertices.size() >= mesh_vertex_limit) throw std::length_error("Mask extraction exceeds the vertex limit");
         const auto index = static_cast<std::uint32_t>(out.vertices.size());
         vertex.mask = 0;
         out.vertices.push_back(vertex);
@@ -561,7 +631,7 @@ Mesh extract_sculpt_mask(const Mesh& mesh, float threshold, float thickness) {
     };
     const auto triangle = [&](std::uint32_t a, std::uint32_t b, std::uint32_t c) {
         if (a == b || a == c || b == c) return;
-        if (out.indices.size() == 3000000) throw std::length_error("Mask extraction exceeds the triangle limit");
+        if (out.indices.size() >= mesh_index_limit) throw std::length_error("Mask extraction exceeds the triangle limit");
         out.indices.insert(out.indices.end(), {a, b, c});
     };
     for (std::size_t offset = 0; offset < mesh.indices.size(); offset += 3) {
@@ -605,16 +675,21 @@ Mesh extract_sculpt_mask(const Mesh& mesh, float threshold, float thickness) {
 }
 
 Mesh subdivide(const Mesh& mesh) {
-    if (mesh.indices.size() > 750000) throw std::length_error("Subdivision exceeds the triangle limit");
+    if (mesh.indices.size() > mesh_index_limit / 4) throw std::length_error("Subdivision exceeds the triangle limit");
     Mesh out{mesh.vertices, {}, {}};
     out.indices.reserve(mesh.indices.size() * 4);
+    if (!mesh.face_materials.empty()) {
+        out.face_materials.reserve(mesh.indices.size() / 3 * 4);
+        for (std::size_t i = 0; i < mesh.face_count(); ++i)
+            out.face_materials.insert(out.face_materials.end(), mesh.face_width(i) / 3 * 4, mesh.slot(i));
+    }
     std::unordered_map<std::uint64_t, std::uint32_t> midpoints;
     const auto midpoint = [&](std::uint32_t a, std::uint32_t b) {
         const auto key = (static_cast<std::uint64_t>(std::min(a, b)) << 32) | std::max(a, b);
         const auto id = static_cast<std::uint32_t>(out.vertices.size());
         const auto [entry, inserted] = midpoints.emplace(key, id);
         if (inserted) {
-            if (id >= 500000) throw std::length_error("Subdivision exceeds the vertex limit");
+            if (id >= mesh_vertex_limit) throw std::length_error("Subdivision exceeds the vertex limit");
             const auto& first = mesh.vertices[a];
             const auto& second = mesh.vertices[b];
             out.vertices.push_back({(first.position + second.position) * 0.5f, {},

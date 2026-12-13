@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-set(MESHSHADE_VERSION "0.10.1" CACHE STRING "MeshShade release version")
+set(MESHSHADE_VERSION "0.12.1" CACHE STRING "MeshShade release version")
 project(MeshShade VERSION "${MESHSHADE_VERSION}" LANGUAGES C CXX)
 
 if(MSVC AND CMAKE_GENERATOR MATCHES "Ninja")
@@ -11,7 +11,7 @@ include(CTest)
 
 option(MESHSHADE_DESKTOP "Build the Vulkan desktop editor" ON)
 option(MESHSHADE_HTTP "Enable loopback automation for the desktop editor" ON)
-option(MESHSHADE_AI "Build the local Ollama design assistant" ${MESHSHADE_HTTP})
+option(MESHSHADE_AI "Build the local design assistant" ${MESHSHADE_HTTP})
 option(MESHSHADE_APP_LOCAL_CRT "Install the redistributable MSVC runtime with the Windows binaries" OFF)
 set(MESHSHADE_SHADERIXEL_DIR "" CACHE PATH "Optional Shaderixel checkout (local Slang compiler)")
 set(MESHSHADE_PYTHON_RUNTIME "" CACHE PATH "Optional embeddable Python runtime directory")
@@ -45,7 +45,7 @@ add_subdirectory("${cymcpsdk_SOURCE_DIR}" "${CMAKE_BINARY_DIR}/deps/cymcpsdk" EX
 
 add_library(meshshade_sdk STATIC src/animation.cpp src/bim.cpp src/geometry.cpp src/graph.cpp src/graph_operators.cpp src/modifiers.cpp
     src/paint.cpp src/physics.cpp src/plugins.cpp src/retopology.cpp src/rig.cpp src/session.cpp src/shaderixel_bake.cpp src/surface.cpp
-    src/textures.cpp src/workers.cpp)
+    src/textures.cpp src/sweep.cpp src/edge_wear.cpp src/workers.cpp)
 find_package(Threads REQUIRED)
 add_library(meshshade_shaderixel_baker STATIC third_party/shaderixel/mesh/MeshBake.cpp)
 target_compile_features(meshshade_shaderixel_baker PRIVATE cxx_std_20)
@@ -61,7 +61,13 @@ if(MESHSHADE_AI)
     if(NOT MESHSHADE_HTTP)
         message(FATAL_ERROR "MESHSHADE_AI requires MESHSHADE_HTTP")
     endif()
-    target_link_libraries(meshshade_sdk PRIVATE CyMCP::AI)
+    meshshade_source(cymodelhub MrMybal/CyModelHub bda477b76f563fef6b02213fe630a87530399c9f ../CyModelHub)
+    set(CYMODELHUB_BUILD_SERVICE OFF)
+    set(CYMODELHUB_BUILD_APP OFF)
+    set(CYMODELHUB_BUILD_TESTS OFF)
+    add_subdirectory("${cymodelhub_SOURCE_DIR}" "${CMAKE_BINARY_DIR}/deps/cymodelhub" EXCLUDE_FROM_ALL)
+    target_sources(meshshade_sdk PRIVATE src/session_ai.cpp)
+    target_link_libraries(meshshade_sdk PRIVATE CyMCP::AI CyModelHub::Client)
     target_compile_definitions(meshshade_sdk PUBLIC MESHSHADE_HAS_AI)
 endif()
 
@@ -83,6 +89,8 @@ if(MSVC)
 endif()
 
 set(meshshade_resources
+    "${PROJECT_SOURCE_DIR}/scripts/unreal_instances.py"
+    "${PROJECT_SOURCE_DIR}/scripts/unreal_decals.py"
     "${PROJECT_SOURCE_DIR}/scripts/blender_mesh.py"
     "${PROJECT_SOURCE_DIR}/scripts/blender_tools.py"
     "${PROJECT_SOURCE_DIR}/scripts/blender_physics.py"
@@ -112,6 +120,8 @@ if(TARGET meshshade-app)
 endif()
 install(TARGETS meshshade-cli RUNTIME DESTINATION bin)
 install(FILES ${meshshade_resources} DESTINATION bin/resources)
+install(DIRECTORY unreal/MeshShadeLive DESTINATION Unreal PATTERN "__pycache__" EXCLUDE)
+install(FILES scripts/unreal_instances.py DESTINATION Unreal/MeshShadeLive/Content/Python RENAME meshshade_instances.py)
 install(DIRECTORY plugins/ DESTINATION bin/resources/plugins PATTERN "__pycache__" EXCLUDE)
 if(MESHSHADE_PYTHON_RUNTIME)
     install(DIRECTORY "${MESHSHADE_PYTHON_RUNTIME}/" DESTINATION bin/resources/python)
@@ -137,6 +147,10 @@ install(FILES README.md README.fr.md VERSION.md VERSION.fr.md CHANGELOG.md LICEN
     DESTINATION share/MeshShade)
 install(DIRECTORY Documentation/ DESTINATION Documentation)
 install(FILES third_party/shaderixel/NOTICE.md DESTINATION share/MeshShade/licenses RENAME Shaderixel.md)
+if(MESHSHADE_AI)
+    install(FILES "${cymodelhub_SOURCE_DIR}/LICENSE-MIT"
+        DESTINATION share/MeshShade/licenses RENAME CyModelHub-Client.txt)
+endif()
 install(FILES .cyinstaller/LICENSE.engine DESTINATION share/MeshShade/licenses RENAME CyInstaller.txt)
 install(FILES "${cymcpsdk_SOURCE_DIR}/LICENSE" DESTINATION share/MeshShade/licenses RENAME CyMCPSDK.txt)
 install(FILES "${cymcpsdk_SOURCE_DIR}/third_party/nlohmann/LICENSE.MIT"
@@ -153,6 +167,11 @@ if(MESHSHADE_HTTP)
 endif()
 
 if(BUILD_TESTING)
+    if(MESHSHADE_AI)
+        add_executable(meshshade_modelhub_fixture tests/modelhub_completion_fixture.cpp)
+        target_compile_features(meshshade_modelhub_fixture PRIVATE cxx_std_20)
+        set_target_properties(meshshade_modelhub_fixture PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
+    endif()
     if(MESHSHADE_DESKTOP AND MESHSHADE_HTTP)
         add_executable(meshshade_mcp_probe tests/mcp_discovery_probe.cpp)
         target_link_libraries(meshshade_mcp_probe PRIVATE CyMCP::MCP)

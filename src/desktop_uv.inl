@@ -1,14 +1,16 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
     void refresh_uv_mesh(const Object& object) {
-        if (uv_mesh == object.mesh) return;
+        const auto slot = inspector.id == object.id ? inspector.slot : 0;
+        if (uv_mesh == object.mesh && uv_slot == slot) return;
+        uv_slot = slot;
         uv_mesh = object.mesh;
         uv_lookup.clear();
         uv_issue.clear();
         uv_zoom = 1;
         uv_pan = {};
         try {
-            uv_lookup = index_paint_uv(*uv_mesh, {});
+            uv_lookup = index_paint_uv(*uv_mesh, {}, {uv_preview_side, slot});
         } catch (const std::exception& failure) {
             uv_issue = failure.what();
         }
@@ -26,7 +28,7 @@
         constexpr int slots[]{0, 1, 2, 2, 3, 0};
         const bool scalar = channel == PaintChannel::roughness || channel == PaintChannel::metallic;
         const int component = channel == PaintChannel::roughness ? 1 : 2;
-        const auto& material = object.material;
+        const auto& material = inspector.active(object);
         const auto factor = channel == PaintChannel::roughness ? material.render_roughness() : material.render_metallic();
         const vec3 fallback = channel == PaintChannel::color ? glm::pow(material.render_color(), vec3(1.f / 2.2f)) :
             channel == PaintChannel::normal ? vec3(.5f, .5f, 1.f) :
@@ -37,17 +39,24 @@
         uv_fallback = fallback;
         uv_mask = std::move(mask);
         uv_material_atlas = material.textures;
-        const auto* pixels = material.textures ? material.textures->rgba.data() +
-                                                   slots[uv_channel] * TextureSet::layer_bytes : nullptr;
+        const auto* image = material.textures ? material.textures->images[slots[uv_channel]].get() : nullptr;
         auto* dest = static_cast<std::uint8_t*>(texture.GetPixels());
-        for (std::size_t i = 0; i < TextureSet::layer_bytes; i += 4) {
+        for (std::size_t i = 0; i < uv_preview_side * uv_preview_side * 4; i += 4) {
             auto color = fallback;
-            if (channel == PaintChannel::mask && uv_mask)
-                color = vec3(std::lerp(1.f, (*uv_mask)[i] / 255.f, (*uv_mask)[i + 3] / 255.f));
-            else if (channel != PaintChannel::mask && pixels) {
-                if (scalar) color = vec3(pixels[i + component] / 255.f * factor);
+            if (channel == PaintChannel::mask && uv_mask) {
+                const auto size = material.paint->resolution;
+                const auto x = (i / 4 % uv_preview_side) * size / uv_preview_side;
+                const auto y = (i / 4 / uv_preview_side) * size / uv_preview_side;
+                const auto j = (y * size + x) * 4;
+                color = vec3(std::lerp(1.f, (*uv_mask)[j] / 255.f, (*uv_mask)[j + 3] / 255.f));
+            }
+            else if (channel != PaintChannel::mask && image) {
+                const auto x = (i / 4 % uv_preview_side) * image->width / uv_preview_side;
+                const auto y = (i / 4 / uv_preview_side) * image->height / uv_preview_side;
+                const auto* pixels = image->rgba.data() + (y * image->width + x) * 4;
+                if (scalar) color = vec3(pixels[component] / 255.f * factor);
                 else {
-                    color = vec3(pixels[i], pixels[i + 1], pixels[i + 2]) / 255.f;
+                    color = vec3(pixels[0], pixels[1], pixels[2]) / 255.f;
                     if (channel == PaintChannel::color) color *= fallback;
                 }
             }
@@ -148,8 +157,10 @@
         draw.PopClipRect();
         draw.AddLine({top.x, end.y - 28}, {end.x, end.y - 28}, p.line);
         ImGui::SetCursorPos({12, std::max(0.f, view.height - 24)});
+        const auto& canvas = inspector.active(*object).paint;
+        const int size_px = canvas ? canvas->resolution : default_paint_side;
         if (uv_issue.empty())
-            ImGui::TextColored(cyui::vec(p.textFaint), "%d × %d     %.0f%%", TextureSet::side, TextureSet::side, uv_zoom * 100.f);
+            ImGui::TextColored(cyui::vec(p.textFaint), "%d × %d     %.0f%%", size_px, size_px, uv_zoom * 100.f);
         else if (cyui::ghostButton("UV layout needs attention", {179, 22}) || ImGui::IsItemHovered())
             ImGui::SetTooltip("%s", uv_issue.c_str());
         finish_paint(scene, 2);

@@ -165,11 +165,11 @@
         ImGui::Separator();
         section_title("UV and exchange");
         ImGui::BeginDisabled(file_job.valid() || object->design ||
-            (object->material.paint && !object->material.paint->empty_pixels()) || !object->sculpt_levels.empty());
+            (inspector.active(*object).paint && !inspector.active(*object).paint->empty_pixels()) || !object->sculpt_levels.empty());
         if (cyui::ghostButton("Unwrap UV islands", {-1, 29}))
             start_task("mesh.blender_edit", {{"id", object->id}, {"method", "uv"}}, "UV unwrap");
         ImGui::EndDisabled();
-        ImGui::BeginDisabled(file_job.valid() || !object->material.textures);
+        ImGui::BeginDisabled(file_job.valid() || !inspector.active(*object).textures);
         if (cyui::ghostButton("Export PBR maps", {-1, 29})) {
             material_target = object->id;
             next_file = FileAction::paint_export;
@@ -286,7 +286,7 @@
             ImGui::SliderFloat("##bar-opacity", &paint_brush.opacity, .01f, 1, "Opacity %.2f");
         }
         ImGui::SetCursorPos({rect.width - 115, 5});
-        ImGui::BeginDisabled(!object || !object->material.textures || file_job.valid());
+        ImGui::BeginDisabled(!object || !inspector.active(*object).textures || file_job.valid());
         if (cyui::ghostButton("Export PBR", {105, 27})) {
             material_target = object->id;
             next_file = FileAction::paint_export;

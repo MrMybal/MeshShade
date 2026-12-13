@@ -5,21 +5,32 @@
 #define STB_IMAGE_IMPLEMENTATION
 #define STBI_ONLY_PNG
 #define STBI_NO_STDIO
-#define STBI_MAX_DIMENSIONS 8192
 #include <stb_image.h>
 
 #include <algorithm>
-#include <cmath>
+#include <limits>
+#include <mutex>
+#include <map>
 #include <fstream>
 
 namespace meshshade {
 using cymcp::Json;
 using cymcp::Error;
 
-static void read_png(const std::filesystem::path& path, std::uint8_t* output) {
+static std::shared_ptr<const TextureImage> read_png(const std::filesystem::path& path, bool flip_green) {
+    using Key = std::tuple<std::filesystem::path, bool, std::filesystem::file_time_type, std::uintmax_t>;
+    static std::mutex mutex;
+    static std::map<Key, std::weak_ptr<const TextureImage>> cache;
     std::error_code error;
     const auto size = std::filesystem::file_size(path, error);
-    if (error || size > 64 * 1024 * 1024) throw Error("TextureRead", "Cannot read PNG: " + cymcp::path_utf8(path));
+    if (error || size > std::numeric_limits<int>::max()) throw Error("TextureRead", "Cannot read PNG: " + cymcp::path_utf8(path));
+    const Key key{path, flip_green, std::filesystem::last_write_time(path, error), size};
+    if (error) throw Error("TextureRead", "Cannot stat PNG: " + cymcp::path_utf8(path));
+    {
+        std::lock_guard lock(mutex);
+        if (const auto found = cache.find(key); found != cache.end())
+            if (auto existing = found->second.lock()) return existing;
+    }
     std::vector<std::uint8_t> bytes(static_cast<std::size_t>(size));
     std::ifstream file(path, std::ios::binary);
     if (!file.read(reinterpret_cast<char*>(bytes.data()), static_cast<std::streamsize>(bytes.size())))
@@ -29,51 +40,35 @@ static void read_png(const std::filesystem::path& path, std::uint8_t* output) {
     const Image pixels(stbi_load_from_memory(bytes.data(), static_cast<int>(bytes.size()),
                        &width, &height, &channels, 4), stbi_image_free);
     if (!pixels) throw Error("TextureRead", "Invalid or oversized PNG: " + cymcp::path_utf8(path));
-    const auto size_out = static_cast<int>(TextureSet::side);
-    for (int y = 0; y < size_out; ++y) {
-        const float row = std::clamp((static_cast<float>(y) + 0.5f) * static_cast<float>(height) /
-                                     static_cast<float>(size_out) - 0.5f, 0.0f, static_cast<float>(height - 1));
-        const int y0 = static_cast<int>(row);
-        const int y1 = std::min(y0 + 1, height - 1);
-        const float fy = row - static_cast<float>(y0);
-        for (int x = 0; x < size_out; ++x) {
-            const float col = std::clamp((static_cast<float>(x) + 0.5f) * static_cast<float>(width) /
-                                         static_cast<float>(size_out) - 0.5f, 0.0f, static_cast<float>(width - 1));
-            const int x0 = static_cast<int>(col);
-            const int x1 = std::min(x0 + 1, width - 1);
-            const float fx = col - static_cast<float>(x0);
-            for (int channel = 0; channel < 4; ++channel) {
-                const auto* image = pixels.get();
-                const auto p = [&](int u, int v) { return image[(v * width + u) * 4 + channel]; };
-                const auto hi = std::lerp(float(p(x0, y0)), float(p(x1, y0)), fx);
-                const auto lo = std::lerp(float(p(x0, y1)), float(p(x1, y1)), fx);
-                output[(y * size_out + x) * 4 + channel] = static_cast<std::uint8_t>(std::lround(std::lerp(hi, lo, fy)));
-            }
-        }
-    }
+    auto result = std::make_shared<TextureImage>();
+    result->width = static_cast<std::uint32_t>(width);
+    result->height = static_cast<std::uint32_t>(height);
+    result->rgba.assign(pixels.get(), pixels.get() + std::size_t(width) * height * 4);
+    if (flip_green)
+        for (std::size_t i = 1; i < result->rgba.size(); i += 4) result->rgba[i] = 255 - result->rgba[i];
+    std::lock_guard lock(mutex);
+    if (cache.size() > 256) std::erase_if(cache, [](const auto& pair) { return pair.second.expired(); });
+    cache[key] = result;
+    return result;
 }
 
 std::shared_ptr<const TextureSet> load_textures(const Json& maps) {
-    constexpr std::array names{"base_color", "normal", "orm", "emissive", "mesh_maps"};
-    constexpr std::array<std::array<std::uint8_t, 4>, TextureSet::layers> defaults{{
-        {255, 255, 255, 255}, {128, 128, 255, 255}, {255, 255, 255, 255}, {0, 0, 0, 255}, {255, 0, 0, 255}}};
+    static const auto defaults = [] {
+        constexpr std::array<std::array<std::uint8_t, 4>, TextureSet::layers> colors{{
+            {255, 255, 255, 255}, {128, 128, 255, 255}, {255, 255, 255, 255}, {0, 0, 0, 255}, {255, 0, 0, 255},
+            {0, 0, 128, 255}, {0, 0, 128, 255}, {128, 128, 255, 255}}};
+        std::array<std::shared_ptr<const TextureImage>, TextureSet::layers> images;
+        for (std::size_t i = 0; i < images.size(); ++i)
+            images[i] = std::make_shared<TextureImage>(TextureImage{1, 1, {colors[i].begin(), colors[i].end()}});
+        return images;
+    }();
     auto result = std::make_shared<TextureSet>();
     result->files = maps;
     result->directx_normal = maps.value("directx_normal", false);
-    result->rgba.resize(TextureSet::byte_size);
-    for (std::size_t layer = 0; layer < names.size(); ++layer) {
-        auto* output = result->rgba.data() + layer * TextureSet::layer_bytes;
-        if (const auto file = maps.find(names[layer]); file != maps.end()) {
-            read_png(path_of(*file), output);
-        } else {
-            for (std::size_t byte = 0; byte < TextureSet::layer_bytes; byte += 4)
-                std::ranges::copy(defaults[layer], output + byte);
-        }
-    }
-    if (result->directx_normal && maps.contains("normal")) {
-        auto* normal = result->rgba.data() + TextureSet::layer_bytes;
-        for (std::size_t i = 1; i < TextureSet::layer_bytes; i += 4) normal[i] = 255 - normal[i];
-    }
+    result->images = defaults;
+    for (std::size_t i = 0; i < TextureSet::layers; ++i)
+        if (const auto file = maps.find(TextureSet::names[i]); file != maps.end())
+            result->images[i] = read_png(path_of(*file), i == 7 || (i == 1 && result->directx_normal));
     return result;
 }
 

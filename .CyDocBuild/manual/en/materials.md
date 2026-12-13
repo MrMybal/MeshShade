@@ -5,16 +5,45 @@ description: Work with PBR layers and maps, physics caches and Vulkan rendering.
 section: MeshShade manual
 parent: overview
 order: 5
-revision: 1
+revision: 4
 ---
 
 # Paint, simulate and render
 
 ## PBR painting {#paint}
 
-Use **Paint → 3D**, **Split** or **UV**. Edit color, roughness, metalness, normals and other supported channels on the same surface. Layers offer masks, opacity and blending. Use **Simulate spread** for diffusion and runoff on the UV islands, **Contact deposition** to project a brush path, and **Baked emitter contact** to use a cached rigid-body trajectory. Painting uses 512 × 512 textures per material. Try **Aster** for layered painting or **Enamel** for painted normals.
+Use **Paint → 3D**, **Split** or **UV**. Edit color, roughness, metalness, normals and other supported channels on the same surface. Layers offer masks, opacity and blending. Use **Simulate spread** for diffusion and runoff on the UV islands, **Contact deposition** to project a brush path, and **Baked emitter contact** to use a cached rigid-body trajectory. Set **Material → Paint canvas** before painting and press Enter. Each slot starts at 512 px and accepts a square canvas up to 8192 px. Clear painted pixels before resizing. Try **Aster** for layered painting or **Enamel** for painted normals.
 
 The **Material** tab imports Shaderixel presets and maps by a common filename prefix. **Bake mesh maps** uses Shaderixel's baker for occlusion, convexity, concavity and thickness. Keep the UVs in the 0–1 tile. Use the DirectX option when importing an ORM map with the corresponding normal orientation.
+
+## Multiple materials on one object {#slots}
+
+1. In **Model → Mesh tools → Face**, select faces. Hold Shift to extend the selection.
+2. Open **Material**, select an existing slot or click **+ Add material**, then **Assign to selected faces**. A quad always uses one slot. **Assign to all faces** replaces every assignment.
+3. Edit the color, roughness and metalness or load PBR maps for the selected slot. Each map keeps its own dimensions, including rectangular PNGs. Reused images share storage. The number of maps depends on device limits and available memory.
+4. Save the project or export a GLB. Keep the referenced PNGs with the project. Removing a slot sends its faces to slot 0. Multi-material projects require a reader supporting project version 6.
+
+The **+** menu also creates a **Hollow frame** with adjustable corners and a **Cable or rod** with adjustable sag. Set sag to zero for a straight rod.
+
+## Shaderixel coatings and Unreal {#coatings}
+
+1. Select the object and its slot in **Material**. **Load preset or SXL** accepts layer JSON and Patina-style SXL1 v2 coatings. A file named `Name_Patina.sxl` uses `T_Name_Patina.png`, `T_Name_Deposit.png` and `T_Name_Detail_N.png` from the same directory or a neighboring `Textures` directory. Both masks are linear. The detail normal uses DirectX conventions.
+2. Adjust **Wear**, **Dust**, **Scuffs**, **Runoff** and the palette. **Tiling, detail and finish** controls scale, detail normal, finish and emission. The editor displays sRGB swatches. SDK and instance values are linear. Dragging uses a raster preview and commits one undo step.
+3. **Manage slots and faces → Copy slot from scene** creates an independent variant that shares the images. Assign the new slot to the desired faces. **Save coating preset** writes reusable JSON. Keep the referenced PNGs with the project. Reimport the SXL to reload parameters and external PNGs. MeshShade evaluates the Patina coating model. Graph rewiring and internal pixel edits stay in Shaderixel.
+4. **Export Unreal instances** writes a JSON manifest for visible objects. Each coating slot references an instance, a parent and three shared textures. Run `bin/resources/unreal_instances.py` inside Unreal Editor with Python and Editor Scripting Utilities enabled. Set `MESHSHADE_INSTANCES` to the manifest path before launching Unreal. An opaque **Default Lit** parent must already exist at **Unreal parent**. Import the PNGs into a `Textures` directory alongside `Materials` or set `MESHSHADE_TEXTURES` to their Unreal directory. Disable sRGB and use Normalmap compression for the normal.
+5. The script creates or updates instances under `/Game/MeshShade/<manifest name>`. Give each scene a distinct manifest name. The log shows which slots to assign. Meshes stay untouched. Regular GLB and BLEND export flattens the finish to one PBR tile. Outside 0–1 UVs, noninteger tiling can repeat differently from the parent. The instance manifest excludes mesh paint layers.
+
+## Edge wear and live links {#live}
+
+**Auto edge wear** measures convex creases across UV seams and material boundaries. Increase **Wear** to expose the alloy. Increase **VertexWear** to limit the effect to edges. At 1, flat areas stay painted. At 0, wear follows the Patina texture alone. The editable mesh and sculpt mask stay intact. The preview creates an inner ring on affected faces when the geometry budget allows it. Rigged or very dense meshes use existing vertices, so a sparse face can receive a broader gradient.
+
+For Unreal, export a static **FBX** through Blender with edge wear enabled. Set **Vertex Color Import Option** to **Replace**. The parent must read the red vertex channel through **VertexWear**. A legacy parent can still use a value of 0. GLB and BLEND bake the shared texture tile without this per-vertex effect.
+
+1. Choose a slot in **Material** and use **Link SXL on save...** to select a Patina SXL. This loads its parameters immediately. A subsequent save in Shaderixel reloads its named parameters. A change to an external PNG refreshes the linked slot in MeshShade. An incomplete save keeps the last valid data. **Unlink Shaderixel** keeps the current settings.
+2. With Unreal closed, copy the installed `Unreal/MeshShadeLive` folder into your project's `Plugins` folder. Enable MeshShade Live, Python Editor Script Plugin and Editor Scripting Utilities. Prepare the parent and textures as above. The editor plugin runs automatically.
+3. Choose **Link Unreal...** in MeshShade and select `Saved/MeshShade/Live.json` in that Unreal project. Assign each generated `/Game/MeshShade/Live/MI_MeshShade_<object ID>_<slot>` once. The plugin saves changes to these dedicated assets after each committed edit. Use one linked scene per Unreal project to avoid reusing instance IDs. **Disconnect Unreal** stops publishing edits.
+
+Links last for the current editing session. The direction is Shaderixel → MeshShade → Unreal. The editor reuses existing texture assets. Reimport externally edited images and geometry in Unreal as needed. For automation, use `live=true` with `material.shaderixel_import` or `scene.export_unreal_materials`. A headless client calls `scene.sync_links` to poll. Use `mesh.edge_mask` to inspect the mask.
 
 ## Physics {#physics}
 
@@ -23,3 +52,5 @@ Assign collision, rigid-body, cloth, soft-body or particle settings in **Physics
 ## Vulkan render {#render}
 
 Use **Path** for progressive previews. MeshShade uses GPU ray queries when Vulkan supports them, with a Vulkan BVH backend available on other supported devices. Configure lights under **Edit → Scene lighting**. **Render** exports a PNG from the current camera. The render settings offer up to 4096 × 4096 pixels and 64 samples, with GPU denoising for path tracing.
+
+Each mesh supports up to one million triangles. The path tracer counts visible objects and array copies together. Its capacity depends on Vulkan buffer limits and available memory. Use `render.image` to check `triangles` and the theoretical `path_capacity` for the selected backend. A project or worker request can occupy up to 1 GiB of JSON.

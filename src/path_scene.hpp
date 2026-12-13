@@ -3,6 +3,7 @@
 
 #include "meshshade/session.hpp"
 #include <glm/vec4.hpp>
+#include <unordered_map>
 
 namespace meshshade {
 
@@ -17,13 +18,12 @@ struct PathTriangle {
 };
 
 struct PathScene {
-    static constexpr std::size_t triangle_limit = 200000;
     std::vector<PathNode> nodes;
     std::vector<PathTriangle> triangles;
 };
 
 std::size_t count_triangles(const Scene& scene);
-PathScene build_path_scene(const Scene& scene, const std::vector<std::shared_ptr<const TextureSet>>& atlas,
-                           std::span<const int> smart_slots);
+PathScene build_path_scene(const Scene& scene, const std::unordered_map<const TextureSet*, std::size_t>& atlas,
+                           const std::vector<std::vector<int>>& smart_slots, bool hardware);
 
 } // namespace meshshade

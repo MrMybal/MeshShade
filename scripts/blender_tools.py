@@ -50,18 +50,13 @@ def mesh_object(entry, weld=False, use_polygons=False):
         layer = mesh.uv_layers.new(name="UVMap")
         for loop in mesh.loops:
             layer.uv[loop.index].vector = entry["uv"][loop.vertex_index]
-    if weld:
-        bm = bmesh.new()
-        try:
-            bm.from_mesh(mesh)
-            bmesh.ops.remove_doubles(bm, verts=list(bm.verts), dist=1e-6)
-            bmesh.ops.recalc_face_normals(bm, faces=list(bm.faces))
-            bm.to_mesh(mesh)
-        finally:
-            bm.free()
-    material = entry.get("material")
-    if material:
-        surface = bpy.data.materials.new(entry.get("name", "MeshShade Material"))
+    if "vertex_wear" in entry:
+        colors = mesh.color_attributes.new(name="EdgeWear", type="FLOAT_COLOR", domain="POINT")
+        colors.data.foreach_set("color", [c for value in entry["vertex_wear"] for c in (value, 0., 0., 1.)])
+        mesh.color_attributes.active_color = colors
+    materials = [entry["material"], *entry.get("extra_materials", ())] if "material" in entry else []
+    for material in materials:
+        surface = bpy.data.materials.new(material.get("name") or entry.get("name", "MeshShade Material"))
         surface.diffuse_color = (*material["color"], 1)
         surface.roughness = material["roughness"]
         surface.metallic = material["metallic"]
@@ -81,15 +76,38 @@ def mesh_object(entry, weld=False, use_polygons=False):
             return node.outputs["Color"]
 
         if "base_color" in maps:
-            links.new(texture("base_color", "sRGB"), principled.inputs["Base Color"])
+            base_color = texture("base_color", "sRGB")
+            links.new(base_color, principled.inputs["Base Color"])
+            if "decal_opacity" in material:
+                alpha = base_color.node.outputs["Alpha"]
+                if material["decal_opacity"] != 1:
+                    factor = nodes.new("ShaderNodeMath")
+                    factor.operation = "MULTIPLY"
+                    links.new(alpha, factor.inputs[0])
+                    factor.inputs[1].default_value = material["decal_opacity"]
+                    alpha = factor.outputs[0]
+                links.new(alpha, principled.inputs["Alpha"])
+                if hasattr(surface, "surface_render_method"):
+                    surface.surface_render_method = "BLENDED"
+                else:
+                    surface.blend_method = "BLEND"
+                surface.use_backface_culling = False
         if "emissive" in maps:
             links.new(texture("emissive", "sRGB"), principled.inputs["Emission Color"])
-            principled.inputs["Emission Strength"].default_value = 1
+            principled.inputs["Emission Strength"].default_value = material.get("emissive_strength", 1)
         if "orm" in maps:
             channels = nodes.new("ShaderNodeSeparateColor")
             links.new(texture("orm"), channels.inputs["Color"])
             links.new(channels.outputs["Green"], principled.inputs["Roughness"])
             links.new(channels.outputs["Blue"], principled.inputs["Metallic"])
+            # Blender's glTF exporter reads occlusion from this named group input.
+            group = bpy.data.node_groups.get("glTF Material Output")
+            if group is None:
+                group = bpy.data.node_groups.new("glTF Material Output", "ShaderNodeTree")
+                group.interface.new_socket(name="Occlusion", in_out="INPUT", socket_type="NodeSocketFloat")
+            output = nodes.new("ShaderNodeGroup")
+            output.node_tree = group
+            links.new(channels.outputs["Red"], output.inputs["Occlusion"])
         if "normal" in maps:
             normal = nodes.new("ShaderNodeNormalMap")
             color = texture("normal")
@@ -108,12 +126,33 @@ def mesh_object(entry, weld=False, use_polygons=False):
             links.new(color, normal.inputs["Color"])
             links.new(normal.outputs["Normal"], principled.inputs["Normal"])
         mesh.materials.append(surface)
+    if "face_materials" in entry:
+        slots = entry["face_materials"]
+        if not use_polygons and entry.get("face_sizes"):
+            slots = [slot for slot, size in zip(slots, entry["face_sizes"]) for _ in range(size - 2)]
+        if len(slots) != len(mesh.polygons):
+            raise ValueError("Material assignments do not match polygons")
+        # Blender edits need real slots for BMesh and evaluated modifiers to retain the indices.
+        if not materials:
+            for i in range(max(slots) + 1):
+                mesh.materials.append(bpy.data.materials.new(f"Slot {i}"))
+        mesh.polygons.foreach_set("material_index", slots)
+        mesh.update()
+    if weld:
+        bm = bmesh.new()
+        try:
+            bm.from_mesh(mesh)
+            bmesh.ops.remove_doubles(bm, verts=list(bm.verts), dist=1e-6)
+            bmesh.ops.recalc_face_normals(bm, faces=list(bm.faces))
+            bm.to_mesh(mesh)
+        finally:
+            bm.free()
     return obj
 
 
 def polygon_loops(mesh):
     if not any(poly.loop_total == 4 for poly in mesh.polygons):
-        yield from (tuple(triangle.loops) for triangle in mesh.loop_triangles)
+        yield from ((tuple(triangle.loops), triangle.material_index) for triangle in mesh.loop_triangles)
         return
     by_polygon = {}
     for triangle in mesh.loop_triangles:
@@ -124,9 +163,10 @@ def polygon_loops(mesh):
             a, b = by_polygon[polygon.index]
             if loops[0] not in set(a).intersection(b):
                 loops = loops[1:] + loops[:1]
-            yield loops
+            yield loops, polygon.material_index
         else:
-            yield from by_polygon[polygon.index]
+            for loops in by_polygon[polygon.index]:
+                yield loops, polygon.material_index
 
 
 def extract(source, use_uv=True, original=False, transform=None):
@@ -136,7 +176,7 @@ def extract(source, use_uv=True, original=False, transform=None):
         mesh.calc_loop_triangles()
         if not mesh.loop_triangles:
             return None
-        if len(mesh.vertices) > 500_000 or len(mesh.loop_triangles) > 1_000_000:
+        if len(mesh.vertices) > 3_000_000 or len(mesh.loop_triangles) > 1_000_000:
             raise ValueError(f"Mesh exceeds the document limit: {source.name}")
         matrix = transform if transform is not None else evaluated.matrix_world
         linear = matrix.to_3x3()
@@ -150,7 +190,10 @@ def extract(source, use_uv=True, original=False, transform=None):
         else:
             positions = [tuple((linear @ vert.co) * unit) for vert in mesh.vertices]
             source_indices = list(range(len(positions)))
-        for polygon in polygon_loops(mesh):
+        slots = []
+        for polygon, slot in polygon_loops(mesh):
+            if len(mesh.materials) > 1:
+                slots.append(slot)
             loops = (polygon[0], *reversed(polygon[1:])) if reverse else polygon
             face = []
             for index in loops:
@@ -175,14 +218,19 @@ def extract(source, use_uv=True, original=False, transform=None):
         if 4 in sizes:
             entry["face_sizes"] = sizes
         entry.update(positions=positions, indices=indices)
-        if len(positions) > 500_000:
+        if len(positions) > 3_000_000:
             raise ValueError(f"Mesh exceeds the document limit after splitting UV seams: {source.name}")
         if original:
             entry["_source_indices"] = source_indices
-        if mesh.materials and mesh.materials[0]:
-            material = mesh.materials[0]
-            entry["material"] = {"color": tuple(material.diffuse_color[:3]),
-                                 "roughness": material.roughness, "metallic": material.metallic}
+        if mesh.materials:
+            materials = [{"name": mat.name, "color": tuple(mat.diffuse_color[:3]),
+                          "roughness": mat.roughness, "metallic": mat.metallic} if mat else
+                         {"color": (0.8, 0.8, 0.8), "roughness": 0.5, "metallic": 0}
+                         for mat in mesh.materials]
+            entry["material"] = materials[0]
+            if slots:
+                entry["extra_materials"] = materials[1:]
+                entry["face_materials"] = slots
         return entry
     finally:
         if evaluated is not None:
@@ -425,11 +473,13 @@ def export_scene(request):
     target = Path(request["path"]).absolute()
     extension = target.suffix.lower()
     writers = {".blend": (bpy.ops.wm.save_as_mainfile, {"check_existing": False}),
+               ".fbx": (bpy.ops.export_scene.fbx, {"bake_anim": False, "colors_type": "LINEAR",
+                                                  "use_custom_props": False, "add_leaf_bones": False}),
                ".obj": (bpy.ops.wm.obj_export, {}),
                ".glb": (bpy.ops.export_scene.gltf, {"export_format": "GLB"}),
                ".stl": (bpy.ops.wm.stl_export, {}), ".ply": (bpy.ops.wm.ply_export, {})}
     if extension not in writers:
-        raise ValueError("Unsupported format. Choose BLEND, GLB, OBJ, STL or PLY")
+        raise ValueError("Unsupported format. Choose BLEND, GLB, FBX, OBJ, STL or PLY")
     writer, options = writers[extension]
     if extension == ".glb" and animated:
         options["export_animation_mode"] = "SCENE"

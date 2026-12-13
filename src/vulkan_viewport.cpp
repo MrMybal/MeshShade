@@ -13,6 +13,8 @@
 #include <glm/gtc/matrix_inverse.hpp>
 #include <algorithm>
 #include <array>
+#include <bit>
+#include <unordered_map>
 #include <cmath>
 #include <cstring>
 #include <fstream>
@@ -69,6 +71,7 @@ struct Frame {
     Image depth, color;
     Buffer geometry, path_data, lights, texture_upload;
     std::uint64_t lights_revision = std::numeric_limits<std::uint64_t>::max();
+    std::uint64_t material_revision = std::numeric_limits<std::uint64_t>::max();
     VkDescriptorSet path_set{};
     std::uint64_t atlas_version{};
     std::uint64_t history_version{};
@@ -76,7 +79,7 @@ struct Frame {
     std::uint64_t path_revision = std::numeric_limits<std::uint64_t>::max();
     VkDeviceSize index_offset{};
     std::vector<std::shared_ptr<const Mesh>> uploaded;
-    std::vector<Range> ranges;
+    std::vector<std::vector<Range>> ranges;
 };
 
 struct PathHistory {
@@ -113,7 +116,7 @@ struct VulkanViewport::Impl {
     VkRenderPass pass{};
     VkSampleCountFlagBits viewport_samples = VK_SAMPLE_COUNT_1_BIT;
     VkPipelineLayout layout{};
-    VkPipeline pipeline{};
+    VkPipeline pipeline{}, decal_pipeline{};
     VkDescriptorSetLayout path_descriptors{};
     VkPipelineLayout path_layout{};
     VkPipeline path_pipeline{};
@@ -126,7 +129,12 @@ struct VulkanViewport::Impl {
     VkSampler atlas_sampler{};
     std::uint64_t atlas_version{};
     std::vector<std::shared_ptr<const TextureSet>> atlas_contents;
-    std::vector<int> smart_slots;
+    std::vector<std::vector<int>> smart_slots;
+    std::unordered_map<const TextureSet*, std::size_t> atlas_indices;
+    std::vector<glm::vec4> atlas_regions;
+    VkExtent3D atlas_extent{};
+    std::uint32_t max_texture_side{}, max_texture_layers{};
+    std::uint64_t max_primitives = UINT32_MAX;
     std::vector<glm::vec4> smart_layers;
     std::uint64_t smart_revision = std::numeric_limits<std::uint64_t>::max();
     bool ray_query{};
@@ -180,6 +188,7 @@ struct VulkanViewport::Impl {
             if (progressive_hardware_pipeline) vkDestroyPipeline(device, progressive_hardware_pipeline, nullptr);
             if (path_layout) vkDestroyPipelineLayout(device, path_layout, nullptr);
             if (path_descriptors) vkDestroyDescriptorSetLayout(device, path_descriptors, nullptr);
+            if (decal_pipeline) vkDestroyPipeline(device, decal_pipeline, nullptr);
             if (pipeline) vkDestroyPipeline(device, pipeline, nullptr);
             if (layout) vkDestroyPipelineLayout(device, layout, nullptr);
             if (pass) vkDestroyRenderPass(device, pass, nullptr);
@@ -394,6 +403,8 @@ struct VulkanViewport::Impl {
         vkGetPhysicalDeviceProperties(physical, &props);
         storage_alignment = props.limits.minStorageBufferOffsetAlignment;
         max_storage_range = props.limits.maxStorageBufferRange;
+        max_texture_side = props.limits.maxImageDimension2D;
+        max_texture_layers = props.limits.maxImageArrayLayers;
         if (ray_query) {
             VkPhysicalDeviceAccelerationStructurePropertiesKHR accel_props{};
             accel_props.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_PROPERTIES_KHR;
@@ -401,6 +412,7 @@ struct VulkanViewport::Impl {
             properties.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
             properties.pNext = &accel_props;
             vkGetPhysicalDeviceProperties2(physical, &properties);
+            max_primitives = accel_props.maxPrimitiveCount;
             ray_scratch_alignment = accel_props.minAccelerationStructureScratchOffsetAlignment;
         }
     }
@@ -501,9 +513,9 @@ struct VulkanViewport::Impl {
     }
 
     void create_pipeline(const std::filesystem::path& resources, bool use_path, bool hardware = false,
-                         bool accumulate = false) {
+                         bool accumulate = false, bool decals = false) {
         auto& selected_layout = use_path ? path_layout : layout;
-        auto& selected_pipeline = use_path ? path_variant(hardware, accumulate) : pipeline;
+        auto& selected_pipeline = use_path ? path_variant(hardware, accumulate) : decals ? decal_pipeline : pipeline;
         const VkPushConstantRange range{VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
                                         0, sizeof(PushConstants)};
         VkPipelineLayoutCreateInfo layout_info{};
@@ -539,6 +551,7 @@ struct VulkanViewport::Impl {
             VkVertexInputAttributeDescription{1, 0, VK_FORMAT_R32G32B32_SFLOAT, offsetof(Vertex, normal)},
             VkVertexInputAttributeDescription{2, 0, VK_FORMAT_R32G32_SFLOAT, offsetof(Vertex, uv)},
             VkVertexInputAttributeDescription{3, 0, VK_FORMAT_R32_SFLOAT, offsetof(Vertex, mask)},
+            VkVertexInputAttributeDescription{4, 0, VK_FORMAT_R32_SFLOAT, offsetof(Vertex, wear)},
         };
         VkPipelineVertexInputStateCreateInfo vertex{};
         vertex.sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO;
@@ -562,9 +575,16 @@ struct VulkanViewport::Impl {
         VkPipelineDepthStencilStateCreateInfo depth{};
         depth.sType = VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO;
         depth.depthTestEnable = !use_path;
-        depth.depthWriteEnable = !use_path;
+        depth.depthWriteEnable = !use_path && !decals;
         depth.depthCompareOp = VK_COMPARE_OP_LESS;
         VkPipelineColorBlendAttachmentState attachment{};
+        if (decals) {
+            attachment.blendEnable = true;
+            attachment.srcColorBlendFactor = VK_BLEND_FACTOR_SRC_ALPHA;
+            attachment.dstColorBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
+            attachment.srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
+            attachment.dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
+        }
         attachment.colorWriteMask = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT |
                                     VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT;
         VkPipelineColorBlendStateCreateInfo blend{};
@@ -696,6 +716,7 @@ struct VulkanViewport::Impl {
         create_pass();
         create_path_descriptors();
         create_pipeline(resources, false);
+        create_pipeline(resources, false, false, false, true);
         create_pipeline(resources, true);
         if (ray_query) create_pipeline(resources, true, true);
         if (progressive) {
@@ -715,7 +736,7 @@ struct VulkanViewport::Impl {
         release(buffer);
         VkBufferCreateInfo info{};
         info.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
-        info.size = size + size / 2;
+        info.size = size + std::min<VkDeviceSize>(size / 2, 4 * 1024 * 1024);
         info.usage = usage;
         check(vkCreateBuffer(device, &info, nullptr, &buffer.handle));
         VkMemoryRequirements requirements;
@@ -744,14 +765,14 @@ struct VulkanViewport::Impl {
 
     void upload(Frame& frame, const Scene& scene) {
         const auto visible_mesh = [](const Object& object) -> std::shared_ptr<const Mesh> {
-            return object.visible ? effective_mesh(object) : nullptr;
+            return object.visible ? render_mesh(object) : nullptr;
         };
         if (frame.geometry.handle && std::ranges::equal(frame.uploaded, scene.objects, {}, std::identity{}, visible_mesh))
             return;
         std::size_t vertices = ground.size(), indices = ground_indices.size();
         for (const auto& object : scene.objects) {
             if (!object.visible) continue;
-            const auto& mesh = *effective_mesh(object);
+            const auto& mesh = *render_mesh(object);
             vertices += mesh.vertices.size();
             indices += mesh.indices.size();
         }
@@ -772,14 +793,43 @@ struct VulkanViewport::Impl {
                 frame.uploaded.push_back(nullptr);
                 continue;
             }
-            const auto& mesh = *effective_mesh(object);
+            const auto& mesh = *render_mesh(object);
+            if (mesh.indices.empty()) {
+                frame.ranges.emplace_back();
+                frame.uploaded.push_back(render_mesh(object));
+                continue;
+            }
             std::memcpy(vertex_data + vertices * sizeof(Vertex), mesh.vertices.data(),
                         mesh.vertices.size() * sizeof(Vertex));
-            std::memcpy(index_data + indices * sizeof(std::uint32_t), mesh.indices.data(),
-                        mesh.indices.size() * sizeof(std::uint32_t));
-            frame.ranges.push_back({static_cast<std::uint32_t>(indices),
-                static_cast<std::uint32_t>(mesh.indices.size()), static_cast<std::int32_t>(vertices)});
-            frame.uploaded.push_back(effective_mesh(object));
+            // Group polygon indices by material without changing the editable mesh or vertex order.
+            auto& ranges = frame.ranges.emplace_back();
+            if (mesh.face_materials.empty()) {
+                std::memcpy(index_data + indices * sizeof(std::uint32_t), mesh.indices.data(),
+                            mesh.indices.size() * sizeof(std::uint32_t));
+                ranges.push_back({static_cast<std::uint32_t>(indices),
+                    static_cast<std::uint32_t>(mesh.indices.size()), static_cast<std::int32_t>(vertices)});
+            } else {
+                ranges.resize(*std::ranges::max_element(mesh.face_materials) + 1);
+                for (std::size_t f = 0; f < mesh.face_count(); ++f)
+                    ranges[mesh.slot(f)].count += static_cast<std::uint32_t>(mesh.face_width(f));
+                auto first = static_cast<std::uint32_t>(indices);
+                for (auto& range : ranges) {
+                    range.first = first;
+                    range.vertex = static_cast<std::int32_t>(vertices);
+                    first += range.count;
+                    range.count = 0;
+                }
+                std::size_t source = 0;
+                for (std::size_t f = 0; f < mesh.face_count(); ++f) {
+                    auto& range = ranges[mesh.slot(f)];
+                    const auto width = mesh.face_width(f);
+                    std::memcpy(index_data + (range.first + range.count) * sizeof(std::uint32_t),
+                                mesh.indices.data() + source, width * sizeof(std::uint32_t));
+                    range.count += static_cast<std::uint32_t>(width);
+                    source += width;
+                }
+            }
+            frame.uploaded.push_back(render_mesh(object));
             vertices += mesh.vertices.size();
             indices += mesh.indices.size();
         }
@@ -787,71 +837,126 @@ struct VulkanViewport::Impl {
 
     void prepare_atlas(const Scene& scene, VkCommandBuffer command, Frame& frame) {
         std::vector<std::shared_ptr<const TextureSet>> textures;
+        std::unordered_map<const TextureSet*, std::size_t> indices;
         for (const auto& object : scene.objects) {
             if (!object.visible) continue;
-            const auto& set = object.material.textures;
-            if (set && textures.size() < 32 && std::ranges::find(textures, set) == textures.end())
-                textures.push_back(set);
+            for (std::size_t slot = 0; slot < object.material_count(); ++slot) {
+                const auto& set = object.material_at(slot).textures;
+                if (set && indices.emplace(set.get(), textures.size() * TextureSet::layers).second) textures.push_back(set);
+            }
         }
         if (!atlas.handle || textures != atlas_contents) {
-            const bool empty = textures.empty();
-            const auto side = empty ? 1u : TextureSet::side;
-            const bool recreate = !atlas.handle || textures.size() != atlas_contents.size();
+            // Pack distinct images by height, retaining each map's own size and UV repeat boundary.
+            struct Region {
+                const TextureImage* image;
+                std::uint32_t x{}, y{}, page{};
+            };
+            std::vector<Region> regions;
+            std::unordered_map<const TextureImage*, std::size_t> lookup;
+            const TextureImage white{1, 1, {255, 255, 255, 255}};
+            if (textures.empty()) regions.push_back({&white});
+            for (const auto& set : textures) for (const auto& image : set->images)
+                if (lookup.emplace(image.get(), 0).second) regions.push_back({image.get()});
+            std::stable_sort(regions.begin(), regions.end(), [](const Region& a, const Region& b) {
+                return a.image->height > b.image->height;
+            });
+            std::uint32_t width = 1, height = 1;
+            std::size_t area = 0;
+            for (const auto& region : regions) {
+                width = std::max(width, region.image->width);
+                if (width > max_texture_side || region.image->height > max_texture_side)
+                    throw std::length_error("Texture exceeds Vulkan maxImageDimension2D (" +
+                                            std::to_string(max_texture_side) + ")");
+                area += region.image->rgba.size() / 4;
+            }
+            // Widen short shelves for many small source maps before starting another page.
+            while (width < max_texture_side && area > std::size_t(width) * max_texture_side)
+                width = std::min(max_texture_side, width * 2);
+            std::uint32_t x = 0, y = 0, page = 0, row = 0;
+            for (std::size_t i = 0; i < regions.size(); ++i) {
+                auto& region = regions[i];
+                const auto& image = *region.image;
+                lookup[&image] = i;
+                if (x + image.width > width) { x = 0; y += row; row = 0; }
+                if (y + image.height > max_texture_side) {
+                    x = y = row = 0;
+                    if (++page >= max_texture_layers)
+                        throw std::length_error("Texture atlas exceeds the device's Vulkan array layer capacity");
+                }
+                region.x = x;
+                region.y = y;
+                region.page = page;
+                x += image.width;
+                row = std::max(row, image.height);
+                height = std::max(height, y + row);
+            }
+            const bool recreate = !atlas.handle || width != atlas_extent.width || height != atlas_extent.height ||
+                                  page + 1 != atlas_extent.depth;
             if (recreate) {
                 check(vkDeviceWaitIdle(device));
                 release(atlas);
-                const auto layers = empty ? 1u : static_cast<std::uint32_t>(textures.size()) * TextureSet::layers;
-                create_image(atlas, {side, side}, VK_FORMAT_R8G8B8A8_UNORM,
-                    VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, layers, VK_IMAGE_VIEW_TYPE_2D_ARRAY);
+                atlas_extent = {width, height, page + 1};
+                create_image(atlas, {width, height}, VK_FORMAT_R8G8B8A8_UNORM,
+                    VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, page + 1, VK_IMAGE_VIEW_TYPE_2D_ARRAY);
                 ++atlas_version;
             }
+            std::vector<glm::vec4> metadata;
+            std::vector<bool> resident(regions.size());
+            for (const auto& set : textures) for (const auto& image : set->images) {
+                const auto index = lookup.at(image.get());
+                const auto& region = regions[index];
+                const glm::vec4 rect(region.x, region.y, image->width, image->height);
+                const glm::vec4 info(region.page, 1.f / float(width), 1.f / float(height), 0);
+                const auto pos = metadata.size();
+                if (!recreate && pos + 1 < atlas_regions.size() && atlas_regions[pos] == rect &&
+                    atlas_regions[pos + 1] == info && image == atlas_contents[pos / (2 * TextureSet::layers)]
+                        ->images[pos / 2 % TextureSet::layers]) resident[index] = true;
+                metadata.push_back(rect);
+                metadata.push_back(info);
+            }
             std::vector<VkBufferImageCopy> copies;
-            std::vector<VkImageMemoryBarrier> barriers;
-            std::vector<const std::uint8_t*> sources;
-            const std::uint8_t white[]{255, 255, 255, 255};
-            const auto layer_bytes = empty ? sizeof(white) : TextureSet::layer_bytes;
-            const auto update = [&](std::uint32_t index, const std::uint8_t* source) {
+            VkDeviceSize bytes = 0;
+            for (std::size_t i = 0; i < regions.size(); ++i) {
+                if (resident[i]) continue;
+                const auto& r = regions[i];
                 VkBufferImageCopy copy{};
-                copy.bufferOffset = copies.size() * layer_bytes;
-                copy.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, index, 1};
-                copy.imageExtent = {side, side, 1};
+                copy.bufferOffset = bytes;
+                copy.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, r.page, 1};
+                copy.imageOffset = {static_cast<int>(r.x), static_cast<int>(r.y), 0};
+                copy.imageExtent = {r.image->width, r.image->height, 1};
                 copies.push_back(copy);
-                barriers.push_back({VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, nullptr,
+                bytes += r.image->rgba.size();
+            }
+            if (bytes) {
+                reserve(frame.texture_upload, bytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
+                std::size_t offset = 0;
+                for (std::size_t i = 0; i < regions.size(); ++i) {
+                    if (resident[i]) continue;
+                    const auto& pixels = regions[i].image->rgba;
+                    std::memcpy(frame.texture_upload.mapped + offset, pixels.data(), pixels.size());
+                    offset += pixels.size();
+                }
+                VkImageMemoryBarrier barrier{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, nullptr,
                     recreate ? VkAccessFlags{0} : VK_ACCESS_SHADER_READ_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
                     recreate ? VK_IMAGE_LAYOUT_UNDEFINED : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
                     VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED,
-                    atlas.handle, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, index, 1}});
-                sources.push_back(source);
-            };
-            if (empty) update(0, white);
-            for (std::size_t slot = 0; slot < textures.size(); ++slot) {
-                if (!recreate && textures[slot] == atlas_contents[slot]) continue;
-                for (std::uint32_t layer = 0; layer < TextureSet::layers; ++layer) {
-                    const auto offset = layer * layer_bytes;
-                    const auto* bytes = textures[slot]->rgba.data() + offset;
-                    if (recreate || std::memcmp(bytes, atlas_contents[slot]->rgba.data() + offset, layer_bytes) != 0)
-                        update(static_cast<std::uint32_t>(slot) * TextureSet::layers + layer, bytes);
-                }
-            }
-            if (!copies.empty()) {
-                reserve(frame.texture_upload, copies.size() * layer_bytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
-                for (std::size_t i = 0; i < sources.size(); ++i)
-                    std::memcpy(frame.texture_upload.mapped + copies[i].bufferOffset, sources[i], layer_bytes);
-                const auto count = static_cast<std::uint32_t>(copies.size());
+                    atlas.handle, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, page + 1}};
                 vkCmdPipelineBarrier(command, recreate ? VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT : VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
-                                     VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, count, barriers.data());
+                                     VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &barrier);
                 vkCmdCopyBufferToImage(command, frame.texture_upload.handle, atlas.handle,
-                                       VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, count, copies.data());
-                for (auto& barrier : barriers) {
-                    barrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
-                    barrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
-                    barrier.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
-                    barrier.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-                }
+                                       VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, static_cast<std::uint32_t>(copies.size()), copies.data());
+                barrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+                barrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+                barrier.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+                barrier.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
                 vkCmdPipelineBarrier(command, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
-                                     0, 0, nullptr, 0, nullptr, count, barriers.data());
+                                     0, 0, nullptr, 0, nullptr, 1, &barrier);
             }
+            if (metadata != atlas_regions)
+                for (auto& f : frames) f.lights_revision = std::numeric_limits<std::uint64_t>::max();
+            atlas_regions = std::move(metadata);
             atlas_contents = std::move(textures);
+            atlas_indices = std::move(indices);
         }
         if (!frame.path_set) {
             VkDescriptorSetAllocateInfo info{};
@@ -878,10 +983,21 @@ struct VulkanViewport::Impl {
         frame.atlas_version = atlas_version;
     }
 
-    void upload_path(Frame& frame, const Scene& scene) {
+    std::size_t path_capacity(bool hardware) const {
+        const auto capacity = max_storage_range / sizeof(PathTriangle);
+        return hardware ? std::min<std::uint64_t>(capacity, max_primitives) : capacity;
+    }
+
+    void upload_path(Frame& frame, const Scene& scene, bool hardware) {
         const auto revision = scene.display_revision ? scene.display_revision : scene.content_revision;
         if (path_revision != revision) {
-            path = build_path_scene(scene, atlas_contents, smart_slots);
+            const auto count = count_triangles(scene);
+            if (count > path_capacity(hardware))
+                throw std::length_error("Scene has " + std::to_string(count) +
+                    " triangles. This Vulkan device supports " + std::to_string(path_capacity(hardware)) +
+                    " in the path buffer. Hide objects or use raster rendering.");
+            path = {};
+            path = build_path_scene(scene, atlas_indices, smart_slots, hardware);
             path_revision = revision;
         }
         if (frame.path_revision == path_revision) return;
@@ -892,8 +1008,9 @@ struct VulkanViewport::Impl {
         reserve(frame.path_data, triangle_offset + triangle_size, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
         if (!path.nodes.empty()) {
             std::memcpy(frame.path_data.mapped, path.nodes.data(), nodes_size);
-            std::memcpy(frame.path_data.mapped + triangle_offset, path.triangles.data(), triangle_size);
         }
+        if (!path.triangles.empty())
+            std::memcpy(frame.path_data.mapped + triangle_offset, path.triangles.data(), triangle_size);
         const std::array buffers{VkDescriptorBufferInfo{frame.path_data.handle, 0, nodes_size},
                                   VkDescriptorBufferInfo{frame.path_data.handle, triangle_offset, triangle_size}};
         std::array<VkWriteDescriptorSet, 2> writes{};
@@ -913,54 +1030,70 @@ struct VulkanViewport::Impl {
     void prepare_smart_layers(const Scene& scene) {
         const auto revision = scene.display_revision ? scene.display_revision : scene.content_revision;
         if (smart_revision == revision) return;
-        smart_slots.assign(scene.objects.size(), -1);
+        smart_slots.assign(scene.objects.size(), {});
         smart_layers.clear();
         for (std::size_t i = 0; i < scene.objects.size(); ++i) {
             const auto& object = scene.objects[i];
-            if (!object.visible || !object.material.shaderixel || object.mesh->vertices.empty()) continue;
-            const auto& layers = object.material.shaderixel->at("layers");
-            if (layers.size() < 2) continue;
-            const auto begin = smart_layers.size();
-            smart_layers.resize(begin + 2);
-            int count = 0;
-            for (std::size_t j = 1; j < std::min<std::size_t>(layers.size(), 32); ++j) {
-                const auto& layer = layers[j];
-                const auto mask = layer.value("mask", cymcp::Json::object());
-                const auto type = mask.value("type", 7);
-                if (type > 7 && type != 11 && type != 12) continue;
-                const auto& rgb = layer.at("color");
-                smart_layers.push_back({rgb[0].get<float>(), rgb[1].get<float>(), rgb[2].get<float>(),
-                                        layer.at("rough").get<float>()});
-                smart_layers.push_back({layer.at("metal").get<float>(), static_cast<float>(type),
-                                        mask.value("invert", false) ? 1.f : 0.f, mask.value("dir", 0.f)});
-                smart_layers.push_back({mask.value("amount", .5f), mask.value("contrast", 4.f),
-                                        mask.value("noise", .3f), mask.value("scale", 6.f)});
-                smart_layers.push_back({mask.value("seed", 0.f), 0, 0, 0});
-                ++count;
+            smart_slots[i].assign(object.material_count(), -1);
+            if (!object.visible || object.mesh->vertices.empty()) continue;
+            for (std::size_t slot = 0; slot < object.material_count(); ++slot) {
+                const auto& mat = object.material_at(slot);
+                if (mat.coating && mat.unpainted_textures) {
+                    const auto& c = *mat.coating;
+                    smart_slots[i][slot] = static_cast<int>(25 + smart_layers.size());
+                    // Negative layer count identifies the fixed coating shader.
+                    smart_layers.push_back({c.alloy, -1.f - c.vertex_wear});
+                    smart_layers.push_back({c.oxide, c.values.back()});
+                    for (int j = 0; j < 12; j += 4)
+                        smart_layers.push_back({c.values[j], c.values[j+1], c.values[j+2], c.values[j+3]});
+                    continue;
+                }
+                if (!mat.shaderixel) continue;
+                const auto& layers = mat.shaderixel->at("layers");
+                if (layers.size() < 2) continue;
+                const auto begin = smart_layers.size();
+                smart_layers.resize(begin + 2);
+                int count = 0;
+                for (std::size_t j = 1; j < std::min<std::size_t>(layers.size(), 32); ++j) {
+                    const auto& layer = layers[j];
+                    const auto mask = layer.value("mask", cymcp::Json::object());
+                    const auto type = mask.value("type", 7);
+                    if (type > 7 && type != 11 && type != 12) continue;
+                    const auto& rgb = layer.at("color");
+                    smart_layers.push_back({rgb[0].get<float>(), rgb[1].get<float>(), rgb[2].get<float>(),
+                                            layer.at("rough").get<float>()});
+                    smart_layers.push_back({layer.at("metal").get<float>(), static_cast<float>(type),
+                                            mask.value("invert", false) ? 1.f : 0.f, mask.value("dir", 0.f)});
+                    smart_layers.push_back({mask.value("amount", .5f), mask.value("contrast", 4.f),
+                                            mask.value("noise", .3f), mask.value("scale", 6.f)});
+                    smart_layers.push_back({mask.value("seed", 0.f), 0, 0, 0});
+                    ++count;
+                }
+                if (!count) {
+                    smart_layers.resize(begin);
+                    continue;
+                }
+                const auto& mesh = *render_mesh(object);
+                auto low = mesh.vertices.front().position, high = low;
+                for (const auto& vertex : mesh.vertices) {
+                    low = glm::min(low, vertex.position);
+                    high = glm::max(high, vertex.position);
+                }
+                const auto center = (low + high) * 0.5f;
+                float radius = 0;
+                for (const auto& vertex : mesh.vertices)
+                    radius = std::max(radius, glm::length(vertex.position - center));
+                smart_layers[begin] = {center, static_cast<float>(count)};
+                smart_layers[begin + 1] = {(high - low) * 0.5f, 1.f / std::max(radius, 1e-8f)};
+                smart_slots[i][slot] = static_cast<int>(25 + begin);
             }
-            if (!count) {
-                smart_layers.resize(begin);
-                continue;
-            }
-            const auto& mesh = *effective_mesh(object);
-            auto low = mesh.vertices.front().position, high = low;
-            for (const auto& vertex : mesh.vertices) {
-                low = glm::min(low, vertex.position);
-                high = glm::max(high, vertex.position);
-            }
-            const auto center = (low + high) * 0.5f;
-            float radius = 0;
-            for (const auto& vertex : mesh.vertices)
-                radius = std::max(radius, glm::length(vertex.position - center));
-            smart_layers[begin] = {center, static_cast<float>(count)};
-            smart_layers[begin + 1] = {(high - low) * 0.5f, 1.f / std::max(radius, 1e-8f)};
-            smart_slots[i] = static_cast<int>(25 + begin);
         }
         smart_revision = revision;
     }
 
     void upload_lights(Frame& frame, const Scene& scene) {
-        if (frame.lights_revision == scene.revision) return;
+        const auto revision = scene.display_revision ? scene.display_revision : scene.content_revision;
+        if (frame.lights_revision == scene.revision && frame.material_revision == revision) return;
         prepare_smart_layers(scene);
         std::vector<glm::vec4> data(25);
         data[0].y = scene.sky;
@@ -975,7 +1108,10 @@ struct VulkanViewport::Impl {
         }
         data[0].x = static_cast<float>(count);
         data.insert(data.end(), smart_layers.begin(), smart_layers.end());
+        data[0].z = static_cast<float>(data.size());
+        data.insert(data.end(), atlas_regions.begin(), atlas_regions.end());
         const auto bytes = data.size() * sizeof(glm::vec4);
+        if (bytes > max_storage_range) throw std::length_error("Material metadata exceeds the Vulkan storage range");
         reserve(frame.lights, bytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
         std::memcpy(frame.lights.mapped, data.data(), bytes);
         const VkDescriptorBufferInfo buffer{frame.lights.handle, 0, bytes};
@@ -983,6 +1119,7 @@ struct VulkanViewport::Impl {
             5, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &buffer, nullptr};
         vkUpdateDescriptorSets(device, 1, &write, 0, nullptr);
         frame.lights_revision = scene.revision;
+        frame.material_revision = revision;
     }
 
     VkRect2D framebuffer_rect(const ViewRect& rect, const ImDrawData& ui) const {
@@ -1042,9 +1179,10 @@ struct VulkanViewport::Impl {
         vkCmdSetViewport(cmd, 0, 1, &viewport);
         vkCmdSetScissor(cmd, 0, 1, &scissor);
         if (use_path) {
-            const PushConstants push{glm::inverse(camera.clip), {camera.eye, static_cast<float>(path.nodes.size())},
+            const PushConstants push{glm::inverse(camera.clip), {camera.eye, std::bit_cast<float>(static_cast<std::uint32_t>(path.nodes.size()))},
                                      {viewport.width, viewport.height, viewport.x, viewport.y}, {},
-                                     {0, static_cast<float>(samples), static_cast<float>(history.samples), 0}};
+                                     {0, static_cast<float>(samples), static_cast<float>(history.samples),
+                                      std::ranges::any_of(scene.objects, [](auto& o) { return o.visible && o.decal; }) ? 1.f : 0.f}};
             vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, path_variant(hardware, accumulate));
             vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, path_layout, 0, 1,
                                     &frame.path_set, 0, nullptr);
@@ -1065,21 +1203,37 @@ struct VulkanViewport::Impl {
             vkCmdDrawIndexed(cmd, range.count, 1, range.first, range.vertex, 0);
         };
         draw({0, 6, 0});
-        for (std::size_t i = 0; i < scene.objects.size(); ++i) {
+        const auto draw_object = [&](std::size_t i) {
             const auto& object = scene.objects[i];
-            if (!object.visible) continue;
-            push.color_and_roughness = {object.material.render_color(), object.material.render_roughness()};
-            push.eye_and_metallic.w = object.material.render_metallic();
-            const auto found = std::ranges::find(atlas_contents, object.material.textures);
-            push.extra.x = found == atlas_contents.end() ? -1.f :
-                static_cast<float>((found - atlas_contents.begin()) * TextureSet::layers);
-            push.extra.y = static_cast<float>(smart_slots[i]);
-            const float selected = object.show_skin_weights ? 3.0f : object.id == scene.selected ? 1.0f : 0.0f;
-            for (std::uint32_t copy = 0; copy < object.array_count; ++copy) {
-                push.offset_and_mode = {object.position + object.array_step * static_cast<float>(copy),
-                                        selected};
-                draw(frame.ranges[i]);
+            push.extra.z = object.decal ? 1.f + object.decal->opacity : 0.f;
+            for (std::size_t slot = 0; slot < frame.ranges[i].size(); ++slot) {
+                const auto& range = frame.ranges[i][slot];
+                if (!range.count) continue;
+                const auto& mat = object.material_at(slot);
+                push.color_and_roughness = {mat.render_color(), mat.render_roughness()};
+                push.eye_and_metallic.w = mat.render_metallic();
+                push.extra.x = mat.textures ? static_cast<float>(atlas_indices.at(mat.textures.get())) : -1.f;
+                push.extra.y = static_cast<float>(smart_slots[i][slot]);
+                const float selected = object.show_skin_weights ? 3.0f : object.id == scene.selected ? 1.0f : 0.0f;
+                for (std::uint32_t copy = 0; copy < object.array_count; ++copy) {
+                    push.offset_and_mode = {object.position + object.array_step * static_cast<float>(copy),
+                                            selected};
+                    draw(range);
+                }
             }
+        };
+        std::vector<std::size_t> overlays;
+        for (std::size_t i = 0; i < scene.objects.size(); ++i) {
+            if (!scene.objects[i].visible) continue;
+            if (scene.objects[i].decal) overlays.push_back(i);
+            else draw_object(i);
+        }
+        if (!overlays.empty()) {
+            std::stable_sort(overlays.begin(), overlays.end(), [&](auto a, auto b) {
+                return scene.objects[a].decal->order < scene.objects[b].decal->order;
+            });
+            vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, decal_pipeline);
+            for (auto i : overlays) draw_object(i);
         }
     }
 
@@ -1160,7 +1314,7 @@ struct VulkanViewport::Impl {
         check(vkBeginCommandBuffer(cmd, &begin));
         prepare_atlas(scene, cmd, frame);
         upload_lights(frame, scene);
-        if (use_path) upload_path(frame, scene);
+        if (use_path) upload_path(frame, scene, ray_query);
         const bool hardware = use_path && ray_query && !path.triangles.empty();
         if (hardware) prepare_acceleration(cmd, frame);
         const auto rect = framebuffer_rect(view, *ui);
@@ -1231,6 +1385,7 @@ bool VulkanViewport::render(ImDrawData* ui, const Scene& scene, const ViewRect& 
 
 const std::string& VulkanViewport::device_name() const { return impl_->gpu; }
 
+std::size_t VulkanViewport::path_capacity() const { return impl_->path_capacity(impl_->ray_query); }
 bool VulkanViewport::hardware_ray_query() const { return impl_->ray_query; }
 
 int VulkanViewport::preview_samples() const { return impl_->history.samples; }

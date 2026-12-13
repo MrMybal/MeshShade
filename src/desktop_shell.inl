@@ -32,7 +32,7 @@
             if (ImGui::MenuItem("Save as", "Ctrl+Shift+S", false, !welcome && !file_job.valid())) save_project(true);
             ImGui::Separator();
             const auto action_item = [&](FileAction action, const char* name) {
-                const auto available = action == FileAction::paint_export ? selected && selected->material.textures :
+                const auto available = action == FileAction::paint_export ? selected && inspector.active(*selected).textures :
                     action != FileAction::export_step || (selected && selected->source == "cad");
                 if (ImGui::MenuItem(name, nullptr, false, available)) {
                     if (action == FileAction::export_step || action == FileAction::paint_export) material_target = selected->id;
@@ -58,6 +58,8 @@
             if (ImGui::MenuItem("Load study scene", nullptr, false, !file_job.valid())) request_project(ProjectAction::demo);
 #ifdef _WIN32
             if (ImGui::MenuItem("Documentation", "F1")) open_documentation();
+#endif
+#if defined(_WIN32) || defined(__linux__)
             if (ImGui::MenuItem("Check for updates…")) {
                 updates.check();
                 open_updates = true;
@@ -253,6 +255,45 @@
                 invoke("mesh.add", {{"type", "plane"}, {"name", "Grid plane"}, {"dimensions", {3, 3, .01}},
                        {"position", {orbit.target.x, orbit.target.y, orbit.target.z}}}, "Grid plane added");
             ImGui::Separator();
+            if (ImGui::BeginMenu("Decals")) {
+                ImGui::DragFloat3("Width / height / depth", &decal_size.x, .005f, .001f, 10000.f, "%.3f");
+                if (ImGui::MenuItem("Project onto surface...")) next_file = FileAction::place_projector;
+                if (ImGui::MenuItem("Place mesh decal...")) next_file = FileAction::place_mesh;
+                ImGui::Separator();
+                if (ImGui::MenuItem("Export decals for Unreal + GLB...")) next_file = FileAction::export_decals;
+                ImGui::EndMenu();
+            }
+            if (ImGui::BeginMenu("Tube between points")) {
+                ImGui::DragFloat3("End relative to pivot", &tube_end.x, .01f);
+                ImGui::DragFloat("Radius", &cable_radius, .001f, .0001f, 1000.f, "%.4f");
+                ImGui::DragInt("Sides", &cable_sides, 1, 3, 1024);
+                if (ImGui::MenuItem("Add tube"))
+                    invoke("mesh.tube", {{"position",coordinates(orbit.target)},
+                        {"path",Json::array({coordinates(vec3(0)),coordinates(tube_end)})},
+                        {"radius",cable_radius},{"sides",cable_sides}}, "Tube added");
+                ImGui::EndMenu();
+            }
+            if (ImGui::BeginMenu("Hollow frame")) {
+                ImGui::DragFloat3("Width / depth / height", &frame_size.x, .01f, .001f, 10000.f, "%.3f");
+                ImGui::DragFloat("Wall thickness", &frame_wall, .001f, .001f, 5000.f, "%.3f");
+                ImGui::DragFloat("Corner chamfer", &frame_chamfer, .001f, 0, 5000.f, "%.3f");
+                if (ImGui::MenuItem("Add frame"))
+                    invoke("mesh.frame", {{"dimensions", coordinates(frame_size)}, {"position", coordinates(orbit.target)},
+                           {"thickness", frame_wall}, {"chamfer", frame_chamfer}}, "Frame added");
+                ImGui::EndMenu();
+            }
+            if (ImGui::BeginMenu("Cable or rod")) {
+                ImGui::DragFloat("Span", &cable_length, .01f, .001f, 10000.f);
+                ImGui::DragFloat("Sag", &cable_sag, .005f, 0, 10000.f);
+                ImGui::DragFloat("Radius", &cable_radius, .001f, .0001f, 1000.f, "%.4f");
+                ImGui::DragInt("Segments", &cable_segments, 1, 1, 10000);
+                ImGui::DragInt("Sides", &cable_sides, 1, 3, 1024);
+                if (ImGui::MenuItem("Add cable"))
+                    invoke("mesh.cable", {{"position", coordinates(orbit.target)}, {"length", cable_length},
+                           {"radius", cable_radius}, {"sag", cable_sag}, {"segments", cable_segments},
+                           {"sides", cable_sides}}, "Cable added");
+                ImGui::EndMenu();
+            }
             if (ImGui::MenuItem("Room shell"))
                 invoke("architecture.room", {{"width", 5.0}, {"length", 4.0}, {"height", 2.7},
                        {"thickness", 0.2}, {"origin", {orbit.target.x + 4.0f, orbit.target.y, 0}}}, "Room shell added");

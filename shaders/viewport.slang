@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-#include "pbr_maps.slang"
 #include "lights.slang"
+#include "pbr_maps.slang"
+#include "pbr_lighting.slang"
 #include "material_layers.slang"
 
 struct View {
@@ -18,6 +19,7 @@ struct VertexIn {
     [[vk::location(1)]] float3 normal : NORMAL;
     [[vk::location(2)]] float2 uv : TEXCOORD0;
     [[vk::location(3)]] float mask : TEXCOORD1;
+    [[vk::location(4)]] float wear : TEXCOORD2;
 };
 
 struct Surface {
@@ -26,6 +28,7 @@ struct Surface {
     [[vk::location(1)]] float3 normal : TEXCOORD1;
     [[vk::location(2)]] float2 uv : TEXCOORD2;
     [[vk::location(3)]] float mask : TEXCOORD3;
+    [[vk::location(4)]] float wear : TEXCOORD4;
 };
 
 [shader("vertex")]
@@ -36,6 +39,7 @@ Surface vertexMain(VertexIn input) {
     output.normal = input.normal;
     output.uv = input.uv;
     output.mask = input.mask;
+    output.wear = input.wear;
     return output;
 }
 
@@ -71,44 +75,63 @@ float4 fragmentMain(Surface surface) : SV_Target {
     float roughness = view.colorAndRoughness.w;
     float metallic = view.eyeAndMetallic.w;
     float3 base = view.colorAndRoughness.rgb;
+    float opacity = view.extra.z > 0.0 ? view.extra.z - 1.0 : 1.0;
     float ao = 1.0;
     float3 emission = float3(0.0);
     smartMaterial(int(view.extra.y), int(view.extra.x), surface.uv, surface.world - view.offsetAndMode.xyz,
                   n, base, roughness, metallic);
     if (view.extra.x >= 0.0) {
         int layer = int(view.extra.x);
-        base *= pow(mapSample(surface.uv, layer), 2.2);
+        float4 texel = mapSample4(surface.uv, layer);
+        if (view.extra.z > 0.0) opacity *= texel.a;
+        base *= decodeSRGB(texel.rgb);
         float3 orm = mapSample(surface.uv, layer + 2);
         ao = orm.r;
         roughness *= orm.g;
         metallic *= orm.b;
-        emission = pow(mapSample(surface.uv, layer + 3), 2.2);
+        emission = decodeSRGB(mapSample(surface.uv, layer + 3));
+        float3 normalTS = mapSample(surface.uv, layer + 1) * 2.0 - 1.0;
+        int offset = int(view.extra.y);
+        float2 dx = ddx(surface.uv), dy = ddy(surface.uv);
+        if (offset >= 0) {
+            if (lighting[offset].w < 0.0) {
+                // Filter the thresholded finish, not just the input masks. Four
+                // rotated sub-pixel samples keep distant chips from sparkling.
+                const float2 taps[4] = {float2(-.375, .125), float2(.125, .375),
+                                       float2(.375, -.125), float2(-.125, -.375)};
+                float3 colorSum = 0, normalSum = 0, emissionSum = 0, ormSum = 0;
+                for (int i = 0; i < 4; ++i) {
+                    float3 c = base, t = normalTS, e = emission;
+                    float a = ao, r = roughness, m = metallic;
+                    coatingMaterial(offset, layer, surface.wear, surface.uv + taps[i].x * dx + taps[i].y * dy, c, r, m, a, e, t);
+                    colorSum += c;
+                    normalSum += t;
+                    emissionSum += e;
+                    ormSum += float3(a, r, m);
+                }
+                base = colorSum * .25;
+                normalTS = normalSum * .25;
+                emission = emissionSum * .25;
+                ao = ormSum.x * .25;
+                roughness = ormSum.y * .25;
+                metallic = ormSum.z * .25;
+            }
+        }
         n = mappedNormal(n, ddx(surface.world), ddy(surface.world), ddx(surface.uv),
-                         ddy(surface.uv), mapSample(surface.uv, layer + 1) * 2.0 - 1.0);
+                         ddy(surface.uv), normalTS);
     }
-    float3 dielectric = lerp(float3(0.042), base, metallic);
-    float hemisphere = saturate(0.5 + n.z * 0.5);
-    float facing = saturate(dot(n, v));
-    float rim = pow(1.0 - facing, 3.0);
-    float environment = lighting[0].y;
-    float3 result = (base * lerp(0.24, 0.63, hemisphere) * (1.0 - metallic * 0.56)
-                   + dielectric * (0.14 + 0.21 * hemisphere + 0.16 * rim)) * ao * environment + emission;
+    float rim = pow(1.0 - saturate(dot(n, v)), 3.0);
+    float3 result = indirectPBR(n, v, base, metallic, roughness) * ao + emission;
     for (uint i = 0; i < uint(lighting[0].x); ++i) {
         Light light = readLight(i);
         float range, falloff;
         float3 l = incident(light, surface.world, range, falloff);
-        float3 h = normalize(l + v);
-        float key = saturate(dot(n, l));
-        float softness = light.kind == 3 ? min(0.45, light.radius / max(range, 0.01)) : 0.0;
-        float gloss = lerp(165.0, 7.0, saturate(roughness + softness));
-        float sheen = pow(saturate(dot(n, h)), gloss) * key * (0.35 + 0.45 * (1.0 - roughness));
-        float3 fresnel = lerp(dielectric, float3(1.0), pow(1.0 - saturate(dot(v, h)), 5.0));
-        result += light.color * light.strength * falloff *
-                  (base * (0.62 - metallic * 0.38) * key * ao + fresnel * sheen);
+        float radius = light.kind == 3 ? light.radius / max(range, 0.01) : 0.0;
+        result += light.color * light.strength * falloff * directPBR(n, v, l, base, metallic, roughness, radius);
     }
-    result = pow(saturate(result / (0.73 + result)), 1.0 / 1.75);
+    result = displayColor(result);
     if (view.offsetAndMode.w == 1.0)
         result = lerp(result, float3(0.90, 0.69, 0.44), rim * 0.2);
     result = lerp(result, float3(0.18, 0.38, 0.73), surface.mask * 0.68);
-    return float4(result, 1.0);
+    return float4(result, opacity);
 }

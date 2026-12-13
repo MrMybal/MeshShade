@@ -5,7 +5,7 @@ description: Automatiser la création de maillages et connecter des outils au do
 section: Manuel MeshShade
 parent: overview
 order: 6
-sourceRevision: 1
+sourceRevision: 4
 ---
 
 # CLI, SDK et MCP
@@ -32,6 +32,42 @@ with Client("meshshade-cli.exe") as app:
 
 Pour le SDK Python connecté à l’éditeur, utiliser `Client(port=8765, token=...)`. Le point d’entrée `/v1` exige `MESHSHADE_TOKEN`, un jeton Bearer d’au moins 32 caractères.
 
+Passer `materials` et `face_materials` à `mesh.create` pour associer un emplacement numéroté à partir de zéro à chaque polygone. Le SDK transmet les gros maillages dans un fichier local temporaire avec `mesh.create_file`. Le client et MeshShade doivent pouvoir lire le même chemin. Les scripts existants utilisent l’emplacement 0. Cet exemple affecte un second matériau aux huit premiers polygones d’un cadre.
+
+```python
+from meshshade_sdk import Client
+
+with Client("meshshade-cli.exe") as app:
+    frame = app.invoke("mesh.frame", dimensions=[2, .2, 1], thickness=.1, chamfer=.1)
+    obj = frame["id"]
+    trim = app.invoke("material.add", id=obj, name="Copper", color=[.72, .24, .08], metallic=.9)
+    app.invoke("material.assign", id=obj, slot=trim["slot"], faces=list(range(8)))
+    app.invoke("paint.resolution", id=obj, slot=trim["slot"], resolution=2048)
+    app.invoke("scene.save", path="Frame.meshshade")
+```
+
+## Profils et décalques {#decals}
+
+Les fonctions de création du SDK renvoient un identifiant. Les mesures sont en mètres. Utiliser `extrude` pour extruder un contour XY simple, `sweep` pour suivre une trajectoire 3D et `loft` pour relier des sections de même nombre de coins, dans le même ordre. Ne pas répéter le premier sommet. `tube`, `beam` et `panel` créent respectivement un tube, une poutre et un panneau chanfreiné. La géométrie est native et éditable. Les courbes trop serrées peuvent s’auto-intersecter. `faces` filtre les polygones en coordonnées locales par normale, angle en degrés, surface en m² ou emplacement. `assign_where` réalise la sélection et l’affectation en une opération.
+
+```python
+from meshshade_sdk import Client, rectangle
+
+with Client("meshshade-cli.exe") as c:
+    panel = c.panel(2, 1, .2, bevel=.025, chamfer=.1)
+    slot = c.invoke("material.add", id=panel, name="Face")["slot"]
+    c.assign_where(panel, slot, normal=[0, 0, 1], angle=2)
+    tube = c.tube([[0, 0, 0], [1, 0, 0], [2, 1, 0]], .05, end_radius=.03)
+    beam = c.sweep(rectangle(.1, .2), [[0, 0, 0], [0, 0, 1]])
+    mark = c.project_decal(panel, "Badge.png", [0, 0, .2], [.7, .4, .05])
+    c.invoke("scene.save", path="Panel.meshshade")
+    c.export_decals("Exchange", glb=True, unreal=True)
+```
+
+Dans **+ → Decals**, régler les dimensions complètes du volume, choisir **Project onto surface** ou **Place mesh decal**, sélectionner un PNG RGBA ou un préréglage JSON **MeshShade.Decal.1** puis cliquer sur la surface. Échap annule le placement. Pour réutiliser un objet UV, choisir **Material → Use UV mesh as decal**. Le décalque utilise un seul matériau. Régler la pose dans **Object**, l’opacité, l’ordre et la projection dans **Material**. Le projecteur reste fixe dans le monde et découpe uniquement le support choisi. **Freeze to mesh decal** conserve la découpe lors d’un déplacement ou de la suppression du support.
+
+**Export decals for Unreal + GLB** attend un dossier vide et Blender. Le GLB embarque les marquages comme maillages UV transparents. Pour Unreal, ouvrir le niveau avec le support seul puis exécuter le fichier livré `unreal_decals.py` dans Unreal Editor avec Python et Editor Scripting Utilities. L’import crée les deux types de décalques. Vérifier la réception des projections puis enregistrer le niveau. Ce transfert est manuel et indépendant de MeshShade Live.
+
 ## MCP local {#mcp}
 
 `meshshade-cli mcp` ouvre un document autonome en stdio. Pour automatiser l’éditeur ouvert, démarrer `meshshade --mcp-port 8765` puis connecter le client à `http://127.0.0.1:8765/mcp`. `/.well-known/cymcp` annonce le serveur et l’éventuelle obligation d’un jeton.
@@ -50,3 +86,11 @@ Pour le lancement courant, choisir `--mcp-profile PROFILE` ou `MESHSHADE_MCP_PRO
 Les extensions Python se trouvent dans `resources/plugins` ou le dossier choisi par `MESHSHADE_PLUGINS`. Elles déclarent leurs commandes dans `plugin.json` et tournent chacune dans un processus séparé. **Edit → Run Python extension** lance une extension. L’extension de tournage livrée génère un vase.
 
 **Design assistant** peut demander à un modèle Ollama local une proposition d’assemblage de primitives et la valider avant de l’appliquer. Utiliser `MESHSHADE_OLLAMA_URL` et `MESHSHADE_OLLAMA_MODEL` pour choisir l’instance et le modèle.
+
+## Modèles partagés CyModelHub {#modelhub}
+
+Dans **Design assistant**, choisir **CyModelHub** comme **Model source**, rechercher dans le catalogue puis sélectionner un modèle texte GGUF. Installer [CyModelHub](https://github.com/MrMybal/CyModelHub/releases/latest) et placer l’exécutable llama.cpp `llama-completion` dans le PATH ou indiquer son chemin dans `MESHSHADE_LLAMA_COMPLETION`. Renseigner `CYMODELHUB_SERVICE` si le client a besoin du chemin du service installé.
+
+L’assistant contrôle l’identifiant exact et la compatibilité du modèle avant de le charger. Si CyModelHub signale un modèle absent ou non vérifié, passer par CyModelHub pour l’installer ou le vérifier. Pour un modèle prêt, MeshShade transmet directement le chemin du fichier partagé à llama.cpp, qui le lit.
+
+Depuis la CLI, le SDK ou MCP, utiliser `ai.modelhub.list` avec un champ `query` facultatif, puis `ai.modelhub.resolve` avec l’`id` sélectionné. Passer cet identifiant dans `modelhub_id` et le texte de départ dans `prompt` lors de l’appel à `ai.suggest_design`.

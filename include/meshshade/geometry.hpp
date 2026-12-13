@@ -17,17 +17,29 @@ struct Vertex {
     glm::vec3 normal{};
     glm::vec2 uv{};
     float mask{};
+    float wear{}; // Derived convexity, independent of the sculpt mask.
 };
+
+// Shared guardrails for untrusted inputs and generated geometry, independent of GPU limits.
+inline constexpr std::size_t mesh_vertex_limit = 3'000'000;
+inline constexpr std::size_t mesh_index_limit = 3'000'000;
 
 struct Mesh {
     std::vector<Vertex> vertices;
     std::vector<std::uint32_t> indices;
     std::vector<std::uint8_t> face_sizes;
+    // One slot per polygon. An empty table means slot zero everywhere.
+    std::vector<std::uint32_t> face_materials;
+
+    std::size_t face_count() const { return face_sizes.empty() ? indices.size() / 3 : face_sizes.size(); }
+    std::uint32_t slot(std::size_t face) const { return face_materials.empty() ? 0 : face_materials.at(face); }
+    std::size_t face_width(std::size_t face) const { return !face_sizes.empty() && face_sizes[face] == 4 ? 6 : 3; }
 };
 
 struct MeshFace {
     std::array<std::uint32_t, 4> vertices{};
     std::uint8_t size{3};
+    std::uint32_t material{};
 };
 
 std::vector<MeshFace> mesh_faces(const Mesh& mesh);
@@ -41,7 +53,12 @@ struct Primitive {
 };
 
 Mesh make_primitive(Primitive primitive);
+Mesh make_sweep(std::span<const glm::vec3> path, std::vector<std::vector<glm::vec2>> sections,
+                glm::vec3 up, bool caps, bool smooth, float twist);
+Mesh make_frame(glm::vec3 dimensions, float thickness, float chamfer);
+Mesh make_cable(float length, float sag, float radius, unsigned segments, unsigned sides);
 void calculate_normals(Mesh& mesh);
+Mesh edge_wear_mesh(const Mesh& mesh, bool support_edges);
 bool sculpt_inflate(Mesh& mesh, glm::vec3 center, float radius, float amount);
 struct BrushDab {
     glm::vec3 center;

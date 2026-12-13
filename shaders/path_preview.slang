@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-#include "pbr_maps.slang"
 #include "lights.slang"
+#include "pbr_maps.slang"
+#include "pbr_lighting.slang"
 #include "material_layers.slang"
 #ifndef MS_HARDWARE_RAY_QUERY
 #define MS_HARDWARE_RAY_QUERY 0
@@ -67,7 +68,18 @@ bool slab(Node node, Ray ray, float3 inverse, float nearest) {
     return enter <= exit && enter <= nearest;
 }
 
-bool triangleHit(Triangle tri, Ray ray, inout Hit hit, bool material = true) {
+// Secondary/shadow rays must never turn the transparent part of a sticker
+// into an opaque rectangle. Sample coverage before accepting the intersection.
+bool covered(Triangle tri, float2 bary, float threshold, bool shadow) {
+    if (tri.uvC.w == 0.0) return true;
+    if (shadow) return false;
+    float2 uv = tri.uvAB.xy + bary.x * (tri.uvAB.zw - tri.uvAB.xy) + bary.y * (tri.uvC.xy - tri.uvAB.xy);
+    float alpha = tri.uvC.w - 1.0;
+    if (tri.c.w >= 0.0) alpha *= mapSample4(uv, int(tri.c.w)).a;
+    return alpha > threshold;
+}
+
+bool triangleHit(Triangle tri, Ray ray, inout Hit hit, bool material = true, float threshold = 0.0) {
     float3 u = tri.b.xyz - tri.a.xyz;
     float3 v = tri.c.xyz - tri.a.xyz;
     float3 p = cross(ray.direction, v);
@@ -81,6 +93,7 @@ bool triangleHit(Triangle tri, Ray ray, inout Hit hit, bool material = true) {
     if (baryV < 0.0 || baryU + baryV > 1.0) return false;
     float distance = dot(v, q) / d;
     if (distance < 0.0001 || distance >= hit.distance) return false;
+    if (!covered(tri, float2(baryU, baryV), threshold, !material)) return false;
     hit.distance = distance;
     if (!material) return true;
     hit.surfaceNormal = normalize(cross(u, v)) * (d > 0 ? 1.0 : -1.0);
@@ -100,19 +113,24 @@ bool triangleHit(Triangle tri, Ray ray, inout Hit hit, bool material = true) {
                   outward, hit.color, hit.roughness, hit.metallic);
     if (tri.c.w >= 0) {
         int layer = int(tri.c.w);
-        hit.color *= pow(mapSample(uv, layer), 2.2);
+        hit.color *= decodeSRGB(mapSample(uv, layer));
         float3 orm = mapSample(uv, layer + 2);
         hit.roughness *= orm.g;
         hit.metallic *= orm.b;
         hit.occlusion = orm.r;
-        hit.emission = pow(mapSample(uv, layer + 3), 2.2);
+        hit.emission = decodeSRGB(mapSample(uv, layer + 3));
+        float3 normalTS = mapSample(uv, layer + 1) * 2.0 - 1.0;
+        uint packedWear = uint(tri.uvC.z);
+        float3 weights = float3(packedWear & 255, (packedWear >> 8) & 255, packedWear >> 16) / 255.0;
+        float vertexMask = dot(weights, float3(1.0 - baryU - baryV, baryU, baryV));
+        coatingMaterial(int(tri.color.w), layer, vertexMask, uv, hit.color, hit.roughness, hit.metallic, hit.occlusion, hit.emission, normalTS);
         hit.normal = mappedNormal(hit.normal, u, v, tri.uvAB.zw - tri.uvAB.xy,
-                                  tri.uvC.xy - tri.uvAB.xy, mapSample(uv, layer + 1) * 2.0 - 1.0);
+                                  tri.uvC.xy - tri.uvAB.xy, normalTS);
     }
     return true;
 }
 
-bool trace(Ray ray, bool anyHit, out Hit hit, float limit = 10000.0) {
+bool trace(Ray ray, bool anyHit, out Hit hit, float limit = 10000.0, float threshold = 0.0) {
     hit.distance = limit;
     hit.normal = float3(0, 0, 1);
     hit.surfaceNormal = hit.normal;
@@ -134,26 +152,32 @@ bool trace(Ray ray, bool anyHit, out Hit hit, float limit = 10000.0) {
     desc.Direction = ray.direction;
     desc.TMin = 0.0001;
     desc.TMax = hit.distance;
-    RayQuery<RAY_FLAG_FORCE_OPAQUE> query;
-    query.TraceRayInline(acceleration, anyHit ? RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH : RAY_FLAG_NONE, 255, desc);
-    while (query.Proceed()) {}
+    RayQuery<RAY_FLAG_NONE> query;
+    uint flags = view.extra.w > 0.0 ? RAY_FLAG_FORCE_NON_OPAQUE : RAY_FLAG_FORCE_OPAQUE;
+    if (anyHit) flags |= RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH;
+    query.TraceRayInline(acceleration, flags, 255, desc);
+    while (query.Proceed()) {
+        if (query.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE &&
+            covered(triangles[query.CandidatePrimitiveIndex()], query.CandidateTriangleBarycentrics(), threshold, anyHit))
+            query.CommitNonOpaqueTriangleHit();
+    }
     if (query.CommittedStatus() == COMMITTED_TRIANGLE_HIT) {
         if (anyHit) return true;
-        triangleHit(triangles[query.CommittedPrimitiveIndex()], ray, hit);
+        triangleHit(triangles[query.CommittedPrimitiveIndex()], ray, hit, true, threshold);
     }
 #else
     float3 inverse = ((step(0.0, ray.direction) * 2.0) - 1.0) / max(abs(ray.direction), 0.0000001);
     uint index = 0;
-    uint count = uint(view.eyeAndNodeCount.w);
+    uint count = asuint(view.eyeAndNodeCount.w);
     while (index < count) {
         Node node = nodes[index];
         if (!slab(node, ray, inverse, hit.distance)) {
-            index = uint(node.low.w);
+            index = asuint(node.low.w);
             continue;
         }
-        uint leaf = uint(node.high.w);
+        uint leaf = asuint(node.high.w);
         for (uint i = 0; i < (leaf & 7); ++i) {
-            bool found = triangleHit(triangles[(leaf >> 3) + i], ray, hit, !anyHit);
+            bool found = triangleHit(triangles[(leaf >> 3) + i], ray, hit, !anyHit, threshold);
             if (anyHit && found) return true;
         }
         ++index;
@@ -179,11 +203,13 @@ float3 hemisphere(float3 n, inout uint state) {
 float3 radiance(Ray ray, inout uint state) {
     float3 result = float3(0.0);
     float3 throughput = float3(1.0);
+    float footprint = 0.0;
     for (int bounce = 0; bounce < 3; ++bounce) {
         Hit hit;
-        if (!trace(ray, false, hit)) {
-            float vertical = smoothstep(0.0, 0.9, ray.direction.z);
-            result += throughput * lighting[0].y * lerp(float3(0.18, 0.23, 0.31), float3(0.40, 0.48, 0.57), vertical);
+        float coverage = 0.0;
+        if (view.extra.w > 0.0) coverage = random(state);
+        if (!trace(ray, false, hit, 10000.0, coverage)) {
+            result += throughput * studio(ray.direction, 0.0);
             break;
         }
         float3 point = ray.origin + hit.distance * ray.direction + hit.surfaceNormal * 0.0004;
@@ -200,17 +226,46 @@ float3 radiance(Ray ray, inout uint state) {
             if (cosine > 0.0 && dot(hit.surfaceNormal, direction) > 0.0) {
                 Hit shadow;
                 if (!trace(Ray(point, direction), true, shadow, max(0.0001, range - 0.0005)))
-                    result += throughput * hit.color * (1.0 - 0.8 * hit.metallic) *
-                              light.color * (light.strength * cosine * falloff);
+                    result += throughput * light.color * (light.strength * falloff) *
+                        directPBR(hit.normal, -ray.direction, direction, hit.color, hit.metallic, max(hit.roughness, footprint), 0.0);
             }
         }
-        float3 diffuse = hemisphere(hit.normal, state);
-        float3 reflected = reflect(ray.direction, hit.normal);
-        bool metal = random(state) < hit.metallic;
-        float3 next = metal ? normalize(lerp(reflected, diffuse, hit.roughness * hit.roughness)) : diffuse;
-        if (dot(next, hit.surfaceNormal) < 0.0) next = reflect(next, hit.surfaceNormal);
+        if (bounce == 2) break;
+        float3 n = hit.normal;
+        float3 v = -ray.direction;
+        float nv = dot(n, v);
+        if (nv <= 0.0) break;
+        float3 f0 = reflectance(hit.color, hit.metallic);
+        float p = lerp(0.08 + 0.42 * pow(1.0 - saturate(nv), 5.0), 1.0, hit.metallic);
+        float3 next;
+        if (random(state) < p) {
+            // Sample GGX visible normals in the stretched view hemisphere.
+            float a = alphaGGX(hit.roughness);
+            float3 x = normalize(cross(abs(n.z) < 0.92 ? float3(0, 0, 1) : float3(0, 1, 0), n));
+            float3 y = cross(n, x);
+            float3 vh = normalize(float3(a * dot(v, x), a * dot(v, y), nv));
+            float3 t = vh.z < 0.99999 ? normalize(float3(-vh.y, vh.x, 0)) : float3(1, 0, 0);
+            float r = sqrt(random(state));
+            float angle = 6.2831853 * random(state);
+            float u = r * cos(angle);
+            float w = lerp(sqrt(saturate(1.0 - u * u)), r * sin(angle), 0.5 * (1.0 + vh.z));
+            float3 h = t * u + cross(vh, t) * w + vh * sqrt(saturate(1.0 - u * u - w * w));
+            h = normalize(a * (h.x * x + h.y * y) + max(h.z, 0.0) * n);
+            next = reflect(-v, h);
+            float nl = dot(n, next);
+            if (nl <= 0.0) break;
+            float gv = smithRoot(nv, a);
+            float weight = nl * (nv + gv) / max(nl * gv + nv * smithRoot(nl, a), 1e-7);
+            throughput *= schlick(f0, dot(v, h)) * weight / p;
+        } else {
+            // A diffuse bounce covers a broad footprint. Filter secondary highlights to limit fireflies.
+            footprint = 0.5;
+            next = hemisphere(n, state);
+            throughput *= diffuseWeight(hit.color, hit.metallic, nv) / max(1.0 - p, 1e-6);
+        }
+        if (dot(next, hit.surfaceNormal) <= 0.0) break;
         ray = Ray(point, next);
-        throughput *= hit.color * hit.occlusion;
+        throughput *= hit.occlusion;
     }
     return result;
 }
@@ -227,7 +282,7 @@ float4 fragmentMain(Raster input) : SV_Target {
     uint index = pixel.y * extent.x + pixel.x;
     state += previous * 2941331839u;
     if (samples == 0)
-        return float4(pow(saturate(history[index].rgb), 1.0 / 2.2), 1.0);
+        return float4(displayColor(history[index].rgb), 1.0);
 #else
     uint samples = max(1, uint(view.extra.y));
 #endif
@@ -244,5 +299,5 @@ float4 fragmentMain(Raster input) : SV_Target {
 #else
     color /= float(samples);
 #endif
-    return float4(pow(saturate(color), 1.0 / 2.2), 1.0);
+    return float4(displayColor(color), 1.0);
 }

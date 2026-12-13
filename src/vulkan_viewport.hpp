@@ -37,6 +37,7 @@ public:
                 const ViewCamera& camera, bool path_preview, const std::filesystem::path& capture = {});
     const std::string& device_name() const;
     bool hardware_ray_query() const;
+    std::size_t path_capacity() const;
     int preview_samples() const;
     static cymcp::Json render_file(const std::filesystem::path& resources, const Scene& scene,
                                    const ViewCamera& camera, const RenderRequest& request);

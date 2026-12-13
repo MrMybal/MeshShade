@@ -26,10 +26,12 @@
 #include <glm/exponential.hpp>
 #include <glm/gtc/matrix_transform.hpp>
 #include <glm/gtc/type_ptr.hpp>
+#include <glm/gtc/color_space.hpp>
 #include <algorithm>
 #include <array>
 #include <bit>
 #include <cctype>
+#include <csignal>
 #include <cmath>
 #include <cstdlib>
 #include <future>
@@ -44,7 +46,8 @@ using cymcp::Json;
 using namespace meshshade;
 using glm::vec3;
 
-std::filesystem::path editor_profile_path() {
+std::filesystem::path editor_profile_path(const CyInstallerUpdate& updates) {
+    if (!updates.portable_profile().empty()) return updates.portable_profile();
 #ifdef _WIN32
     if (const auto* base = _wgetenv(L"LOCALAPPDATA"); base && *base)
         return std::filesystem::path(base) / L"MeshShade" / L"editor.json";
@@ -62,8 +65,25 @@ std::filesystem::path editor_profile_path() {
     return {};
 }
 
+std::filesystem::path profile_project(const Json& value, const std::filesystem::path& portable_root) {
+    const auto path = path_of(value);
+    if (path.is_absolute() || path.empty()) return path;
+    if (!portable_root.empty() && !path.has_root_path()) {
+        const auto expanded = std::filesystem::weakly_canonical(portable_root / path);
+        const auto relative = expanded.lexically_relative(portable_root);
+        if (!relative.empty() && relative != "." && *relative.begin() != "..") return expanded;
+    }
+    return {};
+}
+
+#ifdef __linux__
+volatile std::sig_atomic_t linux_close_requested = 0;
+void request_linux_close(int) { linux_close_requested = 1; }
+#endif
+
 #ifdef CYMCP_HAS_HTTP
-cymcp::LocalAccessSettings mcp_access_settings(const std::optional<std::string>& override_profile) {
+cymcp::LocalAccessSettings mcp_access_settings(const std::optional<std::string>& override_profile,
+                                              const std::filesystem::path& profile_path) {
     using cymcp::LocalAccessProfile;
     using cymcp::local_access_settings;
     const auto parse_profile = [](std::string_view name) {
@@ -76,7 +96,6 @@ cymcp::LocalAccessSettings mcp_access_settings(const std::optional<std::string>&
     if (override_profile) return local_access_settings(parse_profile(*override_profile));
     if (const auto* configured = std::getenv("MESHSHADE_MCP_PROFILE"); configured && *configured)
         return local_access_settings(parse_profile(configured));
-    const auto profile_path = editor_profile_path();
     if (!profile_path.empty() && std::filesystem::exists(profile_path)) {
         const auto settings = read_json(profile_path, 64 * 1024);
         if (!settings.is_object()) throw std::invalid_argument("Invalid MeshShade editor profile");
@@ -146,7 +165,8 @@ static_assert(std::size(sculpt_brushes) == std::size(sculpt_names));
 enum class Mode { model, sculpt, cad, architecture, graph, paint, physics, animation, retopo };
 constexpr std::array<std::string_view, 9> workspace_ids{"model", "sculpt", "cad", "architecture", "graph", "paint", "physics", "animation", "retopo"};
 enum class FileAction { none, open, save, import_mesh, export_mesh, material, import_step,
-                        export_step, import_ifc, export_ifc, export_plan, render_png, shaderixel_maps, bake_maps, paint_export };
+                        export_step, import_ifc, export_ifc, export_plan, render_png, shaderixel_maps, bake_maps, paint_export, save_coating, unreal_instances,
+                        link_sxl, link_unreal, place_projector, place_mesh, use_decal, replace_decal, export_decals };
 enum class ProjectAction { fresh, open, demo, close };
 struct ProjectRequest {
     ProjectAction action;
@@ -160,6 +180,15 @@ FileCommand file_command(FileAction action) {
         case FileAction::save: return {"Save project", "scene.save", "scene.meshshade"};
         case FileAction::import_mesh: return {"Import geometry", "scene.import_file", "model.blend"};
         case FileAction::export_mesh: return {"Export geometry", "scene.export_file", "scene.glb"};
+        case FileAction::save_coating: return {"Save Shaderixel coating preset", "material.shaderixel_export", "Coating.json"};
+        case FileAction::place_projector: return {"Project decal - choose PNG or decal JSON", "decal.project", "Decal.png"};
+        case FileAction::place_mesh: return {"Place mesh decal - choose PNG or decal JSON", "decal.mesh", "Decal.png"};
+        case FileAction::use_decal: return {"Use selected UV mesh as decal", "decal.mesh", "Decal.png"};
+        case FileAction::replace_decal: return {"Replace PNG or decal preset", "decal.set", "Decal.png"};
+        case FileAction::export_decals: return {"Export decals - empty folder for Unreal and GLB", "scene.export_decals", ""};
+        case FileAction::link_sxl: return {"Link Shaderixel on save", "material.shaderixel_import", "Coating.sxl"};
+        case FileAction::link_unreal: return {"Link Unreal - choose Saved/MeshShade/Live.json", "scene.export_unreal_materials", "Live.json"};
+        case FileAction::unreal_instances: return {"Export visible Unreal materials", "scene.export_unreal_materials", "Instances.json"};
         case FileAction::material: return {"Load Shaderixel material", "material.shaderixel_import", "material.json"};
         case FileAction::import_step: return {"Import STEP solid", "cad.import_step", "part.step"};
         case FileAction::export_step: return {"Export STEP solid", "cad.export_step", "part.step"};
@@ -223,11 +252,12 @@ std::optional<ImVec2> view_point(const ViewRect& rect, const ViewCamera& view, v
     return ImVec2(rect.x + (screen.x + 1) * .5f * rect.width, rect.y + (screen.y + 1) * .5f * rect.height);
 }
 
-Hit pick(const Scene& scene, const ViewRect& rect, const ViewCamera& camera, ImVec2 screen) {
+Hit pick(const Scene& scene, const ViewRect& rect, const ViewCamera& camera, ImVec2 screen, bool receiver = false) {
     const auto direction = pointer_ray(rect, camera, screen);
     float nearest = std::numeric_limits<float>::infinity();
     Hit hit{};
     for (const auto& object : scene.objects) {
+        if (receiver && object.decal) continue;
         if (!object.visible) continue;
         for (std::uint32_t i = 0; i < object.array_count; ++i) {
             const auto offset = object.position + object.array_step * static_cast<float>(i);
@@ -392,32 +422,79 @@ struct Inspector {
     glm::vec3 position{}, rotation{}, scale{1}, dimensions{}, step{};
     int count = 1;
     float color[3]{}, rough{}, metal{};
+    Coating coating;
+    Decal decal;
+    std::array<char, 256> parent{};
+    std::array<char, 513> material_name{};
     bool editing = false;
+    bool preview_surface = false;
+
+    vec3 linear_color() const { return glm::convertSRGBToLinear(glm::make_vec3(color)); }
+
+    void track_surface() {
+        preview_surface |= ImGui::IsItemActive();
+        editing |= preview_surface;
+    }
+
+    void preview(Scene& scene, int frame) const {
+        const auto object = std::ranges::find(scene.objects, id, &Object::id);
+        if (object == scene.objects.end() || slot >= object->material_count()) return;
+        auto& mat = object->material_at(slot);
+        mat.color = linear_color();
+        mat.metallic = metal;
+        mat.roughness = rough;
+        if (mat.coating) {
+            auto c = std::make_shared<Coating>(coating);
+            c->alloy = glm::convertSRGBToLinear(c->alloy);
+            c->oxide = glm::convertSRGBToLinear(c->oxide);
+            mat.coating = std::move(c);
+        }
+        scene.display_revision = (1ULL << 61) | static_cast<std::uint64_t>(frame);
+    }
+
+    std::size_t slot{};
+
+    const Material& active(const Object& object) const {
+        return object.material_at(id == object.id && slot < object.material_count() ? slot : 0);
+    }
 
     void refresh(const Object& object) {
-        if (editing && id == object.id) return;
+        if (id != object.id || slot >= object.material_count()) slot = 0;
+        else if (editing) return;
         id = object.id;
+        if (object.decal) decal = *object.decal;
         position = object.position;
         rotation = object.rotation;
         scale = object.scale;
         dimensions = object.dimensions;
         step = object.array_step;
         count = static_cast<int>(object.array_count);
-        color[0] = object.material.color.x;
-        color[1] = object.material.color.y;
-        color[2] = object.material.color.z;
-        rough = object.material.roughness;
-        metal = object.material.metallic;
+        const auto& name = object.material_at(slot).name;
+        material_name.fill(0);
+        std::copy_n(name.begin(), std::min(name.size(), material_name.size() - 1), material_name.begin());
+        const auto swatch = glm::convertLinearToSRGB(object.material_at(slot).color);
+        std::copy_n(glm::value_ptr(swatch), 3, color);
+        rough = object.material_at(slot).roughness;
+        metal = object.material_at(slot).metallic;
+        if (const auto& source = object.material_at(slot).coating) {
+            coating = *source;
+            coating.alloy = glm::convertLinearToSRGB(coating.alloy);
+            coating.oxide = glm::convertLinearToSRGB(coating.oxide);
+            parent.fill(0);
+            std::copy_n(coating.parent.begin(), std::min(coating.parent.size(), parent.size() - 1), parent.begin());
+        }
     }
 };
 
+// The ImGui preview is independent of the editable paint canvas and source PNGs.
+constexpr int uv_preview_side = 512;
 struct PaintCanvasTexture {
     ImTextureData texture;
     bool attached{};
 
     void attach() {
         if (attached) return;
-        texture.Create(ImTextureFormat_RGBA32, TextureSet::side, TextureSet::side);
+        texture.Create(ImTextureFormat_RGBA32, uv_preview_side, uv_preview_side);
         ImGui::RegisterUserTexture(&texture);
         attached = true;
     }
@@ -486,6 +563,7 @@ struct Editor {
     std::optional<glm::vec2> paint_hover_uv;
     std::optional<PaintUvHit> paint_hover_surface;
     std::shared_ptr<const Mesh> uv_mesh;
+    std::size_t uv_slot{};
     std::vector<int> uv_lookup;
     std::string uv_issue;
     std::shared_ptr<const TextureSet> uv_material_atlas;
@@ -601,11 +679,22 @@ struct Editor {
     bool render_path_available = true;
     bool render_denoise = false;
     int bake_resolution = 512, bake_rays = 24;
+    std::string decal_path;
+    bool place_projector = false;
+    vec3 decal_size{1, .5f, .15f};
+    vec3 tube_end{2, 0, 1};
+    vec3 frame_size{2.f, .18f, 1.5f};
+    float frame_wall = .12f, frame_chamfer = .15f;
+    float cable_length = 2.f, cable_sag = .35f, cable_radius = .025f;
+    int cable_segments = 32, cable_sides = 12;
     std::array<char, 128> plan_storey{'L', 'e', 'v', 'e', 'l', ' ', '0'};
     float plan_height = 1.2f;
     std::uint64_t material_target = 0;
     cymcp::Cancellation cancellation;
     std::future<Json> file_job;
+    std::future<Json> link_job;
+    double next_sync{};
+    std::string link_error;
     std::string job_title;
     std::string job_tool;
     Json job_result, available_plugins;
@@ -617,9 +706,13 @@ struct Editor {
     Light edit_light;
     float sky_brightness = 1;
 #ifdef MESHSHADE_HAS_AI
+    enum class AssistantRequest { catalogue, proposal };
     std::array<char, 3001> prompt{};
-    std::string assistant_error;
-    Json proposal;
+    std::array<char, 161> modelhub_query{};
+    std::string assistant_error, assistant_error_code, modelhub_id, modelhub_name;
+    Json proposal, modelhub_catalogue;
+    int assistant_source{};
+    AssistantRequest assistant_request{AssistantRequest::proposal};
     cymcp::Cancellation assistant_cancel;
     std::future<Json> assistant_job;
 #endif
@@ -633,10 +726,18 @@ struct Editor {
 #endif
     }
 
+    void include_material_slot(std::string_view command, Json& args) const {
+        if ((command.starts_with("paint.") || command.starts_with("material.")) &&
+            command != "material.add" && args.contains("id") && args.at("id") == inspector.id && !args.contains("slot"))
+            args["slot"] = inspector.slot;
+    }
+
     bool invoke(const char* command, Json args = Json::object(), const char* status = nullptr) {
         try {
+            include_material_slot(command, args);
             session.tools().invoke(command, args.is_null() ? Json::object() : args);
-            if (std::string_view(command) == "mesh.transform_vertices") {
+            if (std::string_view(command) == "mesh.transform_vertices" || std::string_view(command) == "material.assign" ||
+                std::string_view(command) == "material.remove") {
                 const auto scene = session.snapshot();
                 const auto found = std::ranges::find(scene.objects, args.at("id").get<std::uint64_t>(), &Object::id);
                 if (found != scene.objects.end()) workspaces.transform_applied(*found);
@@ -651,43 +752,102 @@ struct Editor {
     }
 
 #ifdef MESHSHADE_HAS_AI
+    void start_assistant_request(AssistantRequest request, Json args) {
+        assistant_error.clear();
+        assistant_error_code.clear();
+        assistant_cancel = {};
+        assistant_request = request;
+        const auto token = assistant_cancel;
+        const auto* tools = &session.tools();
+        const auto* operation = request == AssistantRequest::catalogue ? "ai.modelhub.list" : "ai.suggest_design";
+        assistant_job = std::async(std::launch::async, [tools, operation, args = std::move(args), token] {
+            cymcp::CallContext context;
+            context.cancellation = token;
+            return tools->invoke(operation, args, context);
+        });
+    }
+
     void assistant_modal() {
         if (assistant_job.valid() &&
             assistant_job.wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
             try {
-                proposal = assistant_job.get();
+                auto result = assistant_job.get();
+                if (assistant_request == AssistantRequest::catalogue) modelhub_catalogue = std::move(result);
+                else proposal = std::move(result);
+            } catch (const cymcp::Error& exception) {
+                assistant_error = exception.what();
+                assistant_error_code = exception.code;
             } catch (const std::exception& exception) {
                 assistant_error = exception.what();
             }
         }
         ImGui::SetNextWindowSize({540, 0}, ImGuiCond_Appearing);
         if (!ImGui::BeginPopupModal("Design assistant", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) return;
+        ImGui::BeginDisabled(assistant_job.valid());
+        if (ImGui::Combo("Model source", &assistant_source, "Ollama\0CyModelHub\0")) {
+            assistant_error.clear();
+            assistant_error_code.clear();
+            proposal = nullptr;
+            if (assistant_source == 1 && modelhub_catalogue.is_null())
+                start_assistant_request(AssistantRequest::catalogue, Json::object());
+        }
+        ImGui::EndDisabled();
+        if (assistant_source == 1) {
+            ImGui::BeginDisabled(assistant_job.valid());
+            ImGui::SetNextItemWidth(280);
+            const bool search = ImGui::InputTextWithHint("##modelhub-query", "Search text GGUF models",
+                modelhub_query.data(), modelhub_query.size(), ImGuiInputTextFlags_EnterReturnsTrue);
+            ImGui::SameLine();
+            if (cyui::ghostButton("Search CyModelHub") || search)
+                start_assistant_request(AssistantRequest::catalogue, {{"query", modelhub_query.data()}});
+            if (!modelhub_catalogue.is_null()) {
+                const auto& models = modelhub_catalogue.at("models");
+                if (models.empty()) label("No matching text GGUF model");
+                else if (ImGui::BeginCombo("Shared model", modelhub_id.empty() ? "Select a model" : modelhub_name.c_str())) {
+                    for (const auto& model : models) {
+                        const auto& id = model.at("id").get_ref<const std::string&>();
+                        const auto& name = model.at("name").get_ref<const std::string&>();
+                        const auto state = name + " · " + model.value("state", std::string("present"));
+                        ImGui::PushID(id.c_str());
+                        if (ImGui::Selectable(state.c_str(), id == modelhub_id)) {
+                            modelhub_id = id;
+                            modelhub_name = name;
+                            proposal = nullptr;
+                        }
+                        ImGui::PopID();
+                    }
+                    ImGui::EndCombo();
+                }
+                if (modelhub_catalogue.at("total").get<std::size_t>() > 100)
+                    label("Showing the first 100 matches. Search to narrow the list.");
+            }
+            ImGui::EndDisabled();
+        }
         label("Describe an arrangement of boxes, spheres or trefoils.");
         ImGui::InputTextMultiline("##prompt", prompt.data(), prompt.size(), {-1, 105});
-        ImGui::BeginDisabled(assistant_job.valid() || !prompt[0]);
+        ImGui::BeginDisabled(assistant_job.valid() || !prompt[0] || (assistant_source == 1 && modelhub_id.empty()));
         if (cyui::primaryButton("Generate proposal")) {
-            assistant_error.clear();
             proposal = nullptr;
-            assistant_cancel = {};
-            const auto token = assistant_cancel;
-            const auto* tools = &session.tools();
-            assistant_job = std::async(std::launch::async, [tools, text = std::string(prompt.data()), token] {
-                cymcp::CallContext context;
-                context.cancellation = token;
-                return tools->invoke("ai.suggest_design", {{"prompt", text}}, context);
-            });
+            Json args{{"prompt", prompt.data()}};
+            if (assistant_source == 1) args["modelhub_id"] = modelhub_id;
+            start_assistant_request(AssistantRequest::proposal, std::move(args));
         }
         ImGui::EndDisabled();
         ImGui::SameLine();
-        if (cyui::ghostButton(assistant_job.valid() ? "Cancel generation" : "Close")) {
+        if (cyui::ghostButton(assistant_job.valid() ? "Cancel request" : "Close")) {
             if (assistant_job.valid()) assistant_cancel.cancel();
             else ImGui::CloseCurrentPopup();
         }
-        if (assistant_job.valid()) label("Waiting for the configured Ollama model...");
+        if (assistant_job.valid()) label(assistant_request == AssistantRequest::catalogue
+            ? "Contacting CyModelHub…" : "Generating proposal…");
         if (!assistant_error.empty()) {
+            const bool hub_unavailable = assistant_error_code == "ServiceUnavailable";
+            const auto display = hub_unavailable ? assistant_error.substr(0, assistant_error.find('\n')) : assistant_error;
             ImGui::PushStyleColor(ImGuiCol_Text, cyui::vec(cyui::palette().error));
-            ImGui::TextWrapped("%s", assistant_error.c_str());
+            ImGui::TextWrapped("%s", display.c_str());
             ImGui::PopStyleColor();
+            if (hub_unavailable)
+                ImGui::TextLinkOpenURL("CyModelHub setup", "https://github.com/MrMybal/CyModelHub/releases/latest");
         }
         if (!proposal.is_null()) {
             ImGui::Separator();
@@ -712,6 +872,24 @@ struct Editor {
         ImGui::EndPopup();
     }
 #endif
+
+    void tick_links() {
+        if (link_job.valid()) {
+            if (link_job.wait_for(std::chrono::seconds(0)) != std::future_status::ready) return;
+            try {
+                const auto result = link_job.get();
+                link_error = result.at("errors").empty() ? std::string{} : result.at("errors")[0].get<std::string>();
+                if (result.at("updated") != 0) message = "Shaderixel updated";
+                if (result.at("unreal").get<bool>()) message = "Unreal manifest updated";
+            } catch (const std::exception& e) { link_error = e.what(); }
+        }
+        const auto now = glfwGetTime();
+        if (now < next_sync || file_job.valid() || inspector.editing || close_requested) return;
+        next_sync = now + .3;
+        if (session.has_links())
+            link_job = std::async(std::launch::async, [doc = &session] { return doc->sync_links(true); });
+        else if (session.unreal_link().empty()) link_error.clear();
+    }
 
     void check_job() {
         if (!file_job.valid() || file_job.wait_for(std::chrono::seconds(0)) != std::future_status::ready)
@@ -742,6 +920,7 @@ struct Editor {
         error.clear();
         job_result = nullptr;
         job_title = title;
+        include_material_slot(tool, parameters);
         job_tool = tool;
         message = job_title + " in progress";
         file_job = std::async(std::launch::async, [tools, tool = std::move(tool), parameters = std::move(parameters), token] {
@@ -873,6 +1052,7 @@ struct Editor {
             if (next_file == FileAction::save || next_file == FileAction::export_mesh ||
                 next_file == FileAction::export_step || next_file == FileAction::export_ifc ||
                 next_file == FileAction::render_png || next_file == FileAction::export_plan ||
+                next_file == FileAction::export_decals || next_file == FileAction::link_unreal || next_file == FileAction::unreal_instances || next_file == FileAction::save_coating ||
                 next_file == FileAction::bake_maps) {
                 const auto example = next_file == FileAction::save && !project_path.empty()
                     ? cymcp::path_utf8(project_path) : std::string(file_command(next_file).example);
@@ -893,7 +1073,7 @@ struct Editor {
         const auto command = file_command(active_file);
         ImGui::TextUnformatted(command.title);
         if (active_file == FileAction::import_mesh) label("BLEND, GLB, glTF, OBJ, STL, PLY, FBX");
-        if (active_file == FileAction::export_mesh) label("BLEND, GLB, OBJ, STL, PLY");
+        if (active_file == FileAction::export_mesh) label("BLEND, GLB, FBX, OBJ, STL, PLY");
         ImGui::SetNextItemWidth(
 #ifdef _WIN32
             -102.f
@@ -941,7 +1121,7 @@ struct Editor {
             if (active_file == FileAction::shaderixel_maps) ImGui::Checkbox("DirectX normals / Unreal ORM", &directx_maps);
         }
         if (active_file == FileAction::bake_maps) {
-            ImGui::DragInt("Resolution", &bake_resolution, 8, 64, 2048, "%d px", ImGuiSliderFlags_AlwaysClamp);
+            ImGui::DragInt("Resolution", &bake_resolution, 8, 64, 8192, "%d px", ImGuiSliderFlags_AlwaysClamp);
             ImGui::SliderInt("AO rays", &bake_rays, 4, 96);
         }
         if (active_file == FileAction::export_plan) {
@@ -954,7 +1134,10 @@ struct Editor {
         ImGui::BeginDisabled(!valid);
         if (cyui::primaryButton("Continue") || (enter && valid)) {
             Json params{{"path", std::string(file_path.data())}};
-            if (active_file == FileAction::material || active_file == FileAction::export_step)
+            if (active_file == FileAction::link_sxl || active_file == FileAction::link_unreal)
+                params["live"] = true;
+            if (active_file == FileAction::link_sxl || active_file == FileAction::material ||
+                active_file == FileAction::save_coating || active_file == FileAction::export_step)
                 params["id"] = material_target;
             if (active_file == FileAction::render_png) {
                 params["width"] = render_width;
@@ -979,7 +1162,14 @@ struct Editor {
                 params["resolution"] = bake_resolution;
                 params["rays"] = bake_rays;
             }
-            if (active_file == FileAction::open || active_file == FileAction::save) {
+            if (active_file == FileAction::export_decals) params["package"] = true;
+            if (active_file == FileAction::use_decal || active_file == FileAction::replace_decal)
+                params["id"] = material_target;
+            if (active_file == FileAction::place_projector || active_file == FileAction::place_mesh) {
+                decal_path = file_path.data();
+                place_projector = active_file == FileAction::place_projector;
+                message = "Click a surface to place the decal. Esc to cancel.";
+            } else if (active_file == FileAction::open || active_file == FileAction::save) {
                 try {
                     begin_project_io(active_file, path_of(params.at("path")));
                 } catch (const std::exception& failure) { error = failure.what(); }
@@ -1185,11 +1375,40 @@ struct Editor {
                 }
             }
         }
-        const bool rig_used = rig_pointer(rect, view, scene, selection, over && !orbiting && !panning, pressure);
-        const bool retopo_used = retopo_pointer(rect, view, scene, over && !orbiting && !panning);
+        const bool placing = !decal_path.empty();
+        if (placing && ImGui::IsKeyPressed(ImGuiKey_Escape)) {
+            decal_path.clear();
+            message = "Decal placement cancelled";
+        } else if (placing && over && !orbiting && !panning) {
+            ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+            ImGui::SetTooltip("Click a surface to place the decal. Esc to cancel.");
+            if (ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
+                const auto hit = pick(scene, rect, view, io.MousePos, true);
+                const auto found = std::ranges::find(scene.objects, hit.id, &Object::id);
+                if (found != scene.objects.end()) {
+                    const auto& mesh = *effective_mesh(*found);
+                    const auto point = [&](unsigned i) {return mesh.vertices[mesh.indices[3*hit.triangle+i]].position;};
+                    const auto n = glm::normalize(glm::cross(point(1)-point(0),point(2)-point(0)));
+                    const float xy = std::hypot(n.x,n.y);
+                    const vec3 rotation{glm::degrees(std::atan2(xy,n.z)),0,
+                        xy > .00001f ? glm::degrees(std::atan2(n.x,-n.y)) : 0.f};
+                    auto pos = hit.instance_origin + local_to_object(*found,hit.local);
+                    if (!place_projector) pos += n*.001f;
+                    Json args{{"path",decal_path},{"position",coordinates(pos)},{"rotation",coordinates(rotation)},
+                              {"dimensions",coordinates(decal_size)}};
+                    if (place_projector) args["target"]=hit.id;
+                    if (invoke(place_projector ? "decal.project" : "decal.mesh",args,"Decal placed")) {
+                        decal_path.clear();
+                        inspector_tab=2;
+                    }
+                }
+            }
+        }
+        const bool rig_used = placing || rig_pointer(rect, view, scene, selection, over && !orbiting && !panning, pressure);
+        const bool retopo_used = placing || retopo_pointer(rect, view, scene, over && !orbiting && !panning);
         const bool move_used = box_input || rig_used || retopo_used ||
             move_gizmo(rect, view, scene, selection, over && !orbiting && !panning);
-        paint_input(rect, view, scene, over, pressure);
+        if (!placing) paint_input(rect, view, scene, over, pressure);
         if (stroke_object && (mode != Mode::sculpt || io.AppFocusLost || ImGui::IsKeyPressed(ImGuiKey_Escape))) {
             stroke.clear();
             stroke_overlay.clear();
@@ -1340,8 +1559,7 @@ int execute_render(const std::filesystem::path& resources, const std::filesystem
                    const std::filesystem::path& output) {
     Json response;
     try {
-        const auto doc = read_json(input, 128 * 1024 * 1024);
-        const auto& options = doc.at("render");
+        const auto options = read_json(input, max_scene_bytes).at("render");
         Session session(resources);
         session.tools().invoke("scene.open", {{"path", cymcp::path_utf8(input)}});
         session.tools().invoke("view.set", options.at("view"));
@@ -1374,15 +1592,23 @@ int meshshade::run_desktop(const std::vector<std::string>& args, const std::file
     int smoke = 0, port = 0;
     std::optional<std::string> mcp_profile;
     std::string updated_from;
-    std::filesystem::path initial_project, capture, replay_path, report_path;
+    std::filesystem::path initial_project, capture, replay_path, report_path, initial_live;
     int initial_width = 1440, initial_height = 880;
     for (std::size_t i = 0; i < args.size(); ++i) {
         if (args[i] == "--help") {
-            std::cout << "MeshShade [--open PROJECT] [--mcp-port PORT] [--mcp-profile PROFILE] [--smoke FRAME_COUNT]\n";
+            std::cout << "MeshShade [--open PROJECT] [--link-unreal FILE] [--mcp-port PORT] [--mcp-profile PROFILE] [--smoke FRAME_COUNT]\n";
+            return 0;
+        }
+        if (args[i] == "--version") {
+            std::cout << MESHSHADE_RELEASE_VERSION << '\n';
             return 0;
         }
         if (args[i] == "--open" && i + 1 < args.size()) {
             initial_project = path_of(args[++i]);
+            continue;
+        }
+        if (args[i] == "--link-unreal" && i + 1 < args.size()) {
+            initial_live = path_of(args[++i]);
             continue;
         }
         if (args[i] == "--mcp-profile" && i + 1 < args.size()) {
@@ -1436,18 +1662,34 @@ int meshshade::run_desktop(const std::vector<std::string>& args, const std::file
     if (!replay.is_array()) throw std::invalid_argument("Expected an array of editor input events");
 
     if (mcp_profile && !port) throw std::invalid_argument("--mcp-profile requires --mcp-port");
-    CyInstallerUpdate updates(application && !smoke ? resources.parent_path().parent_path()
-                                                     : std::filesystem::path{});
-    if (updates.startup()) return 0;
+    CyInstallerUpdate updates(application ? resources.parent_path().parent_path() : std::filesystem::path{});
+    if (!smoke && updates.startup()) return 0;
+    const auto profile = editor_profile_path(updates);
+    if (initial_project.empty() && !updated_from.empty() && !profile.empty()) {
+        try {
+            const auto previous = profile_project(read_json(profile, 64 * 1024).value("last_project", ""),
+                                                  updates.portable_root());
+            if (std::filesystem::is_regular_file(previous)) initial_project = previous;
+        } catch (const std::exception&) {
+            // A missing or malformed preference must not prevent the updated editor from starting.
+        }
+    }
 #ifdef CYMCP_HAS_HTTP
-    const auto access = port ? mcp_access_settings(mcp_profile) : cymcp::LocalAccessSettings{};
+    const auto access = port ? mcp_access_settings(mcp_profile, profile) : cymcp::LocalAccessSettings{};
     Session session(resources, port && access.control_operations);
 #else
     if (port) throw std::runtime_error("This build has loopback automation disabled");
     Session session(resources);
 #endif
     if (initial_project.empty() && !application) session.tools().invoke("scene.demo", Json::object());
-    else if (!initial_project.empty()) session.tools().invoke("scene.open", {{"path", cymcp::path_utf8(initial_project)}});
+    else if (!initial_project.empty()) {
+        try {
+            session.tools().invoke("scene.open", {{"path", cymcp::path_utf8(initial_project)}});
+        } catch (const std::exception&) {
+            if (updated_from.empty()) throw;
+            initial_project.clear();
+        }
+    }
 #ifdef CYMCP_HAS_HTTP
     cymcp::McpServer mcp(session.tools(), "MeshShade");
     std::unique_ptr<cymcp::LocalHttpServer> endpoint;
@@ -1504,6 +1746,17 @@ int meshshade::run_desktop(const std::vector<std::string>& args, const std::file
     TabletPressure tablet(window.get());
     Editor editor(session, window.get(), uv_canvas, updates);
     editor.initialize_project(initial_project, resources, application, smoke != 0);
+    if (!initial_project.empty()) {
+        const auto opened=session.snapshot();
+        const auto active=std::ranges::find(opened.objects,opened.selected,&Object::id);
+        if (active!=opened.objects.end() && active->decal) editor.inspector_tab=2;
+    }
+    if (!initial_live.empty()) {
+        if (initial_project.empty()) throw std::invalid_argument("--link-unreal requires --open PROJECT");
+        editor.invoke("scene.export_unreal_materials", {{"path", cymcp::path_utf8(initial_live)}, {"live", true}},
+                      "Unreal Live connected");
+        editor.inspector_tab = 2;
+    }
     if (!updated_from.empty())
         editor.message = "Updated from " + updated_from + " to " MESHSHADE_RELEASE_VERSION;
     glfwSetWindowUserPointer(window.get(), &editor);
@@ -1512,6 +1765,9 @@ int meshshade::run_desktop(const std::vector<std::string>& args, const std::file
         glfwSetWindowShouldClose(handle, GLFW_FALSE);
         editor.close_requested = true;
     });
+#ifdef __linux__
+    std::signal(SIGTERM, request_linux_close);
+#endif
     glfwSetDropCallback(window.get(), [](GLFWwindow* handle, int count, const char** paths) {
         auto& editor = *static_cast<Editor*>(glfwGetWindowUserPointer(handle));
         try {
@@ -1523,15 +1779,22 @@ int meshshade::run_desktop(const std::vector<std::string>& args, const std::file
     std::size_t input_index = 0;
     while (!glfwWindowShouldClose(window.get())) {
         glfwPollEvents();
-        if (glfwGetWindowAttrib(window.get(), GLFW_ICONIFIED)) {
-            glfwWaitEventsTimeout(0.05);
-            continue;
+#ifdef __linux__
+        if (linux_close_requested) {
+            linux_close_requested = 0;
+            editor.close_requested = true;
         }
+#endif
         editor.check_job();
+        editor.tick_links();
         updates.poll();
         if (editor.close_requested && !editor.file_job.valid()) {
             editor.close_requested = false;
             editor.request_project(ProjectAction::close);
+        }
+        if (glfwGetWindowAttrib(window.get(), GLFW_ICONIFIED)) {
+            glfwWaitEventsTimeout(0.05);
+            continue;
         }
         editor.refresh_document_title();
         ImGui_ImplVulkan_NewFrame();
@@ -1578,7 +1841,7 @@ int meshshade::run_desktop(const std::vector<std::string>& args, const std::file
         const auto& displayed = editor.mode == Mode::animation ? editor.displayed_animation(scene) :
             editor.mode == Mode::physics ? editor.displayed_simulation(scene) : editor.displayed_modeling(scene);
         const auto triangles = count_triangles(displayed);
-        const bool path_available = triangles <= PathScene::triangle_limit;
+        const bool path_available = triangles <= renderer.path_capacity();
         editor.render_path_available = path_available;
         const auto selected = std::ranges::find(scene.objects, scene.selected, &Object::id);
         const auto* object = selected == scene.objects.end() ? nullptr : &*selected;
@@ -1659,6 +1922,7 @@ int meshshade::run_desktop(const std::vector<std::string>& args, const std::file
             if (layer_panel) editor.paint_layer_stack({dock_x, top}, {right, scene_height}, object);
             else editor.outliner({dock_x, top}, {right, scene_height}, scene);
         }
+        editor.inspector.preview_surface = false;
         if (has_dock && editor.show_inspector)
             editor.properties({dock_x, top + scene_height}, {right, body - scene_height}, object, scene);
         if (split_uv || uv_only) editor.uv_panel({canvas.x + (uv_only ? 0 : model_width), canvas.y,
@@ -1687,7 +1951,7 @@ int meshshade::run_desktop(const std::vector<std::string>& args, const std::file
         if (split_dock)
             editor.split_control("##scene-resize", {dock_x + 3, top + scene_height - 3}, {right - 3, 6}, true, body,
                                  width, scene_height / body);
-        const bool path_preview = !uv_only && path_available && !editor.move_preview && !editor.simulation_playing &&
+        const bool path_preview = !uv_only && path_available && !editor.inspector.preview_surface && !editor.move_preview && !editor.simulation_playing &&
             !editor.animation_playing && !(editor.mode == Mode::animation && editor.rig_preview_bone) &&
             (smoke && capture.empty() ? rendered % 2 == 1 : editor.orbit.path_preview);
         editor.footer({0, height - status_height}, width, triangles, renderer.device_name(), port, path_preview,
@@ -1705,10 +1969,16 @@ int meshshade::run_desktop(const std::vector<std::string>& args, const std::file
                 if (changed) update_pose_mesh(*moved);
             }
         }
+        // Preview the drag in raster without rebuilding the path scene or recording
+        // undo entries for intermediate slider positions. Commit once on release.
+        if (editor.inspector.preview_surface) {
+            if (!preview) preview = displayed;
+            editor.inspector.preview(*preview, rendered);
+        }
         const bool presented = renderer.render(ImGui::GetDrawData(), preview ? *preview : displayed, rect, camera, path_preview,
                                                smoke && rendered + 1 == smoke ? capture : std::filesystem::path{});
         if (presented) {
-            if (rendered == 0) updates.after_startup();
+            if (rendered == 0 && !smoke) updates.after_startup();
             ++rendered;
             path_frames += path_preview ? 1 : 0;
         }

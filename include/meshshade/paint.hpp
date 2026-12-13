@@ -8,6 +8,13 @@
 namespace meshshade {
 
 struct Material;
+inline constexpr int default_paint_side = 512;
+inline constexpr int max_paint_side = 8192;
+struct PaintTarget {
+    int side = default_paint_side;
+    std::size_t material{};
+    std::size_t bytes() const { return std::size_t(side) * side * 4; }
+};
 enum class PaintChannel { color, normal, roughness, metallic, emissive, mask, count };
 enum class PaintBrush { deposit, erase, raised, recessed };
 enum class PaintBlend { normal, multiply, screen, overlay };
@@ -32,6 +39,7 @@ struct PaintLayer {
 };
 
 struct PaintStack {
+    int resolution = default_paint_side;
     std::uint64_t next_id = 1;
     std::vector<PaintLayer> layers;
 
@@ -50,7 +58,7 @@ struct PaintUvHit {
     std::uint32_t triangle{};
 };
 
-std::vector<int> index_paint_uv(const Mesh& mesh, const cymcp::Cancellation& cancellation);
+std::vector<int> index_paint_uv(const Mesh& mesh, const cymcp::Cancellation& cancellation, PaintTarget target = {});
 std::optional<PaintUvHit> pick_paint_uv(const Mesh& mesh, std::span<const int> index, glm::vec2 uv);
 std::optional<glm::vec2> project_paint_uv(const Mesh& mesh, std::uint32_t triangle, glm::vec3 local);
 
@@ -77,17 +85,18 @@ std::span<const BrushMaterialPreset> brush_material_presets();
 
 PaintChannel paint_channel(std::string_view name);
 std::shared_ptr<const PaintLayers> paint_surface(const Mesh& mesh, const PaintLayers* old,
-    std::span<const PaintDab> dabs, const PaintStroke& stroke, const cymcp::Cancellation& cancellation);
+    std::span<const PaintDab> dabs, const PaintStroke& stroke, const cymcp::Cancellation& cancellation, PaintTarget target = {});
 std::shared_ptr<const PaintLayers> fill_paint(const Mesh& mesh, const PaintLayers* old, PaintChannel channel,
-    glm::vec3 value, float opacity, const cymcp::Cancellation& cancellation);
+    glm::vec3 value, float opacity, const cymcp::Cancellation& cancellation, PaintTarget target = {});
 std::shared_ptr<const PaintLayers> spread_paint(const Mesh& mesh, const PaintLayers& old, PaintChannel channel,
-    const WetPaint& settings, const cymcp::Cancellation& cancellation);
-cymcp::Json encode_paint(const PaintLayers& layers);
-std::shared_ptr<const PaintLayers> decode_paint(const cymcp::Json& data);
+    const WetPaint& settings, const cymcp::Cancellation& cancellation, PaintTarget target = {});
+cymcp::Json encode_paint(const PaintLayers& layers, int side);
+std::shared_ptr<const PaintLayers> decode_paint(const cymcp::Json& data, int side = default_paint_side);
 cymcp::Json describe_paint_stack(const PaintStack& stack, bool document = false);
 std::shared_ptr<const PaintStack> read_paint_stack(const cymcp::Json& data);
 PaintBlend paint_blend(std::string_view blend);
 void compose_paint(Material& material);
-cymcp::Json export_pbr(const Material& material, const std::filesystem::path& folder, const std::string& prefix);
+cymcp::Json export_pbr(const Material& material, const std::filesystem::path& folder, const std::string& prefix,
+                       const cymcp::Cancellation& cancellation);
 
 } // namespace meshshade

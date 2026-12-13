@@ -27,7 +27,7 @@
                 add("Import 3D model", "File", [&] { next_file = FileAction::import_mesh; });
                 add("Export 3D model", "File", [&] { next_file = FileAction::export_mesh; });
                 add("Render image", "Render", [&] { next_file = FileAction::render_png; });
-                if (object && object->material.textures) add("Export PBR textures", "Paint", [&] {
+                if (object && inspector.active(*object).textures) add("Export PBR textures", "Paint", [&] {
                     material_target = object->id;
                     next_file = FileAction::paint_export;
                 });

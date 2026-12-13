@@ -1,11 +1,11 @@
 ---
 id: install
 title: Install and update
-description: Install MeshShade on Windows, update it and keep your projects.
+description: Install MeshShade on Windows or Linux, update it and keep your projects.
 section: MeshShade manual
 parent: overview
 order: 2
-revision: 2
+revision: 3
 ---
 
 # Install and update
@@ -14,9 +14,15 @@ revision: 2
 
 Use the CyInstaller offline setup with a Vulkan 1.1-capable driver. The setup offers `%LOCALAPPDATA%\Programs\MeshShade` for the current user. Choose another empty folder if you prefer and have write access there.
 
-For a portable build, extract the complete archive and open **MeshShade.exe** at its root. Keep `bin/resources` and the examples beside the program.
-
 Blender-dependent tools launch a separate Blender process. Install Blender separately and set `MESHSHADE_BLENDER` to its executable if discovery misses it. The Windows package includes the Python runtime and engineering libraries used for STEP and IFC.
+
+## Linux x64 {#linux}
+
+Use the `.run` for a user installation or install the downloaded `.deb` with `sudo apt install ./MeshShade-0.12.1-linux-x64.deb`. The build targets Ubuntu 24.04-compatible distributions with Vulkan 1.1, the X11 or Wayland runtime libraries and Python 3.12 for the bundled STEP and IFC libraries. Keep the format you installed when updating.
+
+## Portable copies {#portable}
+
+Extract the whole `*-portable.zip` and launch **MeshShade.exe** on Windows or **MeshShade** on Linux from its root. Keep the package together when you move it. This copy keeps its settings in `UserData/config` and preserves `UserData/data`, `UserData/cache`, `UserData/logs` and `Projects`. Use `Projects` for documents that should travel with the copy. Each copy uses its own updater and settings.
 
 ## Update and recover {#update}
 
@@ -24,4 +30,10 @@ In a managed installation, choose **File → Check for updates…**. If a releas
 
 CyInstaller updates a managed installation in its registered folder. To change that folder, save your work, back up your preferences and projects, and close MeshShade. Uninstall through CyInstaller while keeping configuration and data, then run the offline setup and select the new empty folder. If a legacy installation occupies the intended folder, remove it with its own uninstaller and check that the destination is empty. If the folder contains other files, choose an empty destination.
 
-Preferences, recent files and the MCP profile are stored in `%LOCALAPPDATA%\MeshShade`. Projects stay in the locations you chose when saving them. Run the setup again to repair an installation whose updater files are missing. Linux and macOS do not have tested setup packages for this version.
+GitHub mode connects to the public MeshShade repository over HTTPS and verifies downloaded files against their SHA-256 checksums.
+
+Installed preferences and the MCP profile remain in `%LOCALAPPDATA%\MeshShade` on Windows or `$XDG_CONFIG_HOME/MeshShade` on Linux, with `~/.config/MeshShade` as the fallback. Projects remain wherever you saved them.
+
+### Move from the signed Windows 0.10.1 installation {#migration}
+
+Save your work and back up your projects and `%LOCALAPPDATA%\MeshShade`. Close MeshShade, uninstall 0.10.1 with CyInstaller's **Keep** option for configuration and data, then run the 0.12.1 offline setup. With the old installation's CLI, use `_cyinstall\cyinstall.exe uninstall --app mrmybal.meshshade` without `--clean`. The signed receipt rejects GitHub mode through an ordinary update. If you used the old unmanaged portable build, extract 0.12.1 to a new folder and copy your saved projects to `Projects` and your existing `editor.json` to `UserData/config` if you want to carry over its preferences.

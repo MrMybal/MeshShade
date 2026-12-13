@@ -5,8 +5,6 @@
         if (request.width <= 0 || request.height <= 0 || request.width > 4096 || request.height > 4096 ||
             request.samples < 1 || request.samples > 64)
             throw std::invalid_argument("Render resolution or sample count is outside the supported range");
-        if (request.path_trace && count_triangles(scene) > PathScene::triangle_limit)
-            throw std::length_error("Path rendering exceeds the triangle limit");
         if (request.denoise && !request.path_trace)
             throw std::invalid_argument("Denoising is available for path tracing");
         create_instance();
@@ -20,6 +18,7 @@
                                                           VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
         create_pass();
         create_pipeline(resources, request.path_trace);
+        if (!request.path_trace) create_pipeline(resources, false, false, false, true);
         if (ray_query && request.path_trace && !request.software)
             create_pipeline(resources, true, true);
         const VkExtent2D size{static_cast<std::uint32_t>(request.width), static_cast<std::uint32_t>(request.height)};
@@ -50,7 +49,7 @@
         check(vkBeginCommandBuffer(command, &begin));
         prepare_atlas(scene, command, frame);
         upload_lights(frame, scene);
-        if (request.path_trace) upload_path(frame, scene);
+        if (request.path_trace) upload_path(frame, scene, ray_query && !request.software);
         else upload(frame, scene);
         const bool hardware = request.path_trace && ray_query && !request.software && !path.triangles.empty();
         if (hardware) prepare_acceleration(command, frame);
@@ -121,7 +120,8 @@
         }
         return {{"path", cymcp::path_utf8(request.path)}, {"gpu", gpu}, {"width", request.width},
                 {"height", request.height}, {"samples", request.path_trace ? request.samples : 1},
-                {"denoised", request.denoise},
+                {"denoised", request.denoise}, {"triangles", count_triangles(scene)},
+                {"texture_sets", atlas_contents.size()}, {"path_capacity", path_capacity(ray_query && !request.software)},
                 {"backend", !request.path_trace ? "vulkan-raster" :
                     hardware ? "vulkan-ray-query" : "vulkan-software-bvh"}};
     }

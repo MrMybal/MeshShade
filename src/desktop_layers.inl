@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
     const PaintLayer* active_paint_layer(const Object& object) const {
-        if (!object.material.paint) return nullptr;
+        if (!inspector.active(object).paint) return nullptr;
         if (selected_paint_object == object.id && selected_paint_layer)
-            if (const auto* layer = object.material.paint->find(selected_paint_layer)) return layer;
-        return object.material.paint->find(0);
+            if (const auto* layer = inspector.active(object).paint->find(selected_paint_layer)) return layer;
+        return inspector.active(object).paint->find(0);
     }
 
     Json paint_target_args(const Object& object) const {
@@ -26,7 +26,7 @@
             return;
         }
 
-        const auto* stack = object->material.paint.get();
+        const auto* stack = inspector.active(*object).paint.get();
         const auto* active = active_paint_layer(*object);
         const auto index = active ? static_cast<int>(active - stack->layers.data()) : -1;
         const auto size_count = stack ? static_cast<int>(stack->layers.size()) : 0;

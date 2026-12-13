@@ -17,8 +17,6 @@
 namespace meshshade {
 namespace {
 
-constexpr int side = static_cast<int>(TextureSet::side);
-constexpr int pixel_count = side * side;
 constexpr std::array slots{0, 1, 2, 2, 3};
 constexpr std::array suffixes{"BaseColor", "Normal", "OcclusionRoughnessMetallic", "Emissive", "MeshMaps"};
 constexpr std::array texture_fields{"base_color", "normal", "orm", "emissive", "mesh_maps"};
@@ -46,13 +44,17 @@ struct Surface {
 
 float wedge(vec2 a, vec2 b) { return a.x * b.y - a.y * b.x; }
 
-Surface rasterize(const Mesh& mesh, const cymcp::Cancellation& cancellation) {
+Surface rasterize(const Mesh& mesh, const cymcp::Cancellation& cancellation, PaintTarget target) {
+    const int side = target.side;
+    if (side < 1 || side > max_paint_side) throw Error("PaintStack", "Invalid canvas size");
     Surface surface;
     surface.triangles.resize(mesh.indices.size() / 3);
-    surface.texels.resize(pixel_count);
-    std::size_t visits = 0;
+    surface.texels.resize(side * side);
+    std::size_t visits = 0, face = 0, end = 0;
     for (std::size_t i = 0; i < mesh.indices.size(); i += 3) {
         if ((i / 3) % 1024 == 0) cancellation.check();
+        if (i == end) end += mesh.face_width(face++);
+        if (mesh.slot(face - 1) != target.material) continue;
         const auto& a = mesh.vertices[mesh.indices[i]];
         const auto& b = mesh.vertices[mesh.indices[i + 1]];
         const auto& c = mesh.vertices[mesh.indices[i + 2]];
@@ -75,7 +77,7 @@ Surface rasterize(const Mesh& mesh, const cymcp::Cancellation& cancellation) {
         const int y0 = std::clamp(int(std::floor((1 - high.y) * side)), 0, side - 1);
         const int y1 = std::clamp(int(std::floor((1 - low.y) * side)), 0, side - 1);
         visits += static_cast<std::size_t>(x1 - x0 + 1) * (y1 - y0 + 1);
-        if (visits > 40'000'000) throw Error("PaintUV", "UV layout exceeds the painting budget");
+        if (visits > std::max<std::size_t>(40'000'000, std::size_t(side) * side * 16)) throw Error("PaintUV", "UV layout exceeds the painting budget");
         for (int y = y0; y <= y1; ++y) for (int x = x0; x <= x1; ++x) {
             const auto point = vec2((float(x) + .5f) / side, 1 - (float(y) + .5f) / side) - a.uv;
             const auto s = wedge(point, w) / determinant, t_uv = wedge(v, point) / determinant;
@@ -118,7 +120,7 @@ vec3 relief(const PaintStroke& stroke, const Frame& triangle, vec3 offset) {
     return unit_normal(slope * strength + vec3(0, 0, 1)) * .5f + .5f;
 }
 
-std::string encoded_png(const PaintPixels& pixels) {
+std::string encoded_png(const PaintPixels& pixels, int side) {
     std::vector<std::uint8_t> bytes;
     const auto collect = [](void* context, void* data, int length) {
         auto& out = *static_cast<PaintPixels*>(context);
@@ -137,8 +139,9 @@ std::string encoded_png(const PaintPixels& pixels) {
     return hex;
 }
 
-PaintPixels decoded_png(const std::string& hex) {
-    if (hex.empty() || hex.size() % 2 || hex.size() > 3 * TextureSet::layer_bytes)
+PaintPixels decoded_png(const std::string& hex, int side) {
+    const auto paint_bytes = PaintTarget{side}.bytes();
+    if (hex.empty() || hex.size() % 2 || hex.size() > 3 * paint_bytes + 1024)
         throw Error("PaintDecode", "Invalid embedded paint size");
     const auto digit = [](char value) {
         if (value >= '0' && value <= '9') return value - '0';
@@ -155,7 +158,7 @@ PaintPixels decoded_png(const std::string& hex) {
     using Image = std::unique_ptr<stbi_uc, decltype(&stbi_image_free)>;
     const Image pixels(stbi_load_from_memory(bytes.data(), size, &width, &height, &components, 4), stbi_image_free);
     if (!pixels) throw Error("PaintDecode", "Could not decode the paint layer");
-    return {pixels.get(), pixels.get() + TextureSet::layer_bytes};
+    return {pixels.get(), pixels.get() + paint_bytes};
 }
 
 } // namespace
@@ -166,15 +169,16 @@ PaintChannel paint_channel(std::string_view name) {
     return static_cast<PaintChannel>(found - paint_names.begin());
 }
 
-std::vector<int> index_paint_uv(const Mesh& mesh, const cymcp::Cancellation& cancellation) {
-    const auto surface = rasterize(mesh, cancellation);
-    std::vector<int> index(pixel_count, -1);
+std::vector<int> index_paint_uv(const Mesh& mesh, const cymcp::Cancellation& cancellation, PaintTarget target) {
+    const auto surface = rasterize(mesh, cancellation, target);
+    std::vector<int> index(surface.texels.size(), -1);
     for (const auto pixel : surface.covered) index[pixel] = surface.texels[pixel].triangle;
     return index;
 }
 
 std::optional<PaintUvHit> pick_paint_uv(const Mesh& mesh, std::span<const int> index, vec2 uv) {
-    if (index.size() != pixel_count || uv.x < 0 || uv.y < 0 || uv.x > 1 || uv.y > 1) return {};
+    const auto side = static_cast<int>(std::sqrt(index.size()));
+    if (!side || index.size() != std::size_t(side) * side || uv.x < 0 || uv.y < 0 || uv.x > 1 || uv.y > 1) return {};
     const int x = std::min(static_cast<int>(uv.x * side), side - 1);
     const int y = std::min(static_cast<int>((1 - uv.y) * side), side - 1);
     const auto sample = [&](int px, int py) -> std::optional<PaintUvHit> {
@@ -255,14 +259,14 @@ bool PaintStack::empty_pixels() const {
 }
 
 std::shared_ptr<const PaintLayers> paint_surface(const Mesh& mesh, const PaintLayers* old,
-    std::span<const PaintDab> dabs, const PaintStroke& stroke, const cymcp::Cancellation& cancellation) {
-    const auto surface = rasterize(mesh, cancellation);
+    std::span<const PaintDab> dabs, const PaintStroke& stroke, const cymcp::Cancellation& cancellation, PaintTarget target) {
+    const auto surface = rasterize(mesh, cancellation, target);
     auto layers = old ? std::make_shared<PaintLayers>(*old) : std::make_shared<PaintLayers>();
     auto& layer = layers->planes[static_cast<std::size_t>(stroke.channel)];
     const bool erase = stroke.brush == PaintBrush::erase;
     if (erase && !layer) throw Error("EmptyPaintStroke", "There is no paint in this channel to erase");
     auto pixels = layer ? std::make_shared<PaintPixels>(*layer) :
-                          std::make_shared<PaintPixels>(TextureSet::layer_bytes);
+                          std::make_shared<PaintPixels>(target.bytes());
     bool changed = false;
     const float radius2 = stroke.radius * stroke.radius;
     std::size_t counter = 0;
@@ -302,13 +306,13 @@ std::shared_ptr<const PaintLayers> paint_surface(const Mesh& mesh, const PaintLa
 }
 
 std::shared_ptr<const PaintLayers> fill_paint(const Mesh& mesh, const PaintLayers* old, PaintChannel channel,
-    vec3 value, float opacity, const cymcp::Cancellation& cancellation) {
+    vec3 value, float opacity, const cymcp::Cancellation& cancellation, PaintTarget target) {
     if (opacity <= 0) throw Error("PaintFill", "The fill opacity must be positive");
-    const auto surface = rasterize(mesh, cancellation);
+    const auto surface = rasterize(mesh, cancellation, target);
     auto layers = old ? std::make_shared<PaintLayers>(*old) : std::make_shared<PaintLayers>();
     auto& layer = layers->planes[static_cast<std::size_t>(channel)];
     auto pixels = layer ? std::make_shared<PaintPixels>(*layer) :
-                          std::make_shared<PaintPixels>(TextureSet::layer_bytes);
+                          std::make_shared<PaintPixels>(target.bytes());
     for (const auto index : surface.covered) {
         auto* data = pixels->data() + 4 * index;
         const auto previous = read_pixel(data);
@@ -321,11 +325,12 @@ std::shared_ptr<const PaintLayers> fill_paint(const Mesh& mesh, const PaintLayer
 }
 
 std::shared_ptr<const PaintLayers> spread_paint(const Mesh& mesh, const PaintLayers& old, PaintChannel channel,
-    const WetPaint& settings, const cymcp::Cancellation& cancellation) {
+    const WetPaint& settings, const cymcp::Cancellation& cancellation, PaintTarget target) {
     const auto slot = static_cast<std::size_t>(channel);
     if (!old.planes[slot]) throw Error("PaintFlow", "Paint this channel before starting diffusion");
-    const auto surface = rasterize(mesh, cancellation);
+    const auto surface = rasterize(mesh, cancellation, target);
     auto layers = std::make_shared<PaintLayers>(old);
+    const auto side = target.side, pixel_count = side * side;
     std::vector<vec4> current(pixel_count), next(pixel_count);
     std::vector<std::array<int, 4>> neighbors(pixel_count);
     std::vector<std::array<float, 4>> runoff;
@@ -378,21 +383,21 @@ std::shared_ptr<const PaintLayers> spread_paint(const Mesh& mesh, const PaintLay
     return layers;
 }
 
-Json encode_paint(const PaintLayers& layers) {
+Json encode_paint(const PaintLayers& layers, int side) {
     auto result = Json::object();
     for (std::size_t i = 0; i < paint_names.size(); ++i)
-        if (layers.planes[i]) result[paint_names[i]] = encoded_png(*layers.planes[i]);
+        if (layers.planes[i]) result[paint_names[i]] = encoded_png(*layers.planes[i], side);
     return result;
 }
 
-std::shared_ptr<const PaintLayers> decode_paint(const Json& data) {
+std::shared_ptr<const PaintLayers> decode_paint(const Json& data, int side) {
     if (!data.is_object() || data.empty() || data.size() > paint_names.size())
         throw Error("PaintDecode", "Invalid embedded paint layers");
     auto layers = std::make_shared<PaintLayers>();
     for (const auto& [name, image] : data.items()) {
         const auto channel = static_cast<std::size_t>(paint_channel(name));
         if (!image.is_string()) throw Error("PaintDecode", "Expected embedded paint PNG");
-        layers->planes[channel] = std::make_shared<PaintPixels>(decoded_png(image.get_ref<const std::string&>()));
+        layers->planes[channel] = std::make_shared<PaintPixels>(decoded_png(image.get_ref<const std::string&>(), side));
     }
     return layers;
 }
@@ -405,19 +410,21 @@ Json describe_paint_stack(const PaintStack& stack, bool document) {
         auto channels = Json::array();
         if (layer.pixels) for (std::size_t i = 0; i < paint_names.size(); ++i)
             if (layer.pixels->planes[i]) channels.push_back(paint_names[i]);
-        if (document && !channels.empty()) item["pixels"] = encode_paint(*layer.pixels);
+        if (document && !channels.empty()) item["pixels"] = encode_paint(*layer.pixels, stack.resolution);
         if (!document) item["channels"] = std::move(channels);
         layers.push_back(std::move(item));
     }
-    return {{"layers", std::move(layers)}, {"next_id", stack.next_id}, {"resolution", TextureSet::side}};
+    return {{"layers", std::move(layers)}, {"next_id", stack.next_id}, {"resolution", stack.resolution}};
 }
 
 std::shared_ptr<const PaintStack> read_paint_stack(const Json& data) {
-    if (!data.is_object() || data.value("resolution", TextureSet::side) != TextureSet::side)
+    if (!data.is_object() || (data.contains("resolution") && (!data.at("resolution").is_number_integer() ||
+        data.at("resolution") < 1 || data.at("resolution") > max_paint_side)))
         throw Error("PaintStack", "Unsupported paint stack resolution");
     const auto& entries = data.at("layers");
     if (!entries.is_array() || entries.size() > max_paint_layers) throw Error("PaintStack", "Invalid layer count");
     auto stack = std::make_shared<PaintStack>();
+    stack->resolution = data.value("resolution", default_paint_side);
     constexpr std::uint64_t max_id = 9007199254740991ULL;
     for (const auto& entry : entries) {
         PaintLayer layer;
@@ -432,7 +439,7 @@ std::shared_ptr<const PaintStack> read_paint_stack(const Json& data) {
         layer.visible = entry.at("visible").get<bool>();
         layer.locked = entry.value("locked", false);
         layer.blend = paint_blend(entry.at("blend").get_ref<const std::string&>());
-        if (entry.contains("pixels")) layer.pixels = decode_paint(entry.at("pixels"));
+        if (entry.contains("pixels")) layer.pixels = decode_paint(entry.at("pixels"), stack->resolution);
         stack->next_id = std::max(stack->next_id, layer.id + 1);
         stack->layers.push_back(std::move(layer));
     }
@@ -458,6 +465,85 @@ vec3 blend_paint(vec3 base, vec3 top, PaintBlend mode) {
     }
 }
 
+vec3 to_srgb(vec3 rgb) {
+    for (int i = 0; i < 3; ++i)
+        rgb[i] = rgb[i] <= .0031308f ? 12.92f * rgb[i] : 1.055f * std::pow(rgb[i], 1.f / 2.4f) - .055f;
+    return rgb;
+}
+
+vec3 to_linear(vec3 rgb) {
+    for (int i = 0; i < 3; ++i)
+        rgb[i] = rgb[i] <= .04045f ? rgb[i] / 12.92f : std::pow((rgb[i] + .055f) / 1.055f, 2.4f);
+    return rgb;
+}
+
+// Evaluate at PNG pixel centers, with independent native dimensions and repeat wrapping.
+vec3 repeat_sample(const TextureImage& image, vec2 st) {
+    if (image.width == 1 && image.height == 1) return vec3(read_pixel(image.rgba.data()));
+    const vec2 size{image.width, image.height};
+    const auto p = glm::fract(st) * size - .5f;
+    const auto f = glm::fract(p);
+    const auto x0 = (int(std::floor(p.x)) + image.width) % image.width;
+    const auto y0 = (int(std::floor(p.y)) + image.height) % image.height;
+    const auto x1 = (x0 + 1) % image.width, y1 = (y0 + 1) % image.height;
+    const auto texel = [&](std::size_t x, std::size_t y) {
+        return vec3(read_pixel(image.rgba.data() + 4 * (y * image.width + x)));
+    };
+    return glm::mix(glm::mix(texel(x0, y0), texel(x1, y0), f.x),
+                    glm::mix(texel(x0, y1), texel(x1, y1), f.x), f.y);
+}
+
+// One UV tile for interchange formats which cannot execute the parent material.
+// Keep the full instance in the project and in the Unreal manifest.
+TextureSet flatten_coating(const Material& material, const cymcp::Cancellation& cancellation, float strength) {
+    if (!material.unpainted_textures) throw Error("TextureRead", "Relink missing coating textures before baking");
+    auto result = *material.textures;
+    const auto& images = material.textures->images;
+    const auto largest = std::ranges::max_element(images, {}, [](const auto& im) { return im->rgba.size(); });
+    const auto width = (*largest)->width, height = (*largest)->height;
+    std::array<std::shared_ptr<TextureImage>, 4> maps;
+    for (std::size_t i = 0; i < maps.size(); ++i) {
+        maps[i] = std::make_shared<TextureImage>();
+        maps[i]->width = width;
+        maps[i]->height = height;
+        maps[i]->rgba.resize((*largest)->rgba.size());
+        result.images[i] = maps[i];
+    }
+    const auto& c = *material.coating;
+    const auto& [tile, macro, wear, scuffs, dust, runoff, detail_tile, normal_strength,
+                 exposed, polish, dust_roughness, variation, glow] = c.values;
+    for (std::uint32_t y = 0; y < height; ++y) {
+        cancellation.check();
+        for (std::uint32_t x = 0; x < width; ++x) {
+            const vec2 st{(x + .5f) / width, (y + .5f) / height};
+            const vec3 patina = repeat_sample(*images[5], st * tile);
+            const vec3 deposit = repeat_sample(*images[6], st * macro);
+            const auto threshold = .945f - wear * .69f;
+            const auto w = std::max(glm::smoothstep(threshold, threshold + .081f, patina.r), patina.g * scuffs);
+            const auto d = glm::smoothstep(.326f, .814f, std::lerp(deposit.r, deposit.g, runoff)) * dust;
+            const auto grain = std::lerp(patina.b, deposit.b, .31f);
+            const auto paint = material.render_color() * to_linear(repeat_sample(*images[0], st));
+            const auto base = glm::mix(glm::mix(paint, c.alloy, w), c.oxide, d) * std::lerp(.62f, 1.38f, grain);
+            const auto orm = repeat_sample(*images[2], st);
+            const auto metal = std::lerp(std::lerp(material.render_metallic() * orm.b, exposed, w), .021f, d);
+            const auto rough = std::lerp(std::lerp(material.render_roughness() * orm.g, polish, w),
+                                         dust_roughness, d) + (grain - .5f) * variation;
+            auto normal = repeat_sample(*images[1], st) * 2.f - 1.f;
+            const auto detail = repeat_sample(*images[7], st * detail_tile) * 2.f - 1.f;
+            normal.x += detail.x * normal_strength;
+            normal.y += detail.y * normal_strength;
+            normal.z *= std::max(.001f, std::lerp(1.f, detail.z, normal_strength));
+            const auto emission = (paint * glow + to_linear(repeat_sample(*images[3], st))) / strength;
+            const auto pos = (std::size_t(y) * width + x) * 4;
+            write_pixel(maps[0]->rgba.data() + pos, {to_srgb(base), 1});
+            write_pixel(maps[1]->rgba.data() + pos, {unit_normal(normal) * .5f + .5f, 1});
+            write_pixel(maps[2]->rgba.data() + pos, {orm.r * std::lerp(1.f, .78f, d), rough, metal, 1});
+            write_pixel(maps[3]->rgba.data() + pos, {to_srgb(emission), 1});
+        }
+    }
+    return result;
+}
+
 } // namespace
 
 void compose_paint(Material& material) {
@@ -467,9 +553,11 @@ void compose_paint(Material& material) {
         material.textures = material.unpainted_textures;
         return;
     }
+    const auto side = material.paint->resolution;
+    const auto paint_bytes = PaintTarget{side}.bytes();
     auto textures = material.unpainted_textures ? std::make_shared<TextureSet>(*material.unpainted_textures) :
                                                    std::make_shared<TextureSet>(*load_textures(Json::object()));
-    const auto tint = glm::pow(material.color, vec3(1.f / 2.2f));
+    const auto tint = to_srgb(material.color);
     for (std::size_t i = 0; i < slots.size(); ++i) {
         const auto channel = static_cast<PaintChannel>(i);
         std::vector<const PaintLayer*> active;
@@ -481,17 +569,29 @@ void compose_paint(Material& material) {
         const bool scalar = channel == PaintChannel::roughness || channel == PaintChannel::metallic;
         const int component = channel == PaintChannel::roughness ? 1 : 2;
         const float factor = channel == PaintChannel::roughness ? material.roughness : material.metallic;
-        auto* destination = textures->rgba.data() + slots[i] * TextureSet::layer_bytes;
-        for (std::size_t offset = 0; offset < TextureSet::layer_bytes; offset += 4) {
+        // Preserve the source map's native grid when compositing a painted overlay.
+        auto image = std::make_shared<TextureImage>(*textures->images[slots[i]]);
+        if (image->width == 1 && image->height == 1) {
+            image->width = image->height = side;
+            image->rgba.resize(paint_bytes);
+            for (std::size_t j = 4; j < paint_bytes; j += 4)
+                std::copy_n(image->rgba.data(), 4, image->rgba.data() + j);
+        }
+        textures->images[slots[i]] = image;
+        auto* destination = image->rgba.data();
+        for (std::size_t offset = 0; offset < image->rgba.size(); offset += 4) {
+            const auto x = (offset / 4 % image->width) * side / image->width;
+            const auto y = (offset / 4 / image->width) * side / image->height;
+            const auto paint_offset = (y * side + x) * 4;
             const auto base = read_pixel(destination + offset);
             vec3 color = scalar ? vec3(base[component] * factor) : vec3(base);
             if (channel == PaintChannel::color) color *= tint;
             for (const auto* layer : active) {
-                auto overlay = read_pixel(layer->pixels->planes[i]->data() + offset);
+                auto overlay = read_pixel(layer->pixels->planes[i]->data() + paint_offset);
                 if (overlay.a == 0) continue;
                 const auto& mask = layer->pixels->planes[static_cast<std::size_t>(PaintChannel::mask)];
                 if (mask) {
-                    const auto value = read_pixel(mask->data() + offset);
+                    const auto value = read_pixel(mask->data() + paint_offset);
                     overlay.a *= std::lerp(1.f, value.r, value.a);
                 }
                 overlay.a *= layer->opacity;
@@ -507,14 +607,17 @@ void compose_paint(Material& material) {
     material.textures = std::move(textures);
 }
 
-Json export_pbr(const Material& material, const std::filesystem::path& folder, const std::string& prefix) {
+Json export_pbr(const Material& material, const std::filesystem::path& folder, const std::string& prefix,
+                       const cymcp::Cancellation& cancellation) {
     if (!material.textures) throw Error("PaintExport", "This material has no textures to export");
     if (!std::filesystem::is_directory(folder)) throw Error("PaintExport", "Choose an existing export folder");
     const auto basename = path_of(prefix);
     if (basename.has_parent_path() || basename.has_root_path() || basename == "." || basename == "..")
         throw Error("PaintExport", "Choose a filename prefix without a directory");
-    Json maps = Json::object();
-    const auto tint = glm::pow(material.render_color(), vec3(1.f / 2.2f));
+    Json maps = Json::object(), sizes = Json::object();
+    const auto tint = to_srgb(material.render_color());
+    const float strength = material.coating ? std::max(1.f, material.coating->values.back()) : 1.f;
+    const auto baked = material.coating ? flatten_coating(material, cancellation, strength) : *material.textures;
     for (std::size_t layer = 0; layer < suffixes.size(); ++layer) {
         const auto file = folder / path_of(prefix + "_" + suffixes[layer] + ".png");
         auto temporary = file;
@@ -524,11 +627,14 @@ Json export_pbr(const Material& material, const std::filesystem::path& folder, c
         };
         try {
             std::ofstream output(temporary, std::ios::binary | std::ios::trunc);
-            const auto* pixels = material.textures->rgba.data() + layer * TextureSet::layer_bytes;
+            const auto& image = *baked.images[layer];
+            const auto* pixels = image.rgba.data();
+            const auto width = static_cast<int>(image.width), height = static_cast<int>(image.height);
+            sizes[texture_fields[layer]] = {width, height};
             PaintPixels adjusted;
-            if (layer == 0 || layer == 2) {
-                adjusted.assign(pixels, pixels + TextureSet::layer_bytes);
-                for (std::size_t i = 0; i < TextureSet::layer_bytes; i += 4) {
+            if (!material.coating && (layer == 0 || layer == 2)) {
+                adjusted = image.rgba;
+                for (std::size_t i = 0; i < adjusted.size(); i += 4) {
                     auto color = read_pixel(adjusted.data() + i);
                     if (layer == 0) color = {vec3(color) * tint, color.a};
                     else {
@@ -539,7 +645,7 @@ Json export_pbr(const Material& material, const std::filesystem::path& folder, c
                 }
                 pixels = adjusted.data();
             }
-            const bool encoded = stbi_write_png_to_func(write, &output, side, side, 4, pixels, side * 4) != 0;
+            const bool encoded = stbi_write_png_to_func(write, &output, width, height, 4, pixels, width * 4) != 0;
             output.close();
             if (!encoded || !output) throw Error("PaintExport", "Could not write a PNG in the destination");
             std::filesystem::rename(temporary, file);
@@ -550,7 +656,8 @@ Json export_pbr(const Material& material, const std::filesystem::path& folder, c
         }
         maps[texture_fields[layer]] = cymcp::path_utf8(std::filesystem::absolute(file));
     }
-    return {{"maps", std::move(maps)}, {"resolution", side}, {"normal_convention", "OpenGL"}};
+    return {{"maps", std::move(maps)}, {"resolution", material.paint ? material.paint->resolution : 0},
+            {"texture_sizes", std::move(sizes)}, {"normal_convention", "OpenGL"}, {"emissive_strength", strength}};
 }
 
 } // namespace meshshade

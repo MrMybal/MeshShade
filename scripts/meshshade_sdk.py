@@ -2,7 +2,10 @@
 """Synchronous Python client for one MeshShade document."""
 
 import json
+import math
 import subprocess
+import tempfile
+from pathlib import Path
 import urllib.error
 import urllib.request
 
@@ -92,4 +95,114 @@ class Client:
         return self._request({"method": "describe"})["operations"]
 
     def invoke(self, name, /, **arguments):
-        return self._request({"method": "invoke", "name": name, "arguments": arguments})
+        request = {"method": "invoke", "name": name, "arguments": arguments}
+        if name == "mesh.create":
+            # Keep large arrays off the bounded JSONL / localhost transport.
+            if (len(arguments.get("indices", ())) > 50000 or len(arguments.get("positions", ())) > 10000
+                    or len(json.dumps(request, ensure_ascii=True, allow_nan=False)) > 1024 * 1024):
+                with tempfile.TemporaryDirectory(prefix="meshshade-") as directory:
+                    path = Path(directory) / "mesh.json"
+                    with path.open("w", encoding="utf-8") as file:
+                        json.dump(arguments, file, allow_nan=False, separators=(",", ":"))
+                    return self.invoke("mesh.create_file", path=str(path))
+        return self._request(request)
+
+
+    # Coordinates are metres, Euler angles are degrees. Creation helpers return
+    # an object ID so it can be passed directly to every subsequent operation.
+    def extrude(self, profile, height, **options):
+        """Extrude a simple open list of XY corners along positive Z."""
+        return self.invoke("mesh.extrude_profile", profile=profile, height=height, **options)["id"]
+
+    def sweep(self, profile, path, **options):
+        """Carry a closed profile along a 3D polyline with minimal rotation."""
+        return self.invoke("mesh.sweep", profile=profile, path=path, **options)["id"]
+
+    def loft(self, sections, path, **options):
+        """Interpolate matching outlines at successive path points."""
+        return self.invoke("mesh.loft", sections=sections, path=path, **options)["id"]
+
+    def tube(self, path, radius, **options):
+        return self.invoke("mesh.tube", path=path, radius=radius, **options)["id"]
+
+    def beam(self, start, end, width, height=None, *, chamfer=0, **options):
+        return self.sweep(rectangle(width, width if height is None else height, chamfer),
+                          [start, end], **options)
+
+    def panel(self, width, height, depth, *, chamfer=0, bevel=0, **options):
+        """XY panel with optional clipped corners and bevels on both rims."""
+        outer = rectangle(width, height, chamfer)
+        if not bevel:
+            return self.extrude(outer, depth, **options)
+        if bevel <= 0 or 2 * bevel >= min(width, height, depth):
+            raise ValueError("Bevel must leave a positive wall and core")
+        inset = rectangle(width - 2*bevel, height - 2*bevel,
+                          chamfer - (2 - math.sqrt(2))*bevel if chamfer else 0)
+        if len(inset) != len(outer):
+            raise ValueError("Reduce bevel to retain the chamfer")
+        return self.loft([inset, outer, outer, inset], [[0, 0, z] for z in (0, bevel, depth-bevel, depth)],
+                         **options)
+
+    def faces(self, obj, **where):
+        """Base polygons filtered by local normal, angle, min_area, max_area and slot."""
+        return self.invoke("mesh.select_faces", id=obj, where=where)["faces"]
+
+    def assign_where(self, obj, destination, **where):
+        """Filter and assign in one native transaction without downloading the mesh."""
+        return self.invoke("material.assign", id=obj, slot=destination, where=where)
+
+    def assign(self, obj, slot, faces):
+        if not faces:
+            raise ValueError("No matching polygons")
+        return self.invoke("material.assign", id=obj, slot=slot, faces=list(faces))
+
+    def coating(self, obj, *, slot=0, **values):
+        return self.invoke("material.coating", id=obj, slot=slot, parameters=values)
+
+    def project_decal(self, target, image, position, dimensions, *, normal=None, **options):
+        """Project along -Z. normal points away from the receiver."""
+        if normal is not None:
+            if "rotation" in options:
+                raise ValueError("Specify either normal or rotation")
+            options["rotation"] = projector_rotation(normal)
+        return self.invoke("decal.project", target=target, position=position, dimensions=dimensions,
+                           **decal_input(image), **options)["id"]
+
+    def mesh_decal(self, image, *, obj=None, **options):
+        """Use an existing UV object or create a decal quad."""
+        if obj is not None:
+            options["id"] = obj
+        return self.invoke("decal.mesh", **decal_input(image), **options)["id"]
+
+    def export_decals(self, directory, *, glb=True, unreal=False):
+        """Create a new, relocatable folder. Mesh exports use local Blender."""
+        result = self.invoke("scene.export_decals", path=str(Path(directory).resolve()),
+                             package=True, glb=glb, unreal=unreal)
+        return Path(result["path"])
+
+
+def decal_input(image):
+    if isinstance(image, dict):
+        return {"maps": {k: str(v) if isinstance(v, Path) else v for k, v in image.items()}}
+    return {"path": str(image)}
+
+
+def rectangle(width, height, chamfer=0):
+    """CCW rectangle centred on the origin, optionally clipped on all corners."""
+    x, y = width/2, height/2
+    if not 0 <= chamfer < min(x, y):
+        raise ValueError("Invalid rectangle dimensions or corner size")
+    if not chamfer:
+        return [[-x, -y], [x, -y], [x, y], [-x, y]]
+    a, b = x-chamfer, y-chamfer
+    return [[-a, -y], [a, -y], [x, -b], [x, b], [a, y], [-a, y], [-x, b], [-x, -b]]
+
+
+def projector_rotation(normal):
+    """Align +Z with an outward normal while keeping +V upright on walls."""
+    x, y, z = normal
+    if math.hypot(x, y, z) == 0:
+        raise ValueError("Use a nonzero projection normal")
+    horizontal = math.hypot(x, y)
+    return [math.degrees(math.atan2(horizontal, z)), 0,
+            math.degrees(math.atan2(x, -y)) if horizontal else 0]

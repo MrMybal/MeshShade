@@ -14,7 +14,8 @@
   },
   "source": { "github": "MrMybal/MeshShade" },
   "platforms": {
-    "windows": { "archs": ["x64"], "main_executable": "MeshShade.exe" }
+    "windows": { "archs": ["x64"], "main_executable": "MeshShade.exe" },
+    "linux": { "archs": ["x64"], "main_executable": "MeshShade" }
   },
   "install": {
     "scopes": ["user"],
@@ -31,7 +32,7 @@
   "files": { "mutable": [] },
   "integration": {
     "shortcuts": [
-      { "location": "start_menu", "name": "{app.name}", "target": "{install_dir}/MeshShade.exe" }
+      { "location": "start_menu", "name": "{app.name}", "target": "{install_dir}/{app.main_executable}" }
     ]
   },
   "processes": { "close_strategy": "graceful", "graceful_timeout_s": 30 },
@@ -40,7 +41,24 @@
     "check_interval_hours": 24,
     "confirm_startup": true
   },
-  "signing": {
-    "publisher_key": "ed25519:n9D2cJoiXI8p//4OFwlUZN88B7cwAbLVWWYZZzpx9oY="
-  }
+  "portable": {
+    "windows": true,
+    "linux": true,
+    "config": "UserData/config",
+    "data": "UserData/data",
+    "cache": "UserData/cache",
+    "logs": "UserData/logs",
+    "preserve": ["Projects"]
+  },
+  "linux_packages": {
+    "run": true,
+    "deb": {
+      "enabled": true,
+      "package": "meshshade",
+      "maintainer": "CyberAlien <9800352+MrMybal@users.noreply.github.com>",
+      "depends": "libc6 (>= 2.39), libstdc++6 (>= 13), libcurl4t64, libx11-6, libxkbcommon0, libwayland-client0, libvulkan1, python3.12",
+      "section": "graphics"
+    }
+  },
+  "signing": { "mode": "github" }
 }

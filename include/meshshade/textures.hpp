@@ -8,14 +8,18 @@
 namespace meshshade {
 struct Mesh;
 
+struct TextureImage {
+    std::uint32_t width = 1, height = 1;
+    std::vector<std::uint8_t> rgba;
+};
+
 struct TextureSet {
-    static constexpr std::uint32_t side = 512;
-    static constexpr std::uint32_t layers = 5;
-    static constexpr std::size_t layer_bytes = side * side * 4;
-    static constexpr std::size_t byte_size = layer_bytes * layers;
+    static constexpr std::uint32_t layers = 8;
+    static constexpr std::array names{"base_color", "normal", "orm", "emissive", "mesh_maps",
+                                      "Patina", "Deposit", "DetailNormal"};
     cymcp::Json files;
     bool directx_normal{};
-    std::vector<std::uint8_t> rgba;
+    std::array<std::shared_ptr<const TextureImage>, layers> images;
 };
 
 std::shared_ptr<const TextureSet> load_textures(const cymcp::Json& maps);

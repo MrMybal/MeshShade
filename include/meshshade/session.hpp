@@ -20,6 +20,32 @@
 
 namespace meshshade {
 
+// Shared Shaderixel mask inputs, independently editable per material slot.
+// Paint, Roughness and Metallic use the normal Material controls.
+struct Coating {
+    std::string parent = "/Game/Materials/M_Coating";
+    float vertex_wear{};
+    glm::vec3 alloy{.31f, .28f, .234f}, oxide{.115f, .05f, .024f};
+    struct Scalar { const char* name; float initial, maximum; };
+    static constexpr Scalar controls[] = {
+        {"Tile", 1, 256}, {"MacroScale", .48f, 256}, {"Wear", .29f, 1}, {"Scuffs", .72f, 1},
+        {"Dust", .62f, 1}, {"Runoff", .38f, 1}, {"DetailTile", 1.8f, 256}, {"NormalStrength", .71f, 3},
+        {"ExposedMetal", .92f, 1}, {"Polish", .32f, 1}, {"DustRoughness", .87f, 1},
+        {"RoughnessVariation", .28f, 1}, {"Glow", 0, 12}
+    };
+    std::array<float, std::size(controls)> values{};
+    Coating() {
+        for (std::size_t i = 0; i < values.size(); ++i) values[i] = controls[i].initial;
+    }
+};
+
+struct ShaderixelLink {
+    using Stamp = std::pair<std::filesystem::file_time_type, std::uintmax_t>;
+    using Files = std::array<Stamp, 4>;
+    std::filesystem::path source;
+    Files loaded{}, pending{};
+};
+
 struct Material {
     glm::vec3 color{0.16f, 0.68f, 0.64f};
     float roughness = 0.30f;
@@ -30,9 +56,24 @@ struct Material {
     std::shared_ptr<const PaintStack> paint;
     std::shared_ptr<const TextureSet> unpainted_textures;
 
+    std::string name;
+    std::shared_ptr<const Coating> coating;
+    // Explicit, session-only watches. Opening a document cannot start live I/O.
+    std::shared_ptr<ShaderixelLink> link;
+    bool operator==(const Material&) const = default;
+
     glm::vec3 render_color() const { return paint && paint->has(PaintChannel::color) ? glm::vec3(1) : color; }
     float render_roughness() const { return paint && paint->has(PaintChannel::roughness) ? 1 : roughness; }
     float render_metallic() const { return paint && paint->has(PaintChannel::metallic) ? 1 : metallic; }
+};
+
+// A zero receiver denotes an independent UV mesh. Otherwise +Z points out
+// of the receiving surface and dimensions specify the full projector volume.
+struct Decal {
+    std::uint64_t target{};
+    float opacity{1}, offset{.001f}, angle{80};
+    int order{};
+    bool operator==(const Decal&) const = default;
 };
 
 struct Object {
@@ -45,10 +86,19 @@ struct Object {
     glm::vec3 array_step{1.5f, 0, 0};
     std::uint32_t array_count = 1;
     Material material;
+    std::optional<Decal> decal;
+    std::vector<Material> extra_materials;
+
+    std::size_t material_count() const { return 1 + extra_materials.size(); }
+    const Material& material_at(std::size_t slot) const { return slot ? extra_materials.at(slot - 1) : material; }
+    Material& material_at(std::size_t slot) { return slot ? extra_materials.at(slot - 1) : material; }
+
     std::shared_ptr<const Mesh> mesh;
     std::shared_ptr<const Mesh> modifier_mesh;
     std::shared_ptr<const Mesh> pose_mesh;
     std::shared_ptr<const Mesh> deformed_mesh;
+    std::weak_ptr<const Mesh> wear_source;
+    std::shared_ptr<const Mesh> wear_mesh;
     std::shared_ptr<const cymcp::Json> design;
     std::vector<std::shared_ptr<const Mesh>> sculpt_levels;
     std::size_t sculpt_level{};
@@ -69,6 +119,11 @@ inline const std::shared_ptr<const Mesh>& local_mesh(const Object& object) {
 }
 inline const std::shared_ptr<const Mesh>& effective_mesh(const Object& object) {
     return object.pose_mesh ? object.pose_mesh : local_mesh(object);
+}
+
+inline const std::shared_ptr<const Mesh>& render_mesh(const Object& object) {
+    const auto& mesh = effective_mesh(object);
+    return object.wear_mesh && object.wear_source.lock() == mesh ? object.wear_mesh : mesh;
 }
 
 struct Light {
@@ -113,6 +168,9 @@ public:
     explicit Session(std::filesystem::path resources = {}, bool control_mcp_operations = false);
     Scene snapshot() const;
     ViewportState viewport() const;
+    bool has_links() const;
+    std::filesystem::path unreal_link() const;
+    cymcp::Json sync_links(bool debounce);
     std::uint64_t document_stamp() const;
     const cymcp::Registry& tools() const { return tools_; }
     void register_extension(cymcp::Operation operation);
@@ -121,6 +179,7 @@ public:
 private:
     void commit(Scene next);
     void register_tools();
+    void register_ai();
     void register_engineering();
     void register_modeling();
     void register_modifiers();
@@ -134,6 +193,9 @@ private:
     std::filesystem::path resources_;
     mutable std::mutex mutex_;
     mutable std::mutex surface_mutex_;
+    std::mutex sync_mutex_;
+    std::filesystem::path unreal_live_;
+    std::uint64_t unreal_stamp_{};
     mutable std::shared_ptr<const MeshSurface> surface_;
     Scene scene_;
     ViewportState viewport_;

@@ -11,8 +11,8 @@
     </td>
     <td width="300" align="right" valign="top">
       <p><sub>Licence de l’application</sub><br><a href="LICENSE"><strong>GPL-3.0-or-later</strong></a></p>
-      <p><sub>Version</sub><br><a href="CHANGELOG.md"><strong>0.10.1</strong></a><br><strong>En développement</strong></p>
-      <p><a href="https://github.com/MrMybal/MeshShade/releases/tag/v0.10.1"><strong>Fichiers de la version</strong></a><br><sub>Windows x64</sub></p>
+      <p><sub>Version</sub><br><a href="CHANGELOG.md"><strong>0.12.1</strong></a><br><strong>En développement</strong></p>
+      <p><a href="https://github.com/MrMybal/MeshShade/releases/tag/v0.12.1"><strong>Fichiers de la version</strong></a><br><sub>Windows x64 · Linux x64</sub></p>
     </td>
   </tr>
 </table>
@@ -21,7 +21,7 @@
 
 MeshShade est un éditeur 3D natif en C++20 et Vulkan pour les artistes, concepteurs et développeurs qui souhaitent travailler sur le même modèle depuis le viewport, des scripts ou un client MCP.
 
-**0.10.1** introduit le setup CyInstaller et la découverte CyMCPSDK 0.7.5. Voir les [notes de version](VERSION.fr.md) pour les changements et les plateformes prises en charge.
+MeshShade 0.12.1 prend en charge les scènes de plusieurs millions de triangles, les matériaux par face, les revêtements Shaderixel et les décalques projetés ou sur maillage. Le SDK Python permet de générer des profils et de sélectionner les faces par critères. [Notes de version](VERSION.fr.md)
 
 ![Espace de retopologie MeshShade avec la cage projetée et les outils d’édition](.CyDocBuild/assets/workspace.png)
 
@@ -31,15 +31,17 @@ MeshShade est un éditeur 3D natif en C++20 et Vulkan pour les artistes, concept
 - **Animation** édite les clés objet et armature, les courbes Bézier, les poids et la cinématique inverse. L’échange BLEND et GLB inclut les armatures prises en charge et les animations échantillonnées.
 - **CAD, Architecture et Geometry nodes** proposent esquisses contraintes et solides STEP exacts, modèles IFC4 et plans SVG cotés, ainsi que graphes procéduraux éditables.
 - **Paint, Physics et Render** réunissent la peinture PBR par calques, l’importation et la cuisson de cartes Shaderixel, les caches de simulation et le rendu Vulkan progressif.
-- **Automatisation** partage les opérations entre SDK C++, Python, CLI et MCP. Les extensions peuvent générer des maillages ou des assemblages. L’assistant de conception utilise Ollama. [Manuel d’automatisation](Documentation/Documentation.html#/fr/automation)
+- **Automatisation** partage les opérations entre SDK C++, Python, CLI et MCP. Les extensions peuvent générer des maillages ou des assemblages. L’assistant de conception utilise Ollama ou les modèles locaux compatibles de CyModelHub. [Manuel d’automatisation](Documentation/Documentation.html#/fr/automation)
 
 ---
 
 ## Installation
 
-Sous Windows x64, le setup hors ligne propose `%LOCALAPPDATA%\Programs\MeshShade` pour l’utilisateur courant. Pour changer d’emplacement, choisir un autre dossier vide et accessible en écriture. Pour une copie portable, extraire l’archive entière et lancer **MeshShade.exe**. Utiliser un pilote compatible Vulkan 1.1. Installer Blender séparément pour les commandes qui l’utilisent. Le paquet Windows fournit le runtime et les bibliothèques Python nécessaires à STEP et IFC. [Fichiers de la version](https://github.com/MrMybal/MeshShade/releases/tag/v0.10.1)
+Télécharger le setup Windows x64 hors ligne, le .run ou le .deb Linux x64, ou l’archive complète `*-portable.zip`. Les paquets Linux ciblent les distributions compatibles avec Ubuntu 24.04. Un pilote Vulkan 1.1 est nécessaire sur les deux plateformes. [Fichiers de la version](https://github.com/MrMybal/MeshShade/releases/tag/v0.12.1)
 
-Dans une installation CyInstaller, **File → Check for updates…** ouvre la recherche. Le flux en ligne exige des fichiers de release lisibles par CyInstaller sans authentification GitHub. Le setup hors ligne s’installe depuis un fichier téléchargé. [Manuel d’installation](Documentation/Documentation.html#/fr/install)
+Sous Windows, le setup propose `%LOCALAPPDATA%\Programs\MeshShade` pour l’utilisateur courant. On peut choisir un autre dossier vide et accessible en écriture. Pour une copie portable, extraire toute l’archive et lancer **MeshShade.exe** sous Windows ou **MeshShade** sous Linux. Installer Blender séparément pour les outils qui en dépendent.
+
+**File → Check for updates…** utilise le moteur CyInstaller de la copie en cours. Le mode GitHub vérifie les fichiers par SHA-256 sur HTTPS. Pour migrer une installation Windows 0.10.1 signée, la désinstaller en conservant la configuration et les données, puis lancer le setup hors ligne 0.12.1. [Manuel d’installation et de migration](Documentation/Documentation.html#/fr/install)
 
 ## Compiler depuis les sources
 
@@ -59,10 +61,15 @@ Indiquer `CURL_ROOT` si CMake ne trouve pas libcurl. `MESHSHADE_PYTHON_RUNTIME` 
 
 CMake utilise des révisions épinglées et accepte les sources locales explicites via `FETCHCONTENT_SOURCE_DIR_*`. CyMCPSDK 0.7.5 utilise le commit `35d2d4fd85982d3d0ba278594e85fa37f325b4f2`.
 
-Générer la release CyInstaller depuis PowerShell 7 avec la clé d’éditeur conservée hors du dépôt. Pour une version suivante, passer le fichier `update.json` de la release précédente avec `-Previous`.
+Utiliser CyInstaller 0.1.0 et vérifier les empreintes des téléchargements avant d’exécuter les outils natifs de paquetage.
 
 ```powershell
-./scripts/package-cyinstaller.ps1 -AppDir ./build/stage -OutDir ./out/v0.10.1 -KeyFile ../meshshade-signing/publisher.key -NoWebSetup
+./scripts/package-cyinstaller.ps1 -AppDir ./build/stage -OutDir ./out/win-x64 -CyInstall ./tools/cyinstall.exe
+```
+
+```sh
+python3 scripts/package-cyinstaller.py build --app-dir build/stage --out out/linux-x64 --engine ./tools/cyinstall
+python3 scripts/package-cyinstaller.py merge out/win-x64 out/linux-x64 --out out/v0.12.1 --engine ./tools/cyinstall
 ```
 
 </details>

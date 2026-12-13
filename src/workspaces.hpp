@@ -24,6 +24,10 @@ struct Workspaces {
     int selection_mode() const { return selection_kind; }
     void extend_edge_selection(const Object& object, bool ring);
     std::span<const std::uint32_t> selected_vertices(const Object& object) const;
+    std::span<const std::uint32_t> selected_triangles(const Object& object) const {
+        if (selection_kind != 3 || edit_object != object.id || edit_source != object.mesh) return {};
+        return faces;
+    }
     void transform_applied(const Object& object);
     bool delete_selection(const Object& object, const UiCommand& start) const;
     void draw_selection(const Object& object, ImDrawList& draw,

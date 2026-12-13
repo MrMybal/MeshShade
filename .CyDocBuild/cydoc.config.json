@@ -1,6 +1,6 @@
 {
   "name": "MeshShade",
-  "version": "0.10.1",
+  "version": "0.12.1",
   "defaultLocale": "en",
   "locales": [
     { "code": "en", "label": "English" },

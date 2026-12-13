@@ -3,7 +3,24 @@
 [[vk::binding(3, 0)]] SamplerState pbrSampler;
 
 float4 mapSample4(float2 uv, int layer) {
-    return pbrMaps.SampleLevel(pbrSampler, float3(uv.x, 1.0 - uv.y, float(layer)), 0.0);
+    int index = int(lighting[0].z) + 2 * layer;
+    float4 rect = lighting[index];
+    float3 page = lighting[index + 1].xyz;
+    float2 pixel = frac(float2(uv.x, 1.0 - uv.y)) * rect.zw;
+    if (all(rect.zw == 1.0)) return pbrMaps.Load(int4(int2(rect.xy), int(page.x), 0));
+    if (all(pixel >= 0.5) && all(pixel <= rect.zw - 0.5))
+        return pbrMaps.SampleLevel(pbrSampler, float3((rect.xy + pixel) * page.yz, page.x), 0.0);
+
+    // Wrap only at this image's edges, never into an adjacent atlas rectangle.
+    float2 p = pixel - 0.5;
+    int2 size = int2(rect.zw);
+    int2 base = int2(floor(p)) + size;
+    int2 a = int2(rect.xy) + base % size;
+    int2 b = int2(rect.xy) + (base + 1) % size;
+    int2 slice = int2(int(page.x), 0);
+    float4 top = lerp(pbrMaps.Load(int4(a, slice)), pbrMaps.Load(int4(b.x, a.y, slice)), frac(p.x));
+    float4 bottom = lerp(pbrMaps.Load(int4(a.x, b.y, slice)), pbrMaps.Load(int4(b, slice)), frac(p.x));
+    return lerp(top, bottom, frac(p.y));
 }
 
 float3 mapSample(float2 uv, int layer) {

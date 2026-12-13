@@ -70,7 +70,7 @@ static std::filesystem::path python_executable(const std::filesystem::path& reso
 
 static Json run_request(cymcp::ProcessOptions options, const Json& request,
                         const cymcp::CallContext& context) {
-    constexpr std::size_t limit = 128 * 1024 * 1024;
+    constexpr auto limit = max_scene_bytes;
     const auto serialized = request.dump();
     if (serialized.size() > limit) throw Error("WorkerLimit", "Worker request is too large");
     cymcp::PrivateFile input("request.json", serialized);

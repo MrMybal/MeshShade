@@ -18,7 +18,7 @@ using cymcp::Json;
 using glm::vec3;
 using Index = std::uint32_t;
 
-constexpr std::size_t max_vertices = 500000, max_indices = 3000000;
+constexpr std::size_t max_vertices = mesh_vertex_limit, max_indices = mesh_index_limit;
 
 const auto axis_schema = Json{{"enum", {"x", "y", "z"}}};
 const auto boolean = Json{{"type", "boolean"}};
@@ -181,7 +181,7 @@ Mesh catmull_clark(const Mesh& mesh) {
             const auto a = face.vertices[i], b = face.vertices[(i + 1) % face.size],
                 prev = face.vertices[(i + face.size - 1) % face.size];
             append_face(output, {{a, split.at(edge_key(a, b)), static_cast<Index>(mesh.vertices.size() + k),
-                                 split.at(edge_key(prev, a))}, 4});
+                                 split.at(edge_key(prev, a))}, 4, face.material});
         }
     }
     calculate_normals(output);
@@ -247,7 +247,7 @@ Mesh weld(const Mesh& mesh, float distance, bool preserve_uv) {
     }
     std::set<std::array<Index, 4>> used;
     for (auto face : mesh_faces(mesh)) {
-        MeshFace dedup{{}, 0};
+        MeshFace dedup{{}, 0, face.material};
         for (unsigned i = 0; i < face.size; ++i) {
             const auto index = remap[face.vertices[i]];
             if (std::find(dedup.vertices.begin(), dedup.vertices.begin() + dedup.size, index) ==
@@ -304,9 +304,9 @@ Mesh mirror(const Mesh& mesh, const Json& params) {
                 if (x >= 0.f) polygon[count++] = retained(a);
                 if ((x > 0.f && y < 0.f) || (x < 0.f && y > 0.f)) polygon[count++] = crossing(a, b, x, y);
             }
-            if (count == 4) append_face(clipped, {{polygon[0], polygon[1], polygon[2], polygon[3]}, 4});
+            if (count == 4) append_face(clipped, {{polygon[0], polygon[1], polygon[2], polygon[3]}, 4, face.material});
             else for (unsigned i = 2; i < count; ++i)
-                append_face(clipped, {{polygon[0], polygon[i - 1], polygon[i], 0}, 3});
+                append_face(clipped, {{polygon[0], polygon[i - 1], polygon[i], 0}, 3, face.material});
         }
     }
     Mesh output;
@@ -359,6 +359,7 @@ Mesh solidify(const Mesh& mesh, float thickness, bool rim) {
     if (thickness < 0.f) {
         auto polygons = mesh_faces(out);
         out.face_sizes.clear();
+        out.face_materials.clear();
         out.indices.clear();
         for (auto face : polygons) {
             std::reverse(face.vertices.begin() + 1, face.vertices.begin() + face.size);

@@ -110,18 +110,23 @@ void mirror_paint_dab(std::vector<PaintDab>& dabs, PaintDab point, unsigned symm
     }
 }
 
+PaintTarget paint_target(const Object& source, const Json& params) {
+    const auto& stack = target_material(source, params).paint;
+    return {stack ? stack->resolution : default_paint_side, params.value("slot", std::size_t{})};
+}
+
 std::shared_ptr<const PaintLayers> apply_paint_dabs(const Object& source, const Json& params,
     std::span<const PaintDab> dabs, const cymcp::Cancellation& cancel) {
     auto stroke = paint_settings(params);
-    const auto* target = target_paint_pixels(source.material, params);
-    if (!params.contains("channels")) return paint_surface(*source.mesh, target, dabs, stroke, cancel);
+    const auto* target = target_paint_pixels(target_material(source, params), params);
+    if (!params.contains("channels")) return paint_surface(*source.mesh, target, dabs, stroke, cancel, paint_target(source, params));
     if (stroke.brush != PaintBrush::deposit || params.at("channels").empty())
         throw Error("PaintChannels", "Choose at least one PBR channel for a material deposit");
     std::shared_ptr<const PaintLayers> result;
     for (const auto& [name, value] : params.at("channels").items()) {
         stroke.channel = paint_channel(name);
         stroke.value = vector(value, 0, 1);
-        result = paint_surface(*source.mesh, result ? result.get() : target, dabs, stroke, cancel);
+        result = paint_surface(*source.mesh, result ? result.get() : target, dabs, stroke, cancel, paint_target(source, params));
     }
     return result;
 }
@@ -140,7 +145,7 @@ void Session::register_paint() {
                     {"roughness", preset.roughness}, {"metallic", preset.metallic}});
             return Json{{"presets", std::move(presets)}};
         }, {}});
-    auto stroke_fields = Json{{"id", id_schema}, {"layer_id", id_schema}, {"channel", channel}, {"radius", numeric(.001f, 100)},
+    auto stroke_fields = Json{{"id", id_schema}, {"slot", slot_schema}, {"layer_id", id_schema}, {"channel", channel}, {"radius", numeric(.001f, 100)},
         {"opacity", numeric(0, 1)}, {"hardness", numeric(0, 1)}, {"value", vec_schema(0, 1)},
         {"expected_content_revision", revision}};
     const auto transaction = [this](const Scene& before, const Json& params,
@@ -150,17 +155,18 @@ void Session::register_paint() {
         auto next = scene_;
         const auto& original = find_object(before, params);
         auto& object = find_object(next, params);
+        auto& mat = target_material(object, params);
         if (object.mesh != original.mesh || object.position != original.position ||
-            object.material.paint != original.material.paint ||
+            mat.paint != target_material(original, params).paint ||
             (params.contains("emitter_id") && before.physics != next.physics))
             throw Error("SceneChanged", "The canvas or its paint changed during the operation");
-        auto stack = object.material.paint ? std::make_shared<PaintStack>(*object.material.paint) : std::make_shared<PaintStack>();
-        if (const auto* target = target_paint_layer(object.material, params)) {
+        auto stack = mat.paint ? std::make_shared<PaintStack>(*mat.paint) : std::make_shared<PaintStack>();
+        if (const auto* target = target_paint_layer(mat, params)) {
             const auto entry = std::ranges::find(stack->layers, target->id, &PaintLayer::id);
             entry->pixels = std::move(layers);
         } else if (layers) add_paint_layer(*stack, {}).pixels = std::move(layers);
-        object.material.paint = std::move(stack);
-        compose_paint(object.material);
+        mat.paint = std::move(stack);
+        compose_paint(mat);
         auto result = describe(object);
         commit(std::move(next));
         return result;
@@ -206,7 +212,7 @@ void Session::register_paint() {
             const auto before = snapshot();
             check_revision(before, params);
             const auto& source = find_object(before, params);
-            const auto index = index_paint_uv(*source.mesh, context.cancellation);
+            const auto index = index_paint_uv(*source.mesh, context.cancellation, paint_target(source, params));
             std::vector<PaintDab> dabs;
             const auto symmetry = params.value("symmetry", 0u);
             for (const auto& dab : params.at("dabs")) {
@@ -222,40 +228,40 @@ void Session::register_paint() {
         }, {}});
 
     tools_.add({"paint.fill", "Fill every UV island in a material channel with one undoable edit.",
-        arguments({{"id", id_schema}, {"layer_id", id_schema}, {"channel", channel}, {"value", vec_schema(0, 1)},
+        arguments({{"id", id_schema}, {"slot", slot_schema}, {"layer_id", id_schema}, {"channel", channel}, {"value", vec_schema(0, 1)},
                    {"channels", material_channels}, {"opacity", numeric(.001f, 1)}},
                    {"id", "channel", "value"}), {{"type", "object"}}, false,
         [this, transaction](const Json& params, const cymcp::CallContext& context) {
             const auto before = snapshot();
             const auto& source = find_object(before, params);
             const auto channel = paint_channel(params.at("channel").get_ref<const std::string&>());
-            const auto* layer = target_paint_pixels(source.material, params);
+            const auto* layer = target_paint_pixels(target_material(source, params), params);
             const auto opacity = params.value("opacity", 1.f);
             std::shared_ptr<const PaintLayers> layers;
             if (params.contains("channels")) {
                 for (const auto& [name, value] : params.at("channels").items())
                     layers = fill_paint(*source.mesh, layers ? layers.get() : layer, paint_channel(name),
-                        vector(value, 0, 1), opacity, context.cancellation);
+                        vector(value, 0, 1), opacity, context.cancellation, paint_target(source, params));
                 if (!layers) throw Error("PaintChannels", "Choose at least one PBR channel for a material fill");
             } else layers = fill_paint(*source.mesh, layer, channel, vector(params.at("value"), 0, 1),
-                                        opacity, context.cancellation);
+                                        opacity, context.cancellation, paint_target(source, params));
             return transaction(before, params, std::move(layers), context.cancellation);
         }, {}});
 
     const Json spread_steps{{"type", "integer"}, {"minimum", 1}, {"maximum", 120}};
     const Json flow = numeric(0, 1), drying = numeric(0, 1);
     tools_.add({"paint.diffuse", "Simulate wet spread, directional runoff and drying within the surface.",
-        arguments({{"id", id_schema}, {"layer_id", id_schema}, {"channel", channel}, {"steps", spread_steps}, {"flow", flow},
+        arguments({{"id", id_schema}, {"slot", slot_schema}, {"layer_id", id_schema}, {"channel", channel}, {"steps", spread_steps}, {"flow", flow},
                    {"drying", drying}, {"runoff", flow}, {"flow_direction", vec_schema(-1, 1)}},
                    {"id", "channel", "steps"}), {{"type", "object"}}, false,
         [this, transaction](const Json& params, const cymcp::CallContext& context) {
             const auto before = snapshot();
             const auto& source = find_object(before, params);
-            const auto* pixels = target_paint_pixels(source.material, params);
+            const auto* pixels = target_paint_pixels(target_material(source, params), params);
             if (!pixels) throw Error("PaintFlow", "The selected layer has no paint");
             const auto channel = paint_channel(params.at("channel").get_ref<const std::string&>());
             auto layers = spread_paint(*source.mesh, *pixels, channel, wet_settings(params),
-                                       context.cancellation);
+                                       context.cancellation, paint_target(source, params));
             return transaction(before, params, std::move(layers), context.cancellation);
         }, {}});
 
@@ -313,20 +319,20 @@ void Session::register_paint() {
                                                                   glm::vec3(0, 0, -1);
             const auto contacts = project_contacts(source, trail, direction, params.at("reach").get<float>(),
                                                     stroke.radius * .4f, context.cancellation);
-            auto layers = paint_surface(*source.mesh, target_paint_pixels(source.material, params), contacts, stroke, context.cancellation);
+            auto layers = paint_surface(*source.mesh, target_paint_pixels(target_material(source, params), params), contacts, stroke, context.cancellation, paint_target(source, params));
             if (params.contains("steps"))
-                layers = spread_paint(*source.mesh, *layers, stroke.channel, wet_settings(params), context.cancellation);
+                layers = spread_paint(*source.mesh, *layers, stroke.channel, wet_settings(params), context.cancellation, paint_target(source, params));
             auto result = transaction(before, params, std::move(layers), context.cancellation);
             result["contacts"] = contacts.size();
             return result;
         }, {}});
 
     tools_.add({"paint.clear", "Clear a channel or the editable pixels of a paint layer.",
-        arguments({{"id", id_schema}, {"layer_id", id_schema}, {"channel", channel}}, {"id"}), {{"type", "object"}}, false,
+        arguments({{"id", id_schema}, {"slot", slot_schema}, {"layer_id", id_schema}, {"channel", channel}}, {"id"}), {{"type", "object"}}, false,
         [this, transaction](const Json& params, const cymcp::CallContext& context) {
             const auto before = snapshot();
             const auto& source = find_object(before, params);
-            const auto* pixels = target_paint_pixels(source.material, params);
+            const auto* pixels = target_paint_pixels(target_material(source, params), params);
             if (!pixels) return describe(source);
             if (!params.contains("channel")) return transaction(before, params, {}, context.cancellation);
             const auto slot = static_cast<std::size_t>(paint_channel(params.at("channel").get_ref<const std::string&>()));
@@ -339,10 +345,10 @@ void Session::register_paint() {
 
     const Json layer_name{{"type", "string"}, {"minLength", 1}, {"maxLength", 96}};
     tools_.add({"paint.layers", "List paint layers from bottom to top with their editable properties.",
-        arguments({{"id", id_schema}}, {"id"}), {{"type", "object"}}, true,
+        arguments({{"id", id_schema}, {"slot", slot_schema}}, {"id"}), {{"type", "object"}}, true,
         [this](const Json& params, const cymcp::CallContext&) {
             const auto before = snapshot();
-            const auto& paint = find_object(before, params).material.paint;
+            const auto& paint = target_material(find_object(before, params), params).paint;
             return describe_paint_stack(paint ? *paint : PaintStack{});
         }, {}});
     const auto edit_stack = [this](const Json& params, const cymcp::Cancellation& cancel, auto change) {
@@ -350,17 +356,29 @@ void Session::register_paint() {
         cancel.check();
         auto next = scene_;
         auto& object = find_object(next, params);
-        auto stack = object.material.paint ? std::make_shared<PaintStack>(*object.material.paint) : std::make_shared<PaintStack>();
+        auto& mat = target_material(object, params);
+        auto stack = mat.paint ? std::make_shared<PaintStack>(*mat.paint) : std::make_shared<PaintStack>();
         const auto selected = change(*stack);
-        object.material.paint = std::move(stack);
-        compose_paint(object.material);
-        auto result = describe_paint_stack(*object.material.paint);
+        mat.paint = std::move(stack);
+        compose_paint(mat);
+        auto result = describe_paint_stack(*mat.paint);
         if (selected) result["layer_id"] = selected;
         commit(std::move(next));
         return result;
     };
+    tools_.add({"paint.resolution", "Set the square paint canvas size for a material before painting.",
+        arguments({{"id", id_schema}, {"slot", slot_schema},
+            {"resolution", {{"type", "integer"}, {"minimum", 1}, {"maximum", max_paint_side}}}},
+            {"id", "resolution"}), {{"type", "object"}}, false,
+        [edit_stack](const Json& params, const cymcp::CallContext& context) {
+            return edit_stack(params, context.cancellation, [&](PaintStack& stack) {
+                if (!stack.empty_pixels()) throw Error("PaintStack", "Clear the paint layers before resizing the canvas");
+                stack.resolution = params.at("resolution").get<int>();
+                return std::uint64_t{};
+            });
+        }, {}});
     tools_.add({"paint.layer_add", "Add an empty editable PBR paint layer above the current stack.",
-        arguments({{"id", id_schema}, {"name", layer_name}}, {"id"}), {{"type", "object"}}, false,
+        arguments({{"id", id_schema}, {"slot", slot_schema}, {"name", layer_name}}, {"id"}), {{"type", "object"}}, false,
         [edit_stack](const Json& params, const cymcp::CallContext& context) {
             return edit_stack(params, context.cancellation, [&](PaintStack& stack) {
                 return add_paint_layer(stack, params.value("name", std::string{})).id;
@@ -374,7 +392,7 @@ void Session::register_paint() {
         });
     };
     tools_.add({"paint.layer_set", "Rename, show, hide, lock or change blending and opacity on a paint layer.",
-        arguments({{"id", id_schema}, {"layer_id", id_schema}, {"name", layer_name}, {"opacity", numeric(0, 1)},
+        arguments({{"id", id_schema}, {"slot", slot_schema}, {"layer_id", id_schema}, {"name", layer_name}, {"opacity", numeric(0, 1)},
                    {"visible", {{"type", "boolean"}}}, {"locked", {{"type", "boolean"}}},
                    {"blend", {{"enum", paint_blends}}}}, {"id", "layer_id"}), {{"type", "object"}}, false,
         [edit_layer](const Json& params, const cymcp::CallContext& context) {
@@ -388,7 +406,7 @@ void Session::register_paint() {
             });
         }, {}});
     tools_.add({"paint.layer_move", "Move a layer to a zero-based position counted from the bottom.",
-        arguments({{"id", id_schema}, {"layer_id", id_schema},
+        arguments({{"id", id_schema}, {"slot", slot_schema}, {"layer_id", id_schema},
                    {"index", {{"type", "integer"}, {"minimum", 0}, {"maximum", max_paint_layers - 1}}}},
                    {"id", "layer_id", "index"}), {{"type", "object"}}, false,
         [edit_layer](const Json& params, const cymcp::CallContext& context) {
@@ -403,7 +421,7 @@ void Session::register_paint() {
             });
         }, {}});
     tools_.add({"paint.layer_duplicate", "Duplicate a layer with its PBR pixels and mask.",
-        arguments({{"id", id_schema}, {"layer_id", id_schema}, {"name", layer_name}}, {"id", "layer_id"}),
+        arguments({{"id", id_schema}, {"slot", slot_schema}, {"layer_id", id_schema}, {"name", layer_name}}, {"id", "layer_id"}),
         {{"type", "object"}}, false,
         [edit_layer](const Json& params, const cymcp::CallContext& context) {
             return edit_layer(params, context.cancellation, [&](PaintStack& stack, auto entry) {
@@ -417,7 +435,7 @@ void Session::register_paint() {
             });
         }, {}});
     tools_.add({"paint.layer_remove", "Remove a paint layer as one undoable document edit.",
-        arguments({{"id", id_schema}, {"layer_id", id_schema}}, {"id", "layer_id"}), {{"type", "object"}}, false,
+        arguments({{"id", id_schema}, {"slot", slot_schema}, {"layer_id", id_schema}}, {"id", "layer_id"}), {{"type", "object"}}, false,
         [edit_layer](const Json& params, const cymcp::CallContext& context) {
             return edit_layer(params, context.cancellation, [](PaintStack& stack, auto entry) {
                 if (entry->locked) throw Error("PaintLayerLocked", "Unlock the layer before removing it");
@@ -428,12 +446,12 @@ void Session::register_paint() {
         }, {}});
 
     tools_.add({"paint.export", "Write compatible Shaderixel PBR PNG maps, with OpenGL tangent-space normals.",
-        arguments({{"id", id_schema}, {"directory", path_schema}, {"prefix", {{"type", "string"},
+        arguments({{"id", id_schema}, {"slot", slot_schema}, {"directory", path_schema}, {"prefix", {{"type", "string"},
                    {"minLength", 1}, {"maxLength", 80}}}}, {"id", "directory", "prefix"}), {{"type", "object"}}, false,
         [this](const Json& params, const cymcp::CallContext& context) {
             const auto before = snapshot();
             context.cancellation.check();
-            return export_pbr(find_object(before, params).material, path_of(params.at("directory")),
-                params.at("prefix").get_ref<const std::string&>());
+            return export_pbr(target_material(find_object(before, params), params), path_of(params.at("directory")),
+                params.at("prefix").get_ref<const std::string&>(), context.cancellation);
         }, {}});
 }
