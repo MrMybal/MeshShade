@@ -49,7 +49,7 @@ Mesh decal_patch(const Object& projector, const Object& receiver) {
             }
             if (n<3) continue;
             const auto start=static_cast<std::uint32_t>(result.vertices.size());
-            if (start+n>mesh_vertex_limit || result.indices.size()+3*(n-2)>mesh_index_limit)
+            if (!fits_generation(result.vertices.size()+n,result.indices.size()+3*(n-2)))
                 throw Error("MeshLimit","Reduce projector size or simplify the receiving mesh");
             const auto before=result.indices.size();
             for (unsigned i=1;i+1<n;++i) {

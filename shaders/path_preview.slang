@@ -106,6 +106,8 @@ bool triangleHit(Triangle tri, Ray ray, inout Hit hit, bool material = true, flo
     hit.occlusion = 1.0;
     hit.emission = float3(0.0);
     float2 uv = tri.uvAB.xy + (tri.uvAB.zw - tri.uvAB.xy) * baryU + (tri.uvC.xy - tri.uvAB.xy) * baryV;
+    uv = parallaxUV(int(tri.color.w), int(tri.c.w), uv, hit.normal, -ray.direction,
+                    u, v, tri.uvAB.zw-tri.uvAB.xy, tri.uvC.xy-tri.uvAB.xy);
     float3 offset = float3(tri.normalA.w, tri.normalB.w, tri.normalC.w);
     const float3 outward = dot(smooth, smooth) > 0.0001 ? normalize(smooth) :
                                                        hit.surfaceNormal * (d > 0 ? 1.0 : -1.0);

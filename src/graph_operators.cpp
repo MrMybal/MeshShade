@@ -49,16 +49,17 @@ int axis_of(const Json& params) {
 } // namespace
 
 void reserve_copies(Mesh& out, const Mesh& source, std::size_t count) {
-    if (source.vertices.size() > mesh_vertex_limit / count || source.indices.size() > mesh_index_limit / count)
+    if (source.vertices.size() > mesh_vertex_limit / count || source.indices.size() > mesh_index_limit / count ||
+        !fits_generation(source.vertices.size() * count, source.indices.size() * count))
         throw Error("GraphLimit", "Procedural result exceeds the mesh capacity");
     out.vertices.reserve(source.vertices.size() * count);
     out.indices.reserve(source.indices.size() * count);
 }
 
 void append(Mesh& destination, const Mesh& mesh, glm::vec3 offset, glm::mat3 basis, bool reflected) {
-    if (destination.vertices.size() + mesh.vertices.size() > mesh_vertex_limit ||
-        destination.indices.size() + mesh.indices.size() > mesh_index_limit)
+    if (!fits_generation(destination.vertices.size() + mesh.vertices.size(), destination.indices.size() + mesh.indices.size()))
         throw Error("GraphLimit", "Procedural result exceeds the mesh capacity");
+    destination.custom_normals |= mesh.custom_normals;
     const auto start = static_cast<std::uint32_t>(destination.vertices.size());
     for (auto vertex : mesh.vertices) {
         vertex.position = basis * vertex.position + offset;

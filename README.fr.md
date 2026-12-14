@@ -11,8 +11,8 @@
     </td>
     <td width="300" align="right" valign="top">
       <p><sub>Licence de l’application</sub><br><a href="LICENSE"><strong>GPL-3.0-or-later</strong></a></p>
-      <p><sub>Version</sub><br><a href="CHANGELOG.md"><strong>0.12.1</strong></a><br><strong>En développement</strong></p>
-      <p><a href="https://github.com/MrMybal/MeshShade/releases/tag/v0.12.1"><strong>Fichiers de la version</strong></a><br><sub>Windows x64 · Linux x64</sub></p>
+      <p><sub>Version</sub><br><a href="CHANGELOG.md"><strong>0.13.0</strong></a><br><strong>En développement</strong></p>
+      <p><a href="https://github.com/MrMybal/MeshShade/releases/tag/v0.13.0"><strong>Fichiers de la version</strong></a><br><sub>Windows x64 · Linux x64</sub></p>
     </td>
   </tr>
 </table>
@@ -21,7 +21,7 @@
 
 MeshShade est un éditeur 3D natif en C++20 et Vulkan pour les artistes, concepteurs et développeurs qui souhaitent travailler sur le même modèle depuis le viewport, des scripts ou un client MCP.
 
-MeshShade 0.12.1 prend en charge les scènes de plusieurs millions de triangles, les matériaux par face, les revêtements Shaderixel et les décalques projetés ou sur maillage. Le SDK Python permet de générer des profils et de sélectionner les faces par critères. [Notes de version](VERSION.fr.md)
+MeshShade 0.13.0 intègre Cyveyl dans le viewport, le bevel natif, les prises modulaires typées et le transfert high poly vers low poly avec relief POM. [Notes de version](VERSION.fr.md)
 
 ![Espace de retopologie MeshShade avec la cage projetée et les outils d’édition](.CyDocBuild/assets/workspace.png)
 
@@ -37,11 +37,11 @@ MeshShade 0.12.1 prend en charge les scènes de plusieurs millions de triangles,
 
 ## Installation
 
-Télécharger le setup Windows x64 hors ligne, le .run ou le .deb Linux x64, ou l’archive complète `*-portable.zip`. Les paquets Linux ciblent les distributions compatibles avec Ubuntu 24.04. Un pilote Vulkan 1.1 est nécessaire sur les deux plateformes. [Fichiers de la version](https://github.com/MrMybal/MeshShade/releases/tag/v0.12.1)
+Télécharger le setup Windows x64 hors ligne, le .run ou le .deb Linux x64, ou l’archive complète `*-portable.zip`. Les paquets Linux ciblent les distributions compatibles avec Ubuntu 24.04. Un pilote Vulkan 1.1 est nécessaire sur les deux plateformes. [Fichiers de la version](https://github.com/MrMybal/MeshShade/releases/tag/v0.13.0)
 
 Sous Windows, le setup propose `%LOCALAPPDATA%\Programs\MeshShade` pour l’utilisateur courant. On peut choisir un autre dossier vide et accessible en écriture. Pour une copie portable, extraire toute l’archive et lancer **MeshShade.exe** sous Windows ou **MeshShade** sous Linux. Installer Blender séparément pour les outils qui en dépendent.
 
-**File → Check for updates…** utilise le moteur CyInstaller de la copie en cours. Le mode GitHub vérifie les fichiers par SHA-256 sur HTTPS. Pour migrer une installation Windows 0.10.1 signée, la désinstaller en conservant la configuration et les données, puis lancer le setup hors ligne 0.12.1. [Manuel d’installation et de migration](Documentation/Documentation.html#/fr/install)
+**File → Check for updates…** utilise le moteur CyInstaller de la copie en cours. Le mode GitHub vérifie les fichiers par SHA-256 sur HTTPS. Pour migrer une installation Windows 0.10.1 signée, la désinstaller en conservant la configuration et les données, puis lancer le setup hors ligne 0.13.0. [Manuel d’installation et de migration](Documentation/Documentation.html#/fr/install)
 
 ## Compiler depuis les sources
 
@@ -57,6 +57,8 @@ cmake --build build
 cmake --install build --prefix build/stage
 ```
 
+Pour activer Cyveyl dans le viewport et pour le rendu PNG, configurer la version de bureau avec `-DMESHSHADE_CYVEYL_SOURCE_DIR=<sources-Cyveyl-2.4>` et indiquer les préfixes des paquets CMake de Cyprisme, CySkalyr et CySokl dans `CMAKE_PREFIX_PATH`. La compilation prépare les shaders et l’installation inclut l’exécutable séparé `meshshade-cyveyl`. Voir le [guide du rendu et du transfert high poly vers low poly](.CyDocBuild/manual/fr/materials.md) et [l’exemple de grille](examples/build_high_to_low.py).
+
 Indiquer `CURL_ROOT` si CMake ne trouve pas libcurl. `MESHSHADE_PYTHON_RUNTIME` désigne un Python embarquable de la même ABI que les wheels installées. Sinon, utiliser `MESHSHADE_PYTHON` ou le Python du PATH. Renseigner `MESHSHADE_BLENDER` si Blender se trouve hors des emplacements standard. Utiliser `MESHSHADE_APP_LOCAL_CRT=ON` pour livrer le runtime MSVC dans le paquet portable.
 
 CMake utilise des révisions épinglées et accepte les sources locales explicites via `FETCHCONTENT_SOURCE_DIR_*`. CyMCPSDK 0.7.5 utilise le commit `35d2d4fd85982d3d0ba278594e85fa37f325b4f2`.
@@ -69,7 +71,7 @@ Utiliser CyInstaller 0.1.0 et vérifier les empreintes des téléchargements ava
 
 ```sh
 python3 scripts/package-cyinstaller.py build --app-dir build/stage --out out/linux-x64 --engine ./tools/cyinstall
-python3 scripts/package-cyinstaller.py merge out/win-x64 out/linux-x64 --out out/v0.12.1 --engine ./tools/cyinstall
+python3 scripts/package-cyinstaller.py merge out/win-x64 out/linux-x64 --out out/v0.13.0 --engine ./tools/cyinstall
 ```
 
 </details>
@@ -82,6 +84,7 @@ MeshShade est sous [GPL-3.0-or-later](LICENSE). Le paquet Windows fournit les no
 
 | Composant | Licence | Utilisation |
 | --- | --- | --- |
+| Cyveyl, Cyprisme, CySkalyr, CySokl | MIT | Rendu Vulkan et préparation des maillages |
 | [CyUI](https://github.com/MrMybal/CyUI) et [CyMCPSDK](https://github.com/MrMybal/CyMCPSDK) | Voir les licences des dépôts et les notices du paquet | Interface, automatisation locale et Ollama |
 | [Shaderixel](third_party/shaderixel/NOTICE.md) | GPL-3.0-or-later | Presets PBR et baker réutilisé |
 | Dear ImGui, GLM et nlohmann/json | MIT | Interface, mathématiques et JSON |

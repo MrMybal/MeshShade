@@ -165,7 +165,7 @@ static_assert(std::size(sculpt_brushes) == std::size(sculpt_names));
 enum class Mode { model, sculpt, cad, architecture, graph, paint, physics, animation, retopo };
 constexpr std::array<std::string_view, 9> workspace_ids{"model", "sculpt", "cad", "architecture", "graph", "paint", "physics", "animation", "retopo"};
 enum class FileAction { none, open, save, import_mesh, export_mesh, material, import_step,
-                        export_step, import_ifc, export_ifc, export_plan, render_png, shaderixel_maps, bake_maps, paint_export, save_coating, unreal_instances,
+                        export_step, import_ifc, export_ifc, export_plan, render_png, height_map, shaderixel_maps, bake_maps, bake_detail, paint_export, save_coating, unreal_instances,
                         link_sxl, link_unreal, place_projector, place_mesh, use_decal, replace_decal, export_decals };
 enum class ProjectAction { fresh, open, demo, close };
 struct ProjectRequest {
@@ -195,8 +195,10 @@ FileCommand file_command(FileAction action) {
         case FileAction::import_ifc: return {"Import IFC model", "architecture.import_ifc", "building.ifc"};
         case FileAction::export_ifc: return {"Export IFC model", "architecture.export_ifc", "building.ifc"};
         case FileAction::export_plan: return {"Export dimensioned plan", "architecture.export_plan", "plan.svg"};
+        case FileAction::height_map: return {"Load height PNG", "material.parallax", "Height.png"};
         case FileAction::render_png: return {"Render image", "render.image", "render.png"};
         case FileAction::shaderixel_maps: return {"Load Shaderixel PBR maps", "material.shaderixel_textures", "Export directory"};
+        case FileAction::bake_detail: return {"Bake high to low", "material.bake_high_to_low", "Empty folder"};
         case FileAction::bake_maps: return {"Bake Shaderixel mesh maps", "material.shaderixel_bake", "Surface_MeshMaps.png"};
         case FileAction::paint_export: return {"Export painted PBR maps", "paint.export", "Export directory"};
         default: return {"Project file", "scene.open", "scene.meshshade"};
@@ -215,9 +217,10 @@ struct Camera : ViewportState {
 
     void frame(const Object* object) {
         if (!object) {
-            const auto current_mode = path_preview;
+            const auto current_mode = path_preview, current_cyveyl = cyveyl_preview;
             *this = Camera{};
             path_preview = current_mode;
+            cyveyl_preview = current_cyveyl;
             return;
         }
         const auto& mesh = *effective_mesh(*object);
@@ -353,7 +356,7 @@ void style() {
 }
 
 constexpr float header_height = 54, workspace_height = 37, status_height = 25, tool_rail_width = 53;
-constexpr float shading_tools_width = 133;
+constexpr float shading_tools_width = 208;
 constexpr float default_scene_fraction = .31f;
 constexpr float compact_chrome_at = 1280;
 constexpr auto panel_flags = ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove |
@@ -423,6 +426,7 @@ struct Inspector {
     int count = 1;
     float color[3]{}, rough{}, metal{};
     Coating coating;
+    Parallax parallax;
     Decal decal;
     std::array<char, 256> parent{};
     std::array<char, 513> material_name{};
@@ -440,6 +444,7 @@ struct Inspector {
         const auto object = std::ranges::find(scene.objects, id, &Object::id);
         if (object == scene.objects.end() || slot >= object->material_count()) return;
         auto& mat = object->material_at(slot);
+        mat.parallax = parallax;
         mat.color = linear_color();
         mat.metallic = metal;
         mat.roughness = rough;
@@ -474,6 +479,7 @@ struct Inspector {
         std::copy_n(name.begin(), std::min(name.size(), material_name.size() - 1), material_name.begin());
         const auto swatch = glm::convertLinearToSRGB(object.material_at(slot).color);
         std::copy_n(glm::value_ptr(swatch), 3, color);
+        parallax = object.material_at(slot).parallax;
         rough = object.material_at(slot).roughness;
         metal = object.material_at(slot).metallic;
         if (const auto& source = object.material_at(slot).coating) {
@@ -492,9 +498,9 @@ struct PaintCanvasTexture {
     ImTextureData texture;
     bool attached{};
 
-    void attach() {
+    void attach(int side = uv_preview_side) {
         if (attached) return;
-        texture.Create(ImTextureFormat_RGBA32, uv_preview_side, uv_preview_side);
+        texture.Create(ImTextureFormat_RGBA32, side, side);
         ImGui::RegisterUserTexture(&texture);
         attached = true;
     }
@@ -503,6 +509,8 @@ struct PaintCanvasTexture {
         if (attached) ImGui::UnregisterUserTexture(&texture);
     }
 };
+
+#include "desktop_cyveyl.inl"
 
 struct Editor {
     Session& session;
@@ -678,7 +686,13 @@ struct Editor {
     int render_mode{};
     bool render_path_available = true;
     bool render_denoise = false;
+    int cyveyl_view_frames{};
+    bool cyveyl_available = false, cyveyl_svgf = true;
+    int cyveyl_frames = 4, cyveyl_samples = 16, cyveyl_rt_depth = 2, cyveyl_pt_depth = 4;
     int bake_resolution = 512, bake_rays = 24;
+    std::uint64_t bake_source{};
+    float bake_front = .05f, bake_back = .05f;
+    bool bake_attach = true, bake_directx = true;
     std::string decal_path;
     bool place_projector = false;
     vec3 decal_size{1, .5f, .15f};
@@ -899,6 +913,8 @@ struct Editor {
             if (job_tool == "cad.sketch_solve") workspaces.sketch_solved(job_result);
             error.clear();
             message = job_title + " complete";
+            if (job_tool == "material.bake_high_to_low")
+                message += " - missed " + job_result.at("misses").dump() + " / " + job_result.at("texels").dump() + " texels";
             if (job_tool == "scene.open" || job_tool == "scene.save") finish_project_io(job_result);
         } catch (const std::exception& exception) {
             error = exception.what();
@@ -1099,28 +1115,60 @@ struct Editor {
         }
 #endif
         if (active_file == FileAction::render_png) {
-            if (!render_path_available) render_mode = 1;
-            static constexpr const char* render_modes[]{"Path tracing", "Solid"};
+            if (!render_path_available && render_mode == 0) render_mode = 1;
+            static constexpr const char* render_modes[]{"Path tracing", "Solid", "Cyveyl ReSTIR", "Cyveyl offline"};
             ImGui::SetNextItemWidth(180);
-            ImGui::BeginDisabled(!render_path_available);
-            ImGui::Combo("Renderer", &render_mode, render_modes, IM_ARRAYSIZE(render_modes));
-            ImGui::EndDisabled();
+            if (ImGui::BeginCombo("Renderer", render_modes[render_mode])) {
+                for (int i = 0; i < (cyveyl_available ? 4 : 2); ++i) {
+                    ImGui::BeginDisabled(i == 0 && !render_path_available);
+                    if (ImGui::Selectable(render_modes[i], render_mode == i)) render_mode = i;
+                    ImGui::EndDisabled();
+                }
+                ImGui::EndCombo();
+            }
             ImGui::SetNextItemWidth(180);
             ImGui::DragInt("Width", &render_width, 1, 64, 4096, "%d px", ImGuiSliderFlags_AlwaysClamp);
             ImGui::SetNextItemWidth(180);
             ImGui::DragInt("Height", &render_height, 1, 64, 4096, "%d px", ImGuiSliderFlags_AlwaysClamp);
-            ImGui::SetNextItemWidth(180);
-            ImGui::BeginDisabled(render_mode != 0);
-            ImGui::SliderInt("Samples", &render_samples, 1, 64);
-            ImGui::Checkbox("Vulkan denoising", &render_denoise);
-            ImGui::EndDisabled();
+            if (render_mode >= 2) {
+                const bool rt = render_mode == 2;
+                ImGui::SetNextItemWidth(180);
+                ImGui::SliderInt(rt ? "Frames" : "Samples", rt ? &cyveyl_frames : &cyveyl_samples,
+                                 1, 64, "%d", ImGuiSliderFlags_AlwaysClamp);
+                ImGui::SetNextItemWidth(180);
+                ImGui::SliderInt("Bounces", rt ? &cyveyl_rt_depth : &cyveyl_pt_depth,
+                                 1, 8, "%d", ImGuiSliderFlags_AlwaysClamp);
+                if (rt) ImGui::Checkbox("SVGF denoising", &cyveyl_svgf);
+            } else if (render_mode == 0) {
+                ImGui::SetNextItemWidth(180);
+                ImGui::SliderInt("Samples", &render_samples, 1, 64);
+                ImGui::Checkbox("Vulkan denoising", &render_denoise);
+            }
         }
         if (active_file == FileAction::shaderixel_maps || active_file == FileAction::paint_export) {
             ImGui::SetNextItemWidth(-1);
             ImGui::InputTextWithHint("##prefix", "Shaderixel export prefix", texture_prefix.data(), texture_prefix.size());
             if (active_file == FileAction::shaderixel_maps) ImGui::Checkbox("DirectX normals / Unreal ORM", &directx_maps);
         }
-        if (active_file == FileAction::bake_maps) {
+        if (active_file == FileAction::bake_detail) {
+            const auto scene = session.snapshot();
+            const auto source = std::ranges::find(scene.objects, bake_source, &Object::id);
+            if (source == scene.objects.end()) bake_source = 0;
+            label("Choose a new or empty output folder");
+            if (ImGui::BeginCombo("High poly", bake_source ? source->name.c_str() : "Select source")) {
+                for (const auto& candidate : scene.objects) {
+                    if (candidate.id == material_target || candidate.decal) continue;
+                    auto name = candidate.name + " #" + std::to_string(candidate.id);
+                    if (ImGui::Selectable(name.c_str(), candidate.id == bake_source)) bake_source = candidate.id;
+                }
+                ImGui::EndCombo();
+            }
+            ImGui::DragFloat("Front / m", &bake_front, .001f, .000001f, 100000.f, "%.6f", ImGuiSliderFlags_AlwaysClamp);
+            ImGui::DragFloat("Back / m", &bake_back, .001f, .000001f, 100000.f, "%.6f", ImGuiSliderFlags_AlwaysClamp);
+            ImGui::Checkbox("DirectX normal / Unreal", &bake_directx);
+            ImGui::Checkbox("Apply normal, height and masks to low poly", &bake_attach);
+        }
+        if (active_file == FileAction::bake_maps || active_file == FileAction::bake_detail) {
             ImGui::DragInt("Resolution", &bake_resolution, 8, 64, 8192, "%d px", ImGuiSliderFlags_AlwaysClamp);
             ImGui::SliderInt("AO rays", &bake_rays, 4, 96);
         }
@@ -1130,7 +1178,8 @@ struct Editor {
                              "%.3f", ImGuiSliderFlags_AlwaysClamp);
         }
         const bool needs_prefix = active_file == FileAction::shaderixel_maps || active_file == FileAction::paint_export;
-        const bool valid = file_path[0] && (!needs_prefix || texture_prefix[0]);
+        const bool valid = file_path[0] && (!needs_prefix || texture_prefix[0]) &&
+            (active_file != FileAction::bake_detail || bake_source != 0);
         ImGui::BeginDisabled(!valid);
         if (cyui::primaryButton("Continue") || (enter && valid)) {
             Json params{{"path", std::string(file_path.data())}};
@@ -1142,9 +1191,17 @@ struct Editor {
             if (active_file == FileAction::render_png) {
                 params["width"] = render_width;
                 params["height"] = render_height;
-                params["samples"] = render_samples;
-                params["mode"] = render_mode == 0 ? "path" : "raster";
-                params["denoise"] = render_mode == 0 && render_denoise;
+                static constexpr const char* modes[]{"path", "raster", "cyveyl_rt", "cyveyl_pt"};
+                params["mode"] = modes[render_mode];
+                if (render_mode >= 2) {
+                    const bool rt = render_mode == 2;
+                    params["samples"] = rt ? cyveyl_frames : cyveyl_samples;
+                    params["denoise"] = rt && cyveyl_svgf;
+                    params["bounces"] = rt ? cyveyl_rt_depth : cyveyl_pt_depth;
+                } else {
+                    params["samples"] = render_samples;
+                    params["denoise"] = render_mode == 0 && render_denoise;
+                }
             }
             if (active_file == FileAction::export_plan) {
                 params["storey"] = plan_storey.data();
@@ -1157,6 +1214,15 @@ struct Editor {
             if (active_file == FileAction::paint_export)
                 params = {{"id", material_target}, {"directory", std::string(file_path.data())},
                           {"prefix", std::string(texture_prefix.data())}};
+            if (active_file == FileAction::height_map)
+                params = {{"id", material_target}, {"slot", inspector.slot}, {"height", std::string(file_path.data())},
+                          {"depth", inspector.parallax.depth > 0 ? inspector.parallax.depth : .025f}};
+            if (active_file == FileAction::bake_detail) {
+                params = {{"low", material_target}, {"high", bake_source}, {"slot", inspector.slot},
+                          {"directory", std::string(file_path.data())}, {"resolution", bake_resolution},
+                          {"rays", bake_rays}, {"front", bake_front}, {"back", bake_back},
+                          {"attach", bake_attach}, {"directx_normal", bake_directx}};
+            }
             if (active_file == FileAction::bake_maps) {
                 params["id"] = material_target;
                 params["resolution"] = bake_resolution;
@@ -1283,6 +1349,7 @@ struct Editor {
         ImGui::End();
     }
 
+#include "desktop_modules.inl"
 #include "desktop_inspector.inl"
 #include "desktop_gizmo.inl"
 #include "desktop_layers.inl"
@@ -1326,6 +1393,9 @@ struct Editor {
         const auto camera = [&] { return orbit.view(rect.width / std::max(1.0f, rect.height)); };
         panel("##viewport", {rect.x, rect.y}, {rect.width, rect.height},
               ImGuiWindowFlags_NoBackground | ImGuiWindowFlags_NoScrollbar);
+        // The transparent interaction surface must stay behind the two floating
+        // toolbars, including when the viewport gets keyboard focus.
+        ImGui::BringWindowToDisplayBack(ImGui::GetCurrentWindow());
         const bool over = ImGui::IsWindowHovered() &&
             !ImGui::IsMouseHoveringRect({rect.x + 13, rect.y + 12}, {rect.x + 149, rect.y + 47}) &&
             !ImGui::IsMouseHoveringRect({rect.x + rect.width - shading_tools_width - 12, rect.y + 12},
@@ -1533,6 +1603,9 @@ struct Editor {
             draw->AddLine({x - 12, pos.y + 6}, {x - 12, pos.y + 19}, p.line);
         }
         auto status = std::string("Vulkan");
+        if (orbit.cyveyl_preview && cyveyl_available)
+            status = cyveyl_view_frames ? "Cyveyl ReSTIR / " + std::to_string(cyveyl_view_frames) + " frames"
+                                         : "Cyveyl / raster preview";
         if (path_preview) status += hardware ? " · Ray query" : " · Path tracing";
         if (path_preview && preview_samples > 0)
             status += " · " + std::to_string(preview_samples) + " spp";
@@ -1742,9 +1815,11 @@ int meshshade::run_desktop(const std::vector<std::string>& args, const std::file
     ImGui::GetIO().ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard;
     style();
     PaintCanvasTexture uv_canvas;
+    CyveylPreview cyveyl_preview;
     VulkanViewport renderer(window.get(), resources, !capture.empty());
     TabletPressure tablet(window.get());
     Editor editor(session, window.get(), uv_canvas, updates);
+    editor.cyveyl_available = renderer.hardware_ray_query() && !cyveyl_worker(resources).empty();
     editor.initialize_project(initial_project, resources, application, smoke != 0);
     if (!initial_project.empty()) {
         const auto opened=session.snapshot();
@@ -1951,7 +2026,13 @@ int meshshade::run_desktop(const std::vector<std::string>& args, const std::file
         if (split_dock)
             editor.split_control("##scene-resize", {dock_x + 3, top + scene_height - 3}, {right - 3, 6}, true, body,
                                  width, scene_height / body);
-        const bool path_preview = !uv_only && path_available && !editor.inspector.preview_surface && !editor.move_preview && !editor.simulation_playing &&
+        const bool show_cyveyl = cyveyl_preview.draw(session,displayed,editor.orbit,rect,
+            editor.cyveyl_available && editor.orbit.cyveyl_preview && !uv_only && !welcome &&
+            !editor.inspector.preview_surface && !editor.move_preview && !editor.simulation_playing &&
+            !editor.animation_playing && !(editor.mode == Mode::animation && editor.rig_preview_bone) &&
+            triangles>0,smoke && rendered+1==smoke,editor.error);
+        editor.cyveyl_view_frames=show_cyveyl?cyveyl_preview.ready:0;
+        const bool path_preview = !show_cyveyl && !uv_only && path_available && !editor.inspector.preview_surface && !editor.move_preview && !editor.simulation_playing &&
             !editor.animation_playing && !(editor.mode == Mode::animation && editor.rig_preview_bone) &&
             (smoke && capture.empty() ? rendered % 2 == 1 : editor.orbit.path_preview);
         editor.footer({0, height - status_height}, width, triangles, renderer.device_name(), port, path_preview,
@@ -1975,7 +2056,9 @@ int meshshade::run_desktop(const std::vector<std::string>& args, const std::file
             if (!preview) preview = displayed;
             editor.inspector.preview(*preview, rendered);
         }
-        const bool presented = renderer.render(ImGui::GetDrawData(), preview ? *preview : displayed, rect, camera, path_preview,
+        auto draw_rect=rect;
+        if (show_cyveyl) draw_rect.width=0;
+        const bool presented = renderer.render(ImGui::GetDrawData(), preview ? *preview : displayed, draw_rect, camera, path_preview,
                                                smoke && rendered + 1 == smoke ? capture : std::filesystem::path{});
         if (presented) {
             if (rendered == 0 && !smoke) updates.after_startup();
@@ -1983,12 +2066,16 @@ int meshshade::run_desktop(const std::vector<std::string>& args, const std::file
             path_frames += path_preview ? 1 : 0;
         }
         if (smoke && rendered == smoke) {
-            std::cout << "Presented " << rendered << " Vulkan frames (" << path_frames
+            if (show_cyveyl)
+                std::cout << "Presented Cyveyl viewport on " << renderer.device_name()
+                          << " / " << editor.cyveyl_view_frames << " accumulated frames\n";
+            else std::cout << "Presented " << rendered << " Vulkan frames (" << path_frames
                       << " path-traced) on " << renderer.device_name()
                       << " · " << renderer.preview_samples() << " accumulated samples per pixel\n";
             if (!report_path.empty()) {
                 write_json(report_path, {{"scene", session.tools().invoke("scene.inspect", Json::object())},
                     {"view", session.tools().invoke("view.inspect", Json::object())}, {"modified", editor.modified()},
+                    {"cyveyl_frames", editor.cyveyl_view_frames},
                     {"pending_project", editor.deferred_project.has_value()}, {"welcome", editor.welcome}}, 4 * 1024 * 1024);
             }
             break;

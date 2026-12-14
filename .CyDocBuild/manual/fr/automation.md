@@ -5,7 +5,7 @@ description: Automatiser la création de maillages et connecter des outils au do
 section: Manuel MeshShade
 parent: overview
 order: 6
-sourceRevision: 4
+sourceRevision: 6
 ---
 
 # CLI, SDK et MCP
@@ -31,6 +31,17 @@ with Client("meshshade-cli.exe") as app:
 ```
 
 Pour le SDK Python connecté à l’éditeur, utiliser `Client(port=8765, token=...)`. Le point d’entrée `/v1` exige `MESHSHADE_TOKEN`, un jeton Bearer d’au moins 32 caractères.
+
+Pour `mesh.create` et `mesh.create_file`, utiliser soit `normals` par sommet, soit `corner_normals` par coin dans l’ordre des polygones (3 vecteurs par triangle, 4 par quad). Les vecteurs doivent être non nuls. Les coins aux normales différentes séparent les sommets sans déplacer la surface. `mesh.read` renvoie les normales par sommet, après modificateurs avec `evaluated=True`. Sur les profils, `smooth_angle` fixe en degrés la rupture entre les flancs. Les bouchons restent plats.
+
+`material.bake_high_to_low` est aussi accessible via le client Python. Fournir deux identifiants, une destination vide et des distances en mètres. L’affectation des cartes est facultative et désactivée par défaut dans le SDK.
+
+```python
+result = c.bake_high_to_low(high, low, "bakes/door", slot=0, resolution=2048,
+                            front=0.03, back=0.02, rays=24, padding=16,
+                            directx_normal=True, attach=True)
+print(result["misses"], result["texels"], result["maps"])
+```
 
 Passer `materials` et `face_materials` à `mesh.create` pour associer un emplacement numéroté à partir de zéro à chaque polygone. Le SDK transmet les gros maillages dans un fichier local temporaire avec `mesh.create_file`. Le client et MeshShade doivent pouvoir lire le même chemin. Les scripts existants utilisent l’emplacement 0. Cet exemple affecte un second matériau aux huit premiers polygones d’un cadre.
 
@@ -67,6 +78,33 @@ with Client("meshshade-cli.exe") as c:
 Dans **+ → Decals**, régler les dimensions complètes du volume, choisir **Project onto surface** ou **Place mesh decal**, sélectionner un PNG RGBA ou un préréglage JSON **MeshShade.Decal.1** puis cliquer sur la surface. Échap annule le placement. Pour réutiliser un objet UV, choisir **Material → Use UV mesh as decal**. Le décalque utilise un seul matériau. Régler la pose dans **Object**, l’opacité, l’ordre et la projection dans **Material**. Le projecteur reste fixe dans le monde et découpe uniquement le support choisi. **Freeze to mesh decal** conserve la découpe lors d’un déplacement ou de la suppression du support.
 
 **Export decals for Unreal + GLB** attend un dossier vide et Blender. Le GLB embarque les marquages comme maillages UV transparents. Pour Unreal, ouvrir le niveau avec le support seul puis exécuter le fichier livré `unreal_decals.py` dans Unreal Editor avec Python et Editor Scripting Utilities. L’import crée les deux types de décalques. Vérifier la réception des projections puis enregistrer le niveau. Ce transfert est manuel et indépendant de MeshShade Live.
+
+## Congés et prises modulaires {#modules}
+
+Dans **Model → Tools → Mesh tools → Bevel**, sélectionner des arêtes ou régler l’angle minimal entre les normales des faces. Le rayon se mesure en mètres après mise à l’échelle. Choisir 1 segment pour un chanfrein ou jusqu’à 32 pour un arrondi. **Clamp radius** réduit le rayon en fonction des largeurs disponibles. **Smooth bevel** lisse les raccords du congé. Les grands plats conservent leurs UV.
+
+```python
+from meshshade_sdk import Client
+
+with Client("meshshade-cli.exe") as c:
+    a, b = [c.invoke("mesh.frame", dimensions=[1.5, .15, 2],
+                     thickness=.13, chamfer=.1)["id"] for _ in range(2)]
+    for obj in (a, b):
+        result = c.bevel(obj, .018, segments=6, angle=30)
+        print(result["beveled_edges"], result["radius"], result["clamped"])
+        c.socket(obj, "R", "PERSONNEL", [.75, 0, 0], [1, 0, 0], polarity="plug")
+        c.socket(obj, "L", "PERSONNEL", [-.75, 0, 0], [-1, 0, 0], polarity="socket")
+    c.snap(b, "L", a, "R", turn=0, gap=0)
+    print(c.sockets(b))
+    c.invoke("view.set", cyveyl_preview=True)
+    c.invoke("scene.save", path="Modules.meshshade")
+```
+
+`mesh.bevel` accepte aussi des paires d’indices de sommets du maillage de base, par exemple `c.bevel(obj, .005, edges=[(0, 1)], slot=1)` si le deuxième matériau existe. Ne pas combiner `edges` et `angle`. Le congé natif vise les arêtes convexes des volumes fermés. Il raccorde les coins à trois arêtes et les bords réguliers d’une ouverture. Si la coupe risque de traverser une autre surface, réduire le rayon ou modifier la sélection. Pour un angle rentrant complexe, utiliser `mesh.blender_edit` avec `method="bevel"`.
+
+Dans **Object → Module sockets**, saisir un nom unique par objet, le type, la position locale en mètres, la normale sortante et un axe haut non parallèle. Enregistrer avec **Add socket**. Pour aligner le module actif, choisir une prise enregistrée puis une cible compatible et cliquer sur **Snap module**. Le type doit être identique. Un `plug` et une `socket` se complètent. Une prise `neutral` accepte les deux. Les normales se font face. `turn` tourne le haut autour de la normale cible en degrés et `gap` règle l’écart en mètres.
+
+Les commandes `socket.set`, `socket.list`, `socket.remove` et `socket.snap` utilisent le même repère. Le projet enregistre les prises. L’alignement déplace une seule fois l’objet de base, sans contrainte permanente ni détection de collision.
 
 ## MCP local {#mcp}
 

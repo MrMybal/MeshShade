@@ -20,7 +20,7 @@ def evaluate_scene():
             mesh.calc_loop_triangles()
             if not mesh.loop_triangles:
                 continue
-            if len(mesh.vertices) > 3_000_000 or len(mesh.loop_triangles) > 1_000_000:
+            if len(mesh.loop_triangles) * 3 > 0xFFFFFFFF:
                 raise ValueError(f"Mesh exceeds the import limit: {source.name}")
             linear = obj.matrix_world.to_3x3()
             reverse = linear.determinant() < 0

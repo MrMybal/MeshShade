@@ -564,7 +564,7 @@ void Workspaces::mesh_tools(const Object& object, const Scene& scene, bool busy,
     }
     if (tool.property == Parameter::segments || method == "bevel") {
         ImGui::SetNextItemWidth(-1);
-        ImGui::SliderInt("##segments", &bevel_segments, 1, 8, method == "bevel" ? "%d segments" : "%d cuts");
+        ImGui::SliderInt("##segments", &bevel_segments, 1, method=="bevel"?32:8, method == "bevel" ? "%d segments" : "%d cuts");
         args["segments"] = bevel_segments;
     }
     const bool have_selection = !selected_vertices(object).empty();
@@ -574,6 +574,20 @@ void Workspaces::mesh_tools(const Object& object, const Scene& scene, bool busy,
         if (selection_kind == 3 && (method == "extrude" || method == "inset")) args["faces"] = faces;
         if (method == "smooth" || method == "weld") args["vertices"] = vertices;
     }
+    if (method=="bevel") {
+        args.erase("method");
+        args["radius"]=amount;
+        args.erase("value");
+        if (!args.contains("edges")) {
+            ImGui::SetNextItemWidth(-1);
+            ImGui::SliderFloat("##bevel-angle",&bevel_angle,0,180,"Min angle %.1f deg");
+            args["angle"]=bevel_angle;
+        } else ImGui::TextDisabled("Selected edges only");
+        ImGui::Checkbox("Clamp radius",&bevel_clamp);
+        ImGui::Checkbox("Smooth bevel",&bevel_smooth);
+        args["clamp"]=bevel_clamp;
+        args["smooth"]=bevel_smooth;
+    }
     const bool wrong_mode = (tool.mode == 4 && !selection_kind) ||
         (tool.mode != 0 && tool.mode != 4 && selection_kind != tool.mode);
     if (wrong_mode || (tool.mode && !have_selection)) ImGui::TextDisabled("Select %s in the viewport",
@@ -582,7 +596,7 @@ void Workspaces::mesh_tools(const Object& object, const Scene& scene, bool busy,
                          (tool.property == Parameter::operand && !operand) || (signed_size && std::abs(amount) < .00001f));
     if (cyui::primaryButton("Apply", {-1, 30})) {
         if (method == "delete_faces") delete_selection(object, start);
-        else start("mesh.blender_edit", std::move(args), tool.name);
+        else start(method=="bevel" ? "mesh.bevel" : "mesh.blender_edit", std::move(args), tool.name);
     }
     ImGui::EndDisabled();
     ImGui::Separator();

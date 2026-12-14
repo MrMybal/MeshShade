@@ -3,9 +3,33 @@
 
 #include <cymcp/core.hpp>
 #include <filesystem>
+#include <functional>
 
 namespace meshshade {
 inline constexpr std::size_t max_scene_bytes = 1024ull * 1024 * 1024;
+
+using CyveylRender = std::function<cymcp::Json(cymcp::Json, const cymcp::Json&,
+                                             const std::function<cymcp::Json()>&, const cymcp::CallContext&)>;
+#ifdef MESHSHADE_HAS_CYVEYL
+CyveylRender make_cyveyl_render(const std::filesystem::path& executable);
+#endif
+
+// The optional path tracer is a sibling of the editor and CLI.
+inline std::filesystem::path cyveyl_worker(const std::filesystem::path& resources) {
+#ifdef MESHSHADE_HAS_CYVEYL
+    if (!resources.empty()) {
+        auto executable = resources.parent_path() / "meshshade-cyveyl";
+#ifdef _WIN32
+        executable += ".exe";
+#endif
+        if (std::filesystem::is_regular_file(executable) && std::filesystem::is_directory(resources / "cyveyl"))
+            return executable;
+    }
+#else
+    (void)resources;
+#endif
+    return {};
+}
 
 std::filesystem::path path_of(const cymcp::Json& value);
 cymcp::Json read_json(const std::filesystem::path& path, std::size_t limit);

@@ -45,6 +45,7 @@ struct BakeOptions {
     bool normal = true, ao = true, curvature = true, thickness = true, height = true, position = false, worldNormal = false;
     int id = -1;  // color ID map: -1 none, 0 mesh parts, 1 materials of the model, 2 UV islands (of the detail model)
     bool matchByName = false;
+    bool strictUV = false; // MeshShade projection: reject overlapping UV interiors and collapsed faces.
     int padding = 16;  // texels painted past the UV islands (dilation)
 };
 

@@ -96,6 +96,8 @@ cymcp::Json describe_paint_stack(const PaintStack& stack, bool document = false)
 std::shared_ptr<const PaintStack> read_paint_stack(const cymcp::Json& data);
 PaintBlend paint_blend(std::string_view blend);
 void compose_paint(Material& material);
+// Flatten a Shaderixel parent into the same PBR tile used by scene export.
+TextureSet flatten_coating(const Material& material, const cymcp::Cancellation& cancellation, float strength);
 cymcp::Json export_pbr(const Material& material, const std::filesystem::path& folder, const std::string& prefix,
                        const cymcp::Cancellation& cancellation);
 

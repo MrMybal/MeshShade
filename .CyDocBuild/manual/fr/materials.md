@@ -5,7 +5,7 @@ description: Utiliser les couches PBR, les caches physiques et les modes de rend
 section: Manuel MeshShade
 parent: overview
 order: 5
-sourceRevision: 4
+sourceRevision: 6
 ---
 
 # Peindre, simuler et rendre
@@ -53,4 +53,31 @@ Configurer les collisions, corps rigides ou mous, tissus ou particules dans **Ph
 
 Utiliser **Path** pour la prévisualisation progressive. MeshShade utilise les ray queries sur les appareils Vulkan compatibles et propose un moteur BVH Vulkan sur les autres appareils pris en charge. Régler les lumières dans **Edit → Scene lighting**. **Render** exporte un PNG depuis la caméra courante. Les réglages vont jusqu’à 4096 × 4096 pixels et 64 échantillons, avec débruitage GPU pour le path tracing.
 
-Chaque maillage accepte jusqu’à un million de triangles. Le rendu par lancer de rayons cumule les objets visibles et leurs répétitions. La capacité dépend des limites des tampons Vulkan et de la mémoire disponible. Le résultat de `render.image` indique le nombre de triangles (`triangles`) et la capacité théorique du moteur choisi (`path_capacity`). Le JSON d’un projet ou d’une requête de traitement peut atteindre 1 Gio.
+Les maillages peuvent dépasser un million de triangles par objet. Le rendu cumule les objets visibles et leurs répétitions. La capacité dépend des tampons Vulkan, de la mémoire disponible et des indices sur 32 bits. Le JSON d’un projet ou d’une requête de traitement peut atteindre 1 Gio. Les opérations procédurales vérifient aussi leur consommation mémoire avant de multiplier la géométrie. Pour le moteur natif, consulter `triangles` et `path_capacity` dans le résultat de `render.image`.
+
+## Relief par parallaxe {#parallax}
+
+Dans **Material → Height / POM**, charger un PNG de hauteur linéaire. Le rouge code la hauteur, du noir au fond jusqu’au blanc en surface. L’import d’un jeu Shaderixel reconnaît `_Height.png`. On peut aussi passer `maps.height` à `material.shaderixel_textures`. Chaque emplacement garde sa propre carte et ses réglages.
+
+Activer **Enable parallax**, puis régler **UV depth** et les nombres minimal et maximal de pas. Commencer à 0,02 avec 8 à 32 pas et vérifier le résultat de biais. L’angle de vue fait varier le nombre de pas entre ces bornes. Le POM décale les UV des cartes de surface sans modifier le contour du maillage, les ombres géométriques ou les collisions. Il faut des UV et un détail de surface visible, par exemple une normale ou un motif.
+
+Avec le SDK, utiliser `c.parallax(obj, .02, slot=1, height="Grille_Height.png", min_steps=8, max_steps=32)`. La commande `material.parallax` accepte une profondeur de 0 à 0,25 en unités UV et de 1 à 128 pas. Une profondeur nulle désactive le relief en gardant la carte. `paint.export` inclut la hauteur si elle est liée.
+
+## Cyveyl {#cyveyl}
+
+Sur une version compilée avec Cyveyl et un GPU compatible avec les requêtes de rayons Vulkan, choisir **Cyveyl** à côté de **Material** et **Path** dans la vue 3D. Le rendu ReSTIR s’affiche directement dans le viewport. Pendant les déplacements, le rendu raster maintient l’interaction. À cadrage stable, l’aperçu passe d’une à huit images accumulées, avec débruitage et deux rebonds. Le grand côté est limité à 1 536 pixels dans cette vue. La barre d’état indique la progression. Le choix reste enregistré dans le projet avec `view.set` et `cyveyl_preview=true`.
+
+Les deux modes Cyveyl évaluent le POM et les masques de calques Shaderixel. Les revêtements SXL Patina sont convertis en tuiles PBR au chargement. La répartition exacte de l’usure par sommet peut différer. Les décalques projetés et les mesh decals utilisent leur masque alpha. Une opacité intermédiaire produit une trame de couverture stable dans la texture.
+
+Pour exporter un PNG, choisir **Render → Renderer → Cyveyl ReSTIR**. Commencer par 8 à 16 images, 2 rebonds et le débruitage SVGF. **Cyveyl offline** accumule des échantillons sans débruitage. Commencer par 32 échantillons et 4 rebonds.
+
+Dans `render.image`, indiquer `mode="cyveyl_rt"` ou `mode="cyveyl_pt"`, `samples` de 1 à 64 et `bounces` de 1 à 8. Le premier appel charge les ressources. Garder la même session pour réutiliser la scène GPU entre deux cadrages. Après 30 secondes sans rendu, le processus se ferme. Vérifier `scene_reused`, `backend`, `decals`, `host_materials` et `timing_ms`.
+
+## Transfert du high poly vers le low poly {#bake-detail}
+
+1. Aligner les deux objets en mètres. Préparer des UV sans chevauchement dans la tuile 0–1 du matériau cible. La source détaillée peut être masquée et sans UV. Désactiver les répétitions. Les modificateurs et les transformations sont pris en compte.
+2. Sélectionner le low poly et son emplacement de matériau. Dans **Material → Bake high to low**, choisir le high poly et un dossier vide. Régler **Front** et **Back** en mètres depuis la surface cible. Le rayon part devant la surface et traverse celle-ci vers l’arrière, le long de la normale.
+3. Choisir DirectX pour Unreal ou décocher cette option pour OpenGL. **Apply normal, height and masks to low poly** affecte la normale, la hauteur et les masques à l’emplacement sélectionné. Conserver les PNG avec le projet. Masquer le high poly pour inspecter le résultat.
+4. Contrôler `misses` par rapport à `texels`. Les rayons manqués gardent les informations du low poly. Ajuster les distances et vérifier les normales. Si tous les rayons manquent, aucun fichier n’est publié.
+
+Les six cartes PNG 8 bits comprennent la normale tangente, la courbure (0,5 sur un plan), l’occlusion ambiante, la hauteur relative (0,5 sur la surface), l’épaisseur et `mesh_maps` (R occlusion, G convexité, B concavité, A épaisseur). Activer le POM sur le low poly pour utiliser la hauteur dans le viewport. Le transfert conserve la silhouette et la topologie du low poly.

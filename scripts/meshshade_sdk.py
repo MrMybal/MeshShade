@@ -156,6 +156,43 @@ class Client:
             raise ValueError("No matching polygons")
         return self.invoke("material.assign", id=obj, slot=slot, faces=list(faces))
 
+    def socket(self, obj, name, kind, position, normal, up=(0, 0, 1), polarity="neutral"):
+        """Create a local, named module connection. Supply an up vector off the normal axis."""
+        return self.invoke("socket.set", id=obj, name=name, type=kind, position=position,
+                           normal=normal, up=up, polarity=polarity)
+
+    def sockets(self, obj):
+        return self.invoke("socket.list", id=obj)["sockets"]
+
+    def snap(self, obj, socket, target, target_socket, *, turn=0, gap=0):
+        """Align once, face to face, with optional roll (degrees) and separation (metres)."""
+        return self.invoke("socket.snap", id=obj, socket=socket, target=target,
+                           target_socket=target_socket, turn=turn, gap=gap)
+
+    def bevel(self, obj, radius, *, segments=4, angle=30, edges=None, **options):
+        """Native bevel in metres. Choose explicit vertex pairs or a dihedral threshold."""
+        if edges is not None:
+            options["edges"] = list(edges)
+        else:
+            options["angle"] = angle
+        return self.invoke("mesh.bevel", id=obj, radius=radius, segments=segments, **options)
+
+    def parallax(self, obj, depth, *, slot=0, min_steps=8, max_steps=32, height=None):
+        """Set per-slot POM in UV units. Zero depth immediately disables it."""
+        maps = {} if height is None else {"height": str(Path(height).absolute())}
+        return self.invoke("material.parallax", id=obj, slot=slot, depth=depth,
+                           min_steps=min_steps, max_steps=max_steps, **maps)
+
+    def bake_high_to_low(self, high, low, directory, *, resolution=1024, rays=16, attach=False, **options):
+        """Project evaluated high detail onto the low UVs. front and back are in metres.
+
+        Use a new or empty folder. Normal maps default to DirectX. Pass
+        directx_normal=False for OpenGL. Check result["misses"] before shipping.
+        """
+        return self.invoke("material.bake_high_to_low", high=high, low=low,
+                           directory=str(Path(directory).resolve()), resolution=resolution,
+                           rays=rays, attach=attach, **options)
+
     def coating(self, obj, *, slot=0, **values):
         return self.invoke("material.coating", id=obj, slot=slot, parameters=values)
 

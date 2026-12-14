@@ -20,9 +20,16 @@ struct Vertex {
     float wear{}; // Derived convexity, independent of the sculpt mask.
 };
 
-// Shared guardrails for untrusted inputs and generated geometry, independent of GPU limits.
-inline constexpr std::size_t mesh_vertex_limit = 3'000'000;
-inline constexpr std::size_t mesh_index_limit = 3'000'000;
+// 32-bit indexed draws. UINT32_MAX is reserved as an invalid vertex ID.
+inline constexpr std::size_t mesh_vertex_limit = UINT32_MAX;
+inline constexpr std::size_t mesh_index_limit = UINT32_MAX;
+
+// Bound expansion of short procedural commands before allocating their output.
+inline constexpr std::size_t generation_bytes = 1ull << 30;
+constexpr bool fits_generation(std::size_t vertices, std::size_t indices) {
+    return vertices <= mesh_vertex_limit && indices <= mesh_index_limit &&
+        vertices * sizeof(Vertex) + indices * sizeof(std::uint32_t) <= generation_bytes;
+}
 
 struct Mesh {
     std::vector<Vertex> vertices;
@@ -30,6 +37,7 @@ struct Mesh {
     std::vector<std::uint8_t> face_sizes;
     // One slot per polygon. An empty table means slot zero everywhere.
     std::vector<std::uint32_t> face_materials;
+    bool custom_normals{};
 
     std::size_t face_count() const { return face_sizes.empty() ? indices.size() / 3 : face_sizes.size(); }
     std::uint32_t slot(std::size_t face) const { return face_materials.empty() ? 0 : face_materials.at(face); }
@@ -54,9 +62,17 @@ struct Primitive {
 
 Mesh make_primitive(Primitive primitive);
 Mesh make_sweep(std::span<const glm::vec3> path, std::vector<std::vector<glm::vec2>> sections,
-                glm::vec3 up, bool caps, bool smooth, float twist);
+                glm::vec3 up, bool caps, bool smooth, float twist, float smooth_angle = 180.f);
 Mesh make_frame(glm::vec3 dimensions, float thickness, float chamfer);
 Mesh make_cable(float length, float sag, float radius, unsigned segments, unsigned sides);
+struct BevelResult {
+    Mesh mesh;
+    std::size_t edges{};
+    double radius{};
+};
+BevelResult bevel_mesh(const Mesh& mesh, glm::vec3 scale, double radius, unsigned segments, double angle,
+                        std::span<const std::array<std::uint32_t,2>> selection, bool clamp, bool smooth,
+                        std::optional<std::uint32_t> slot);
 void calculate_normals(Mesh& mesh);
 Mesh edge_wear_mesh(const Mesh& mesh, bool support_edges);
 bool sculpt_inflate(Mesh& mesh, glm::vec3 center, float radius, float amount);

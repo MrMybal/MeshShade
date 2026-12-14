@@ -5,7 +5,7 @@ description: Install MeshShade on Windows or Linux, update it and keep your proj
 section: MeshShade manual
 parent: overview
 order: 2
-revision: 3
+revision: 4
 ---
 
 # Install and update
@@ -18,7 +18,7 @@ Blender-dependent tools launch a separate Blender process. Install Blender separ
 
 ## Linux x64 {#linux}
 
-Use the `.run` for a user installation or install the downloaded `.deb` with `sudo apt install ./MeshShade-0.12.1-linux-x64.deb`. The build targets Ubuntu 24.04-compatible distributions with Vulkan 1.1, the X11 or Wayland runtime libraries and Python 3.12 for the bundled STEP and IFC libraries. Keep the format you installed when updating.
+Use the `.run` for a user installation or install the downloaded `.deb` with `sudo apt install ./MeshShade-0.13.0-linux-x64.deb`. The build targets Ubuntu 24.04-compatible distributions with Vulkan 1.1, the X11 or Wayland runtime libraries and Python 3.12 for the bundled STEP and IFC libraries. Keep the format you installed when updating.
 
 ## Portable copies {#portable}
 
@@ -36,4 +36,4 @@ Installed preferences and the MCP profile remain in `%LOCALAPPDATA%\MeshShade` o
 
 ### Move from the signed Windows 0.10.1 installation {#migration}
 
-Save your work and back up your projects and `%LOCALAPPDATA%\MeshShade`. Close MeshShade, uninstall 0.10.1 with CyInstaller's **Keep** option for configuration and data, then run the 0.12.1 offline setup. With the old installation's CLI, use `_cyinstall\cyinstall.exe uninstall --app mrmybal.meshshade` without `--clean`. The signed receipt rejects GitHub mode through an ordinary update. If you used the old unmanaged portable build, extract 0.12.1 to a new folder and copy your saved projects to `Projects` and your existing `editor.json` to `UserData/config` if you want to carry over its preferences.
+Save your work and back up your projects and `%LOCALAPPDATA%\MeshShade`. Close MeshShade, uninstall 0.10.1 with CyInstaller's **Keep** option for configuration and data, then run the 0.13.0 offline setup. With the old installation's CLI, use `_cyinstall\cyinstall.exe uninstall --app mrmybal.meshshade` without `--clean`. The signed receipt rejects GitHub mode through an ordinary update. If you used the old unmanaged portable build, extract 0.13.0 to a new folder and copy your saved projects to `Projects` and your existing `editor.json` to `UserData/config` if you want to carry over its preferences.

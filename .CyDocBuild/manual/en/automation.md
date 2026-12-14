@@ -5,7 +5,7 @@ description: Automate mesh creation and connect tooling to a document.
 section: MeshShade manual
 parent: overview
 order: 6
-revision: 4
+revision: 6
 ---
 
 # CLI, SDK and MCP
@@ -31,6 +31,17 @@ with Client("meshshade-cli.exe") as app:
 ```
 
 The live Python SDK uses `Client(port=8765, token=...)`. The `/v1` endpoint requires `MESHSHADE_TOKEN`, a bearer credential with at least 32 characters.
+
+For `mesh.create` and `mesh.create_file`, use either `normals` per vertex or `corner_normals` in polygon order (3 vectors per triangle, 4 per quad). Supply nonzero vectors. Different corner normals split vertices without moving the surface. `mesh.read` returns vertex normals, after modifiers with `evaluated=True`. On profiles, `smooth_angle` sets the crease threshold between side faces in degrees. Caps stay flat.
+
+The Python client exposes `material.bake_high_to_low`. Pass two object IDs, an empty destination and distances in metres. Map attachment is optional and disabled by default in the SDK.
+
+```python
+result = c.bake_high_to_low(high, low, "bakes/door", slot=0, resolution=2048,
+                            front=0.03, back=0.02, rays=24, padding=16,
+                            directx_normal=True, attach=True)
+print(result["misses"], result["texels"], result["maps"])
+```
 
 Pass `materials` and `face_materials` to `mesh.create` to assign a zero-based slot to each polygon. The SDK sends large mesh requests through a temporary local file using `mesh.create_file`. The client and MeshShade must be able to read the same path. Existing scripts use slot 0. The following example assigns the first eight polygons of a frame to another material.
 
@@ -67,6 +78,33 @@ with Client("meshshade-cli.exe") as c:
 In **+ → Decals**, set the full size, choose **Project onto surface** or **Place mesh decal**, select an RGBA PNG or **MeshShade.Decal.1** JSON preset and click a surface. Escape cancels placement. To use an existing single-material UV object, choose **Material → Use UV mesh as decal**. Adjust pose under **Object**, opacity, order and projection under **Material**. Projections are world-space boxes clipped to their receiver. Use **Freeze to mesh decal** to keep the current cut when moving or removing the receiver.
 
 **Export decals for Unreal + GLB** requires Blender and an empty folder. GLB carries the markings as transparent UV meshes. In Unreal Editor, open the level containing the receiver alone, enable Python and Editor Scripting Utilities, then run the packaged `unreal_decals.py`. Check the projected surfaces before saving the level. This manual import runs independently of MeshShade Live.
+
+## Bevels and module sockets {#modules}
+
+In **Model → Tools → Mesh tools → Bevel**, select edges or set the minimum angle between face normals. The radius is in metres after scaling. Use 1 segment for a chamfer or up to 32 to round the edge. **Clamp radius** reduces the radius to fit nearby faces. **Smooth bevel** smooths the rounded strips. Large flat faces retain their UVs.
+
+```python
+from meshshade_sdk import Client
+
+with Client("meshshade-cli.exe") as c:
+    a, b = [c.invoke("mesh.frame", dimensions=[1.5, .15, 2],
+                     thickness=.13, chamfer=.1)["id"] for _ in range(2)]
+    for obj in (a, b):
+        result = c.bevel(obj, .018, segments=6, angle=30)
+        print(result["beveled_edges"], result["radius"], result["clamped"])
+        c.socket(obj, "R", "PERSONNEL", [.75, 0, 0], [1, 0, 0], polarity="plug")
+        c.socket(obj, "L", "PERSONNEL", [-.75, 0, 0], [-1, 0, 0], polarity="socket")
+    c.snap(b, "L", a, "R", turn=0, gap=0)
+    print(c.sockets(b))
+    c.invoke("view.set", cyveyl_preview=True)
+    c.invoke("scene.save", path="Modules.meshshade")
+```
+
+`mesh.bevel` also accepts pairs of base mesh vertex indices. For example, use `c.bevel(obj, .005, edges=[(0, 1)], slot=1)` if a second material exists. Choose either `edges` or `angle`. Native bevels target convex edges on closed solids, including three-way corners and regular rims around openings. If a cut would cross another surface, reduce the radius or change the selection. For complex re-entrant edges use `mesh.blender_edit` with `method="bevel"`.
+
+In **Object → Module sockets**, give the socket a name unique to the object, a type, a local position in metres, an outward normal and a non-parallel up vector. Click **Add socket**. To align the active module, pick a saved socket and a compatible target, then click **Snap module**. Types must match. A `plug` mates with a `socket` and `neutral` accepts either. The normals face each other. Use `turn` for roll around the target normal in degrees and `gap` for separation in metres.
+
+The commands `socket.set`, `socket.list`, `socket.remove` and `socket.snap` use the same frame. Sockets are saved in the project. Snapping moves the base object once, without a persistent constraint or collision detection.
 
 ## Local MCP {#mcp}
 

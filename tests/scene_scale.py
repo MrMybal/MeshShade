@@ -100,7 +100,9 @@ def profiles_and_paint(client, folder):
     cable = client.invoke("mesh.cable", length=4, radius=.02, sag=.5, segments=32, sides=16)
     assert cable["triangles"] == 1056
     rejected(client, "mesh.cable", length=1, radius=.2, sag=2)
-    rejected(client, "mesh.cable", length=4, radius=.1, sides=1024, segments=1000)
+    big = client.invoke("mesh.cable", length=4, radius=.1, sides=1024, segments=1000)
+    assert big["triangles"] == 2_050_048
+    client.invoke("object.remove", id=big["id"])
     for obj in (frame, cable):
         data = client.invoke("mesh.read", id=obj["id"])
         assert len(data["uv"]) == len(data["positions"])

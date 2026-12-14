@@ -106,14 +106,14 @@
             }
         } else if (inspector_tab == 1) {
             if (mode == Mode::paint) paint_layer_properties(*object);
-            else object_properties(*object);
+            else object_properties(*object, scene);
         }
         else material_properties(*object, scene);
         ImGui::EndChild();
         ImGui::End();
     }
 
-    void object_properties(const Object& object) {
+    void object_properties(const Object& object, const Scene& scene) {
         const auto id = object.id;
         section_title("Placement");
         xyz_property("Position", inspector.position, -100000, 100000, [&](vec3 value) {
@@ -135,6 +135,7 @@
             });
         }
         ImGui::Spacing();
+        module_sockets(object,scene);
         if (ImGui::CollapsingHeader("Array copies")) {
             const auto update = [&] { invoke("mesh.array", {{"id", id}, {"count", inspector.count},
                                                             {"step", coordinates(inspector.step)}}); };
@@ -304,6 +305,7 @@
             }
             ImGui::EndCombo();
         }
+        parallax_controls(object);
         const bool has_coating = bool(inspector.active(object).coating);
         if (!has_coating || ImGui::CollapsingHeader("Manage slots and faces")) {
             ImGui::BeginDisabled(file_job.valid());
@@ -480,6 +482,11 @@
         if (cyui::ghostButton("Load PBR maps")) {
             material_target = id;
             next_file = FileAction::shaderixel_maps;
+        }
+        if (cyui::ghostButton("Bake high to low")) {
+            material_target = id;
+            bake_source = 0;
+            next_file = FileAction::bake_detail;
         }
         if (cyui::ghostButton("Bake mesh maps")) {
             material_target = id;

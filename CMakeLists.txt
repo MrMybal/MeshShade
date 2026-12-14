@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-set(MESHSHADE_VERSION "0.12.1" CACHE STRING "MeshShade release version")
+set(MESHSHADE_VERSION "0.13.0" CACHE STRING "MeshShade release version")
 project(MeshShade VERSION "${MESHSHADE_VERSION}" LANGUAGES C CXX)
 
 if(MSVC AND CMAKE_GENERATOR MATCHES "Ninja")
@@ -14,6 +14,7 @@ option(MESHSHADE_HTTP "Enable loopback automation for the desktop editor" ON)
 option(MESHSHADE_AI "Build the local design assistant" ${MESHSHADE_HTTP})
 option(MESHSHADE_APP_LOCAL_CRT "Install the redistributable MSVC runtime with the Windows binaries" OFF)
 set(MESHSHADE_SHADERIXEL_DIR "" CACHE PATH "Optional Shaderixel checkout (local Slang compiler)")
+set(MESHSHADE_CYVEYL_SOURCE_DIR "" CACHE PATH "Optional Cyveyl 2.4 source tree for the viewport and PNG exports")
 set(MESHSHADE_PYTHON_RUNTIME "" CACHE PATH "Optional embeddable Python runtime directory")
 set(MESHSHADE_PYTHON_PACKAGES "" CACHE PATH "Optional worker packages directory produced by pip --target")
 
@@ -43,7 +44,7 @@ set(CYMCP_BUILD_EXAMPLES OFF)
 set(CYMCP_BUILD_TESTS OFF)
 add_subdirectory("${cymcpsdk_SOURCE_DIR}" "${CMAKE_BINARY_DIR}/deps/cymcpsdk" EXCLUDE_FROM_ALL)
 
-add_library(meshshade_sdk STATIC src/animation.cpp src/bim.cpp src/geometry.cpp src/graph.cpp src/graph_operators.cpp src/modifiers.cpp
+add_library(meshshade_sdk STATIC src/animation.cpp src/bim.cpp src/bevel.cpp src/geometry.cpp src/graph.cpp src/graph_operators.cpp src/modifiers.cpp
     src/paint.cpp src/physics.cpp src/plugins.cpp src/retopology.cpp src/rig.cpp src/session.cpp src/shaderixel_bake.cpp src/surface.cpp
     src/textures.cpp src/sweep.cpp src/edge_wear.cpp src/workers.cpp)
 find_package(Threads REQUIRED)
@@ -77,6 +78,9 @@ set_target_properties(meshshade-cli PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE
 
 if(MESHSHADE_DESKTOP)
     include(cmake/Desktop.cmake)
+    if(MESHSHADE_CYVEYL_SOURCE_DIR)
+        include(cmake/Cyveyl.cmake)
+    endif()
 endif()
 
 if(MSVC)

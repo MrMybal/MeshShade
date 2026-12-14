@@ -18,8 +18,8 @@ namespace meshshade {
 namespace {
 
 constexpr std::array slots{0, 1, 2, 2, 3};
-constexpr std::array suffixes{"BaseColor", "Normal", "OcclusionRoughnessMetallic", "Emissive", "MeshMaps"};
-constexpr std::array texture_fields{"base_color", "normal", "orm", "emissive", "mesh_maps"};
+constexpr std::array suffixes{"BaseColor", "Normal", "OcclusionRoughnessMetallic", "Emissive", "MeshMaps", "Height"};
+constexpr std::array texture_fields{"base_color", "normal", "orm", "emissive", "mesh_maps", "height"};
 using cymcp::Error;
 using cymcp::Json;
 using glm::vec2;
@@ -493,6 +493,8 @@ vec3 repeat_sample(const TextureImage& image, vec2 st) {
                     glm::mix(texel(x0, y1), texel(x1, y1), f.x), f.y);
 }
 
+} // namespace
+
 // One UV tile for interchange formats which cannot execute the parent material.
 // Keep the full instance in the project and in the Unreal manifest.
 TextureSet flatten_coating(const Material& material, const cymcp::Cancellation& cancellation, float strength) {
@@ -543,8 +545,6 @@ TextureSet flatten_coating(const Material& material, const cymcp::Cancellation& 
     }
     return result;
 }
-
-} // namespace
 
 void compose_paint(Material& material) {
     if (!material.paint || std::ranges::none_of(std::views::iota(std::size_t{0}, slots.size()), [&](auto slot) {
@@ -619,6 +619,8 @@ Json export_pbr(const Material& material, const std::filesystem::path& folder, c
     const float strength = material.coating ? std::max(1.f, material.coating->values.back()) : 1.f;
     const auto baked = material.coating ? flatten_coating(material, cancellation, strength) : *material.textures;
     for (std::size_t layer = 0; layer < suffixes.size(); ++layer) {
+        const bool relief = layer == 5;
+        if (relief && !baked.files.contains("height")) continue;
         const auto file = folder / path_of(prefix + "_" + suffixes[layer] + ".png");
         auto temporary = file;
         temporary += "." + cymcp::random_token(16) + ".tmp";
@@ -627,7 +629,7 @@ Json export_pbr(const Material& material, const std::filesystem::path& folder, c
         };
         try {
             std::ofstream output(temporary, std::ios::binary | std::ios::trunc);
-            const auto& image = *baked.images[layer];
+            const auto& image = *baked.images[relief ? 8 : layer];
             const auto* pixels = image.rgba.data();
             const auto width = static_cast<int>(image.width), height = static_cast<int>(image.height);
             sizes[texture_fields[layer]] = {width, height};

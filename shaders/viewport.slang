@@ -78,19 +78,21 @@ float4 fragmentMain(Surface surface) : SV_Target {
     float opacity = view.extra.z > 0.0 ? view.extra.z - 1.0 : 1.0;
     float ao = 1.0;
     float3 emission = float3(0.0);
-    smartMaterial(int(view.extra.y), int(view.extra.x), surface.uv, surface.world - view.offsetAndMode.xyz,
+    float2 uv = parallaxUV(int(view.extra.y), int(view.extra.x), surface.uv, n, v,
+                           ddx(surface.world), ddy(surface.world), ddx(surface.uv), ddy(surface.uv));
+    smartMaterial(int(view.extra.y), int(view.extra.x), uv, surface.world - view.offsetAndMode.xyz,
                   n, base, roughness, metallic);
     if (view.extra.x >= 0.0) {
         int layer = int(view.extra.x);
-        float4 texel = mapSample4(surface.uv, layer);
+        float4 texel = mapSample4(uv, layer);
         if (view.extra.z > 0.0) opacity *= texel.a;
         base *= decodeSRGB(texel.rgb);
-        float3 orm = mapSample(surface.uv, layer + 2);
+        float3 orm = mapSample(uv, layer + 2);
         ao = orm.r;
         roughness *= orm.g;
         metallic *= orm.b;
-        emission = decodeSRGB(mapSample(surface.uv, layer + 3));
-        float3 normalTS = mapSample(surface.uv, layer + 1) * 2.0 - 1.0;
+        emission = decodeSRGB(mapSample(uv, layer + 3));
+        float3 normalTS = mapSample(uv, layer + 1) * 2.0 - 1.0;
         int offset = int(view.extra.y);
         float2 dx = ddx(surface.uv), dy = ddy(surface.uv);
         if (offset >= 0) {
@@ -103,7 +105,7 @@ float4 fragmentMain(Surface surface) : SV_Target {
                 for (int i = 0; i < 4; ++i) {
                     float3 c = base, t = normalTS, e = emission;
                     float a = ao, r = roughness, m = metallic;
-                    coatingMaterial(offset, layer, surface.wear, surface.uv + taps[i].x * dx + taps[i].y * dy, c, r, m, a, e, t);
+                    coatingMaterial(offset, layer, surface.wear, uv + taps[i].x * dx + taps[i].y * dy, c, r, m, a, e, t);
                     colorSum += c;
                     normalSum += t;
                     emissionSum += e;

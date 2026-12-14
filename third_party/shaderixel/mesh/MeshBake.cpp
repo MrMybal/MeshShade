@@ -308,7 +308,7 @@ struct Texel {
     float3 p, n;
 };
 
-std::vector<Texel> RasterUv(const Analyzed& A, int S, std::vector<u8>& filled) {
+std::vector<Texel> RasterUv(const Analyzed& A, int S, std::vector<u8>& filled, std::string* error) {
     const auto& V = A.m->vertices;
     const auto& I = A.m->indices;
     std::vector<Texel> texels;
@@ -317,7 +317,10 @@ std::vector<Texel> RasterUv(const Analyzed& A, int S, std::vector<u8>& filled) {
         float2 uv[3];
         for (int k = 0; k < 3; ++k) uv[k] = {V[I[t * 3 + k]].uv.x * S, V[I[t * 3 + k]].uv.y * S};
         const float area = (uv[1].x - uv[0].x) * (uv[2].y - uv[0].y) - (uv[1].y - uv[0].y) * (uv[2].x - uv[0].x);
-        if (std::fabs(area) < 1e-9f) continue;
+        if (std::fabs(area) < 1e-9f) {
+            if (error) { *error = "Unwrap the low poly first. A triangle has zero UV area"; return {}; }
+            continue;
+        }
         int x0 = std::max(0, (int)std::floor(std::min({uv[0].x, uv[1].x, uv[2].x}))), x1 = std::min(S - 1, (int)std::ceil(std::max({uv[0].x, uv[1].x, uv[2].x})));
         int y0 = std::max(0, (int)std::floor(std::min({uv[0].y, uv[1].y, uv[2].y}))), y1 = std::min(S - 1, (int)std::ceil(std::max({uv[0].y, uv[1].y, uv[2].y})));
         for (int y = y0; y <= y1; ++y)
@@ -326,10 +329,17 @@ std::vector<Texel> RasterUv(const Analyzed& A, int S, std::vector<u8>& filled) {
                 float w0 = ((uv[1].x - px) * (uv[2].y - py) - (uv[1].y - py) * (uv[2].x - px)) / area;
                 float w1 = ((uv[2].x - px) * (uv[0].y - py) - (uv[2].y - py) * (uv[0].x - px)) / area;
                 float w2 = 1 - w0 - w1;
-                const float eps = -0.02f;  // a little past the edges
+                const float eps = error ? -1e-6f : -0.02f;
                 if (w0 < eps || w1 < eps || w2 < eps) continue;
                 const size_t idx = (size_t)y * S + x;
-                if (filled[idx]) continue;
+                const bool interior = std::min({w0, w1, w2}) > 1e-5f;
+                if (filled[idx]) {
+                    if (error && interior && filled[idx] == 2) {
+                        *error = "Overlapping UV islands on low poly. Use a unique unwrap for this material";
+                        return {};
+                    }
+                    continue;
+                }
                 w0 = std::max(w0, 0.0f), w1 = std::max(w1, 0.0f), w2 = std::max(w2, 0.0f);
                 const float sum = w0 + w1 + w2;
                 w0 /= sum, w1 /= sum, w2 /= sum;
@@ -340,9 +350,10 @@ std::vector<Texel> RasterUv(const Analyzed& A, int S, std::vector<u8>& filled) {
                 tx.p = V[I[t * 3]].pos * w0 + V[I[t * 3 + 1]].pos * w1 + V[I[t * 3 + 2]].pos * w2;
                 tx.n = A.Normal((u32)t, w0, w1, w2);
                 texels.push_back(tx);
-                filled[idx] = 1;
+                filled[idx] = error && interior ? 2 : 1;
             }
     }
+    if (error) for (auto& f : filled) f = f != 0;
     return texels;
 }
 
@@ -543,7 +554,8 @@ BakeResult BakeMeshes(const MeshData& low, const MeshData* high, const BakeOptio
     if (high) H.Build(*high, o.sharpAngle, o.edgeWidth);
     const Analyzed& D = high ? H : L;  // the detail
     std::vector<u8> filled;
-    std::vector<Texel> texels = RasterUv(L, S, filled);
+    std::vector<Texel> texels = RasterUv(L, S, filled, o.strictUV ? &out.error : nullptr);
+    if (!out.error.empty()) return out;
     if (texels.empty()) { out.error = "pas de coordonnées UV"; return out; }
     out.texels = texels.size();
     if (progress) progress->store(0.02f);

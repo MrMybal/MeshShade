@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.13.0] - 2026-12-14
+<!-- cyinstaller: severity=recommended -->
+
+- Cyveyl 2.4 rejoint le viewport avec un aperçu ReSTIR progressif, les décalques projetés, les mesh decals et les matériaux Shaderixel. Le rendu hors ligne est aussi disponible. Cyveyl requiert un GPU compatible avec les requêtes de rayons Vulkan.
+- La limite d’un million de triangles par objet est levée. La capacité dépend de la mémoire, des tampons Vulkan et des indices sur 32 bits.
+- Le transfert high poly vers low poly produit six cartes, dont la normale tangente, la courbure, l’occlusion ambiante et la hauteur. Le relief POM se règle par emplacement de matériau.
+- Le bevel natif arrondit les arêtes convexes d’un volume fermé par sélection ou seuil d’angle. Il prend en charge les raccords sphériques et les cadres creux. Les profils et les maillages importés peuvent conserver leurs normales personnalisées.
+- Les prises modulaires typées alignent les pièces selon leur polarité, leur orientation et le jeu demandé. Les commandes de modélisation, de transfert et d’assemblage sont accessibles dans le SDK Python et par MCP.
+
 ## [0.12.1] - 2026-12-13
 <!-- cyinstaller: severity=recommended -->
 

@@ -5,7 +5,7 @@
     const Json route_schema{{"type","array"},{"minItems",2},{"maxItems",100001},{"items",vec_schema()}};
     for (const std::string kind : {"extrude_profile", "sweep", "loft", "tube"}) {
         Json fields{{"name",profile_name},{"position",vec_schema()},{"caps",{{"type","boolean"}}},
-                    {"smooth",{{"type","boolean"}}},{"twist",numeric(-36000,36000)}};
+                    {"smooth",{{"type","boolean"}}},{"smooth_angle",numeric(0,180)},{"twist",numeric(-36000,36000)}};
         std::vector<std::string> must;
         std::string help;
         if (kind=="extrude_profile") {
@@ -48,7 +48,7 @@
                 for (auto& ring:params.at("sections")) outline(ring);
             } else if (kind=="tube") {
                 auto sides=params.value("sides",24u);
-                if (2ull*sides*(path.size()-1)>mesh_index_limit/3)
+                if (!fits_generation(2ull*sides*(path.size()+1),6ull*sides*path.size()))
                     throw Error("MeshLimit","Reduce path points or tube sides");
                 const float r=params.at("radius").get<float>(), end=params.value("end_radius",r);
                 for (std::size_t i=0;i<(end==r?1:path.size());++i) {
@@ -62,7 +62,8 @@
             } else outline(params.at("profile"));
             try {
                 auto mesh=make_sweep(path,std::move(rings),vector(params.value("up",array(vec3(0,1,0)))),
-                    params.value("caps",true),params.value("smooth",kind=="tube"),params.value("twist",0.f));
+                    params.value("caps",true),params.value("smooth",kind=="tube" || params.contains("smooth_angle")),
+                    params.value("twist",0.f),params.value("smooth_angle",180.f));
                 return add_profile(next,params,kind,std::move(mesh));
             } catch (const std::invalid_argument& e) { throw Error("InvalidProfile",e.what()); }
         });

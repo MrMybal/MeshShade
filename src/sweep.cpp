@@ -76,11 +76,11 @@ void cap(Mesh& mesh, const Ring& p, std::uint32_t start, bool bottom) {
 } // namespace
 
 Mesh make_sweep(std::span<const vec3> path, std::vector<Ring> sections, vec3 up, bool caps,
-                bool smooth, float twist) {
+                bool smooth, float twist, float smooth_angle) {
     if (path.size()<2 || (sections.size()!=1 && sections.size()!=path.size()))
         throw std::invalid_argument("Supply a single profile or one per path point");
     const auto n=static_cast<std::uint32_t>(sections[0].size());
-    if (n<3 || n>1024 || 2ull*(path.size()-1)*n+(caps?2*(n-2):0)>mesh_index_limit/3)
+    if (n<3 || n>1024 || !fits_generation(2ull*n*(path.size()+1), 6ull*n*path.size()))
         throw std::invalid_argument("Reduce the number of path points or profile corners");
     bool clockwise=false;
     for (auto& ring:sections) {
@@ -134,10 +134,12 @@ Mesh make_sweep(std::span<const vec3> path, std::vector<Ring> sections, vec3 up,
             throw std::invalid_argument("Degenerate sweep. Reduce the radius or refine the path");
     }
     calculate_normals(mesh);
+    mesh.custom_normals=smooth;
+    const float threshold=std::cos(glm::radians(smooth_angle));
     if (smooth) for (std::size_t i=0;i<path.size();++i) for (unsigned j=0;j<n;++j) {
         auto& a=mesh.vertices[i*2*n+2*j].normal;
         auto& b=mesh.vertices[i*2*n+(2*j+2*n-1)%(2*n)].normal;
-        a=b=unit(a+b);
+        if (glm::dot(a,b)>=threshold-1.e-6f && glm::dot(a+b,a+b)>1.e-12f) a=b=unit(a+b);
     }
     return mesh;
 }

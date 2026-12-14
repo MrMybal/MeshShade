@@ -5,6 +5,10 @@
 #include <algorithm>
 #include <cstdlib>
 #include <fstream>
+#ifdef MESHSHADE_HAS_CYVEYL
+#include <condition_variable>
+#include <thread>
+#endif
 
 namespace meshshade {
 using cymcp::Error;
@@ -110,6 +114,83 @@ Json run_worker(const std::filesystem::path& resources, const std::filesystem::p
     if (!blender.empty()) options.arguments.push_back("--");
     return run_request(std::move(options), request, context);
 }
+
+#ifdef MESHSHADE_HAS_CYVEYL
+// One serialized renderer per MeshShade session. Keep GPU pipelines warm during a
+// sequence of exports, but return the device and its VRAM after a short pause.
+CyveylRender make_cyveyl_render(const std::filesystem::path& executable) {
+    struct Worker {
+        std::timed_mutex mutex;
+        std::condition_variable_any wake;
+        std::unique_ptr<cymcp::Process> process;
+        cymcp::Clock::time_point expires{};
+        Json scene_key;
+        std::jthread idle;
+
+        void keep_warm() {
+            expires = cymcp::Clock::now() + std::chrono::seconds(30);
+            if (!idle.joinable()) idle = std::jthread([this](std::stop_token stop) {
+                std::unique_lock lock(mutex);
+                while (!stop.stop_requested()) {
+                    wake.wait(lock, stop, [&] { return process != nullptr; });
+                    if (stop.stop_requested()) break;
+                    const auto until = expires;
+                    wake.wait_until(lock, stop, until, [&] { return until != expires || !process; });
+                    if (process && cymcp::Clock::now() >= expires) process.reset();
+                }
+            });
+            wake.notify_one();
+        }
+    };
+    auto worker = std::make_shared<Worker>();
+    return [executable, worker](Json options, const Json& key, const std::function<Json()>& describe,
+                                const cymcp::CallContext& context) {
+        auto cancel = context.cancellation.child();
+        cancel.deadline = std::min(cancel.deadline, cymcp::Clock::now() + std::chrono::minutes(4));
+        std::unique_lock lock(worker->mutex, std::defer_lock);
+        while (!lock.try_lock_for(std::chrono::milliseconds(25))) cancel.check();
+        cancel.check();
+        std::unique_ptr<cymcp::PrivateFile> input;
+        auto& process = worker->process;
+        try {
+            if (!process || !process->running()) {
+                worker->scene_key = nullptr;
+                cymcp::ProcessOptions start;
+                start.executable = executable;
+                start.arguments = {"--render-stream"};
+                start.max_line_bytes = 1024 * 1024;
+                process = std::make_unique<cymcp::Process>(start);
+            }
+            if (key.is_null() || key != worker->scene_key) {
+                const auto data = describe().dump();
+                if (data.size() > max_scene_bytes) throw Error("WorkerLimit", "Render request is too large");
+                input = std::make_unique<cymcp::PrivateFile>("scene.json", data);
+                options["document"] = cymcp::path_utf8(input->path());
+            }
+            process->write(options.dump() + "\n", cancel);
+            cymcp::ProcessLine line;
+            std::string diagnostic;
+            constexpr std::string_view prefix = "MeshShadeResult ";
+            while (process->next(line, cancel)) {
+                if (!line.stderr_stream && line.text.starts_with(prefix)) {
+                    const auto reply = cymcp::parse_json(line.text.substr(prefix.size()));
+                    if (reply.contains("error")) throw Error("WorkerError", reply.at("error").get<std::string>());
+                    worker->scene_key = key;
+                    worker->keep_warm();
+                    return reply.at("result");
+                }
+                if (!line.text.empty()) diagnostic = line.text.substr(0, 512);
+            }
+            throw Error("WorkerFailed", "Cyveyl exited before producing a result. " +
+                        cymcp::redact_error_message(diagnostic));
+        } catch (...) {
+            // Never consume a late reply from a cancelled request on the next export.
+            process.reset();
+            throw;
+        }
+    };
+}
+#endif
 
 Json run_render_job(const std::filesystem::path& executable, const Json& request,
                     const cymcp::CallContext& context) {

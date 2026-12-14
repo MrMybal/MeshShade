@@ -339,6 +339,7 @@ Mesh make_cable(float length, float sag, float radius, unsigned segments, unsign
 }
 
 void calculate_normals(Mesh& mesh) {
+    mesh.custom_normals = false;
     for (auto& vertex : mesh.vertices) vertex.normal = vec3{};
     for (std::size_t i = 0; i < mesh.indices.size(); i += 3) {
         auto& a = mesh.vertices[mesh.indices[i]];
@@ -675,7 +676,8 @@ Mesh extract_sculpt_mask(const Mesh& mesh, float threshold, float thickness) {
 }
 
 Mesh subdivide(const Mesh& mesh) {
-    if (mesh.indices.size() > mesh_index_limit / 4) throw std::length_error("Subdivision exceeds the triangle limit");
+    if (!fits_generation(mesh.vertices.size() + mesh.indices.size(), mesh.indices.size() * 4))
+        throw std::length_error("Subdivision exceeds the procedural memory budget");
     Mesh out{mesh.vertices, {}, {}};
     out.indices.reserve(mesh.indices.size() * 4);
     if (!mesh.face_materials.empty()) {

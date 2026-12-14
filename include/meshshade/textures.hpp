@@ -3,6 +3,7 @@
 
 #include <cymcp/core.hpp>
 #include <array>
+#include <glm/vec3.hpp>
 #include <cstdint>
 
 namespace meshshade {
@@ -14,9 +15,9 @@ struct TextureImage {
 };
 
 struct TextureSet {
-    static constexpr std::uint32_t layers = 8;
+    static constexpr std::uint32_t layers = 9;
     static constexpr std::array names{"base_color", "normal", "orm", "emissive", "mesh_maps",
-                                      "Patina", "Deposit", "DetailNormal"};
+                                      "Patina", "Deposit", "DetailNormal", "height"};
     cymcp::Json files;
     bool directx_normal{};
     std::array<std::shared_ptr<const TextureImage>, layers> images;
@@ -25,6 +26,9 @@ struct TextureSet {
 std::shared_ptr<const TextureSet> load_textures(const cymcp::Json& maps);
 cymcp::Json shaderixel_files(const std::filesystem::path& directory, const std::string& prefix,
                              bool directx);
+cymcp::Json bake_high_to_low(const Mesh& low, const Mesh& high, glm::vec3 offset,
+                             const std::filesystem::path& directory, const cymcp::Json& params,
+                             const cymcp::Cancellation& cancellation);
 void bake_shaderixel_maps(const Mesh& mesh, const std::filesystem::path& output, int resolution, int rays,
                           const cymcp::Cancellation& cancellation);
 

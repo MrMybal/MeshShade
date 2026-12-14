@@ -40,6 +40,7 @@ set(viewport_shader_includes
     "${PROJECT_SOURCE_DIR}/shaders/pbr_maps.slang"
     "${PROJECT_SOURCE_DIR}/shaders/pbr_lighting.slang"
     "${PROJECT_SOURCE_DIR}/shaders/lights.slang"
+    "${PROJECT_SOURCE_DIR}/shaders/parallax.slang"
     "${PROJECT_SOURCE_DIR}/shaders/material_layers.slang"
     "${PROJECT_SOURCE_DIR}/shaders/shaderixel_masks.slang")
 foreach(shader viewport path_preview)

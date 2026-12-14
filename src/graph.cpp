@@ -119,7 +119,7 @@ struct Evaluator {
         }
         vertices += out->vertices.size();
         indices += out->indices.size();
-        if (vertices > 3000000 || indices > 12000000)
+        if (!fits_generation(vertices, indices))
             throw Error("GraphLimit", "The graph exceeds its total geometry budget");
         cancellation.check();
         pending.erase(id);

@@ -60,6 +60,8 @@ private:
     float amount = 0.05f;
     float inset_depth{};
     int bridge_twist{}, hole_sides{};
+    float bevel_angle = 30;
+    bool bevel_clamp = true, bevel_smooth = true;
     int mesh_axis = 2, bevel_segments = 3;
     bool mesh_positive = true, mesh_fill = true;
     cyui::NodeState node_state;

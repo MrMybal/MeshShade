@@ -56,7 +56,7 @@ std::shared_ptr<const TextureSet> load_textures(const Json& maps) {
     static const auto defaults = [] {
         constexpr std::array<std::array<std::uint8_t, 4>, TextureSet::layers> colors{{
             {255, 255, 255, 255}, {128, 128, 255, 255}, {255, 255, 255, 255}, {0, 0, 0, 255}, {255, 0, 0, 255},
-            {0, 0, 128, 255}, {0, 0, 128, 255}, {128, 128, 255, 255}}};
+            {0, 0, 128, 255}, {0, 0, 128, 255}, {128, 128, 255, 255}, {255, 255, 255, 255}}};
         std::array<std::shared_ptr<const TextureImage>, TextureSet::layers> images;
         for (std::size_t i = 0; i < images.size(); ++i)
             images[i] = std::make_shared<TextureImage>(TextureImage{1, 1, {colors[i].begin(), colors[i].end()}});
@@ -74,8 +74,8 @@ std::shared_ptr<const TextureSet> load_textures(const Json& maps) {
 
 Json shaderixel_files(const std::filesystem::path& directory, const std::string& prefix, bool directx) {
     auto maps = Json::object();
-    constexpr std::array names{"base_color", "normal", "orm", "emissive", "mesh_maps"};
-    const std::array suffixes{"BaseColor", "Normal", directx ? "ORM" : "OcclusionRoughnessMetallic", "Emissive", "MeshMaps"};
+    constexpr std::array names{"base_color", "normal", "orm", "emissive", "mesh_maps", "height"};
+    const std::array suffixes{"BaseColor", "Normal", directx ? "ORM" : "OcclusionRoughnessMetallic", "Emissive", "MeshMaps", "Height"};
     for (std::size_t i = 0; i < names.size(); ++i) {
         const auto file = directory / path_of(prefix + "_" + suffixes[i] + ".png");
         if (std::filesystem::is_regular_file(file))

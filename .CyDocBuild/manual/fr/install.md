@@ -5,7 +5,7 @@ description: Installer MeshShade sous Windows ou Linux, le mettre à jour et con
 section: Manuel MeshShade
 parent: overview
 order: 2
-sourceRevision: 3
+sourceRevision: 4
 ---
 
 # Installer et mettre à jour
@@ -18,7 +18,7 @@ Les outils liés à Blender démarrent un processus Blender séparé. Installer 
 
 ## Linux x64 {#linux}
 
-Utiliser le `.run` pour une installation personnelle ou installer le `.deb` téléchargé avec `sudo apt install ./MeshShade-0.12.1-linux-x64.deb`. Le paquet cible les distributions compatibles avec Ubuntu 24.04, Vulkan 1.1, les bibliothèques d’exécution X11 ou Wayland et Python 3.12 pour les bibliothèques STEP et IFC fournies. Garder le format installé lors des mises à jour.
+Utiliser le `.run` pour une installation personnelle ou installer le `.deb` téléchargé avec `sudo apt install ./MeshShade-0.13.0-linux-x64.deb`. Le paquet cible les distributions compatibles avec Ubuntu 24.04, Vulkan 1.1, les bibliothèques d’exécution X11 ou Wayland et Python 3.12 pour les bibliothèques STEP et IFC fournies. Garder le format installé lors des mises à jour.
 
 ## Copies portables {#portable}
 
@@ -36,4 +36,4 @@ Les préférences installées et le profil MCP restent dans `%LOCALAPPDATA%\Mesh
 
 ### Migrer une installation Windows 0.10.1 signée {#migration}
 
-Enregistrer le travail et sauvegarder les projets ainsi que `%LOCALAPPDATA%\MeshShade`. Fermer MeshShade, désinstaller la 0.10.1 avec le choix **Conserver** la configuration et les données, puis lancer le setup hors ligne 0.12.1. Depuis la CLI de l’ancienne installation, la commande est `_cyinstall\cyinstall.exe uninstall --app mrmybal.meshshade`, sans `--clean`. Le reçu signé refuse le mode GitHub lors d’une mise à jour ordinaire. Pour une ancienne version portable autonome, extraire la 0.12.1 dans un nouveau dossier et copier les projets dans `Projects` ainsi que l’ancien fichier `editor.json` dans `UserData/config` pour récupérer ses réglages.
+Enregistrer le travail et sauvegarder les projets ainsi que `%LOCALAPPDATA%\MeshShade`. Fermer MeshShade, désinstaller la 0.10.1 avec le choix **Conserver** la configuration et les données, puis lancer le setup hors ligne 0.13.0. Depuis la CLI de l’ancienne installation, la commande est `_cyinstall\cyinstall.exe uninstall --app mrmybal.meshshade`, sans `--clean`. Le reçu signé refuse le mode GitHub lors d’une mise à jour ordinaire. Pour une ancienne version portable autonome, extraire la 0.13.0 dans un nouveau dossier et copier les projets dans `Projects` ainsi que l’ancien fichier `editor.json` dans `UserData/config` pour récupérer ses réglages.

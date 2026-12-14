@@ -217,18 +217,30 @@
         const auto region = ImGui::GetWindowPos();
         ImGui::GetWindowDrawList()->AddRectFilled(region, {region.x + shading_tools_width, region.y + 36}, cyui::palette().bg2, 7);
         ImGui::SetCursorPos({3, 2});
-        if (tab_button("Material", !orbit.path_preview, {72, 32}) && orbit.path_preview) {
+        if (tab_button("Material", !orbit.path_preview && !(orbit.cyveyl_preview && cyveyl_available), {72, 32})) {
             orbit.path_preview = false;
-            invoke("view.set", {{"path_preview", false}});
+            orbit.cyveyl_preview = false;
+            invoke("view.set", {{"path_preview", false},{"cyveyl_preview",false}});
         }
         ImGui::SameLine(0, 3);
         ImGui::BeginDisabled(!path_available);
         if (tab_button("Path", orbit.path_preview && path_available, {52, 32}) && !orbit.path_preview) {
             orbit.path_preview = true;
+            orbit.cyveyl_preview = false;
             invoke("view.set", {{"path_preview", true}});
         }
         if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayNormal | ImGuiHoveredFlags_AllowWhenDisabled))
             ImGui::SetTooltip("%s", path_available ? "Progressive path tracing" : "Path tracing is unavailable at this triangle count");
+        ImGui::EndDisabled();
+        ImGui::SameLine(0,3);
+        ImGui::BeginDisabled(!cyveyl_available);
+        if (tab_button("Cyveyl",orbit.cyveyl_preview && cyveyl_available,{68,32})) {
+            orbit.path_preview=false;
+            orbit.cyveyl_preview=true;
+            invoke("view.set",{{"cyveyl_preview",true}});
+        }
+        if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayNormal | ImGuiHoveredFlags_AllowWhenDisabled))
+            ImGui::SetTooltip("%s",cyveyl_available?"Cyveyl ReSTIR / automatic refinement":"Requires Cyveyl and Vulkan ray queries");
         ImGui::EndDisabled();
         ImGui::End();
     }

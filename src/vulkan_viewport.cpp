@@ -1038,7 +1038,19 @@ struct VulkanViewport::Impl {
             if (!object.visible || object.mesh->vertices.empty()) continue;
             for (std::size_t slot = 0; slot < object.material_count(); ++slot) {
                 const auto& mat = object.material_at(slot);
+                const bool pom = mat.parallax.depth > 0 && mat.unpainted_textures && mat.texture_files &&
+                                 mat.texture_files->contains("height");
+                if (!pom && !mat.coating && !mat.shaderixel) continue;
+                // Immediately before every smart-material record, including height-only slots.
+                smart_layers.push_back({pom ? mat.parallax.depth : 0.f, float(mat.parallax.min_steps),
+                                        float(mat.parallax.max_steps), 0.f});
+                if (pom) {
+                    smart_slots[i][slot] = static_cast<int>(25 + smart_layers.size());
+                    smart_layers.emplace_back(0.f);
+                    smart_layers.emplace_back(0.f);
+                }
                 if (mat.coating && mat.unpainted_textures) {
+                    if (pom) smart_layers.resize(smart_layers.size()-2);
                     const auto& c = *mat.coating;
                     smart_slots[i][slot] = static_cast<int>(25 + smart_layers.size());
                     // Negative layer count identifies the fixed coating shader.
@@ -1051,7 +1063,7 @@ struct VulkanViewport::Impl {
                 if (!mat.shaderixel) continue;
                 const auto& layers = mat.shaderixel->at("layers");
                 if (layers.size() < 2) continue;
-                const auto begin = smart_layers.size();
+                const auto begin = smart_layers.size() - (pom ? 2 : 0);
                 smart_layers.resize(begin + 2);
                 int count = 0;
                 for (std::size_t j = 1; j < std::min<std::size_t>(layers.size(), 32); ++j) {
@@ -1070,7 +1082,7 @@ struct VulkanViewport::Impl {
                     ++count;
                 }
                 if (!count) {
-                    smart_layers.resize(begin);
+                    smart_layers.resize(begin + (pom ? 2 : 0));
                     continue;
                 }
                 const auto& mesh = *render_mesh(object);

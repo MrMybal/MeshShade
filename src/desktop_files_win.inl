@@ -9,7 +9,8 @@ std::optional<std::string> choose_file(HWND owner, FileAction action, const char
         bool active;
         ~ReleaseApartment() { if (active) CoUninitialize(); }
     } release{SUCCEEDED(apartment)};
-    const bool folder = action == FileAction::export_decals || action == FileAction::shaderixel_maps || action == FileAction::paint_export;
+    const bool folder = action == FileAction::bake_detail ||
+        action == FileAction::export_decals || action == FileAction::shaderixel_maps || action == FileAction::paint_export;
     const bool save = action == FileAction::save || action == FileAction::export_mesh ||
         action == FileAction::export_step || action == FileAction::export_ifc || action == FileAction::export_plan ||
         action == FileAction::render_png || action == FileAction::bake_maps ||
@@ -55,6 +56,7 @@ std::optional<std::string> choose_file(HWND owner, FileAction action, const char
         case FileAction::replace_decal:
             filter = {L"RGBA PNG or decal preset", L"*.png;*.json"};
             break;
+        case FileAction::height_map:
         case FileAction::render_png:
         case FileAction::bake_maps:
             filter = {L"PNG images", L"*.png"};

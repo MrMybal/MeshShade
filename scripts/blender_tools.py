@@ -39,6 +39,10 @@ def mesh_object(entry, weld=False, use_polygons=False):
         faces = [indices[i:i + 3] for i in range(0, len(indices), 3)]
     mesh.from_pydata(entry["positions"], [], faces)
     mesh.update()
+    if "normals" in entry and not weld:
+        mesh.polygons.foreach_set("use_smooth", [True] * len(mesh.polygons))
+        mesh.normals_split_custom_set_from_vertices(entry["normals"])
+        mesh.update()
     obj = bpy.data.objects.new(entry.get("name", "Mesh"), mesh)
     bpy.context.collection.objects.link(obj)
     obj.location = entry.get("position", (0, 0, 0))
@@ -169,14 +173,14 @@ def polygon_loops(mesh):
                 yield loops, polygon.material_index
 
 
-def extract(source, use_uv=True, original=False, transform=None):
+def extract(source, use_uv=True, original=False, transform=None, keep_normals=True):
     evaluated = None if original else source.evaluated_get(bpy.context.evaluated_depsgraph_get())
     mesh = source.data if original else evaluated.to_mesh()
     try:
         mesh.calc_loop_triangles()
         if not mesh.loop_triangles:
             return None
-        if len(mesh.vertices) > 3_000_000 or len(mesh.loop_triangles) > 1_000_000:
+        if len(mesh.loop_triangles) * 3 > 0xFFFFFFFF:
             raise ValueError(f"Mesh exceeds the document limit: {source.name}")
         matrix = transform if transform is not None else evaluated.matrix_world
         linear = matrix.to_3x3()
@@ -185,7 +189,12 @@ def extract(source, use_uv=True, original=False, transform=None):
         uv = mesh.uv_layers.active if use_uv else None
         entry = {"name": source.name, "position": tuple(matrix.translation * unit)}
         sizes, indices = [], []
-        if uv:
+        # Import split normals along with UVs. Keep source indices for rig weights.
+        custom = keep_normals and mesh.has_custom_normals and hasattr(mesh, "corner_normals")
+        if custom:
+            normal_matrix = linear.inverted_safe().transposed()
+            normals = []
+        if uv or custom:
             positions, coordinates, mapped, source_indices = [], [], {}, []
         else:
             positions = [tuple((linear @ vert.co) * unit) for vert in mesh.vertices]
@@ -198,13 +207,17 @@ def extract(source, use_uv=True, original=False, transform=None):
             face = []
             for index in loops:
                 vertex = mesh.loops[index].vertex_index
-                if uv:
-                    texcoord = tuple(uv.uv[index].vector)
-                    key = (vertex, texcoord)
+                if uv or custom:
+                    texcoord = tuple(uv.uv[index].vector) if uv else None
+                    normal = tuple((normal_matrix @ mesh.corner_normals[index].vector).normalized()) if custom else None
+                    key = (vertex, texcoord, normal)
                     if key not in mapped:
                         mapped[key] = len(positions)
                         positions.append(tuple((linear @ mesh.vertices[vertex].co) * unit))
-                        coordinates.append(texcoord)
+                        if uv:
+                            coordinates.append(texcoord)
+                        if custom:
+                            normals.append(normal)
                         source_indices.append(vertex)
                     face.append(mapped[key])
                 else:
@@ -213,12 +226,14 @@ def extract(source, use_uv=True, original=False, transform=None):
             indices.extend(face[:3])
             if len(face) == 4:
                 indices.extend((face[0], face[2], face[3]))
+        if custom:
+            entry["normals"] = normals
         if uv:
             entry["uv"] = coordinates
         if 4 in sizes:
             entry["face_sizes"] = sizes
         entry.update(positions=positions, indices=indices)
-        if len(positions) > 3_000_000:
+        if len(positions) > 0xFFFFFFFF:
             raise ValueError(f"Mesh exceeds the document limit after splitting UV seams: {source.name}")
         if original:
             entry["_source_indices"] = source_indices
@@ -699,7 +714,7 @@ def edit_mesh(request):
         modifier.object = target
     else:
         raise ValueError("Unknown Blender mesh operation")
-    result = extract(obj, use_uv=action != "remesh")
+    result = extract(obj, use_uv=action != "remesh", keep_normals=False)
     if not result:
         raise ValueError("Operation produced an empty mesh")
     return result
@@ -714,7 +729,7 @@ def auto_retopology(request):
                 use_preserve_boundary=request.get("preserve_boundary", True), smooth_normals=True)
     if "FINISHED" not in result:
         raise ValueError("QuadriFlow could not remesh this surface. Use a manifold target.")
-    entry = extract(obj, use_uv=False)
+    entry = extract(obj, use_uv=False, keep_normals=False)
     if not entry or 4 not in entry.get("face_sizes", ()):
         raise ValueError("QuadriFlow did not produce a quad mesh")
     return entry

@@ -11,8 +11,8 @@
     </td>
     <td width="300" align="right" valign="top">
       <p><sub>Application license</sub><br><a href="LICENSE"><strong>GPL-3.0-or-later</strong></a></p>
-      <p><sub>Version</sub><br><a href="CHANGELOG.md"><strong>0.12.1</strong></a><br><strong>In development</strong></p>
-      <p><a href="https://github.com/MrMybal/MeshShade/releases/tag/v0.12.1"><strong>Release files</strong></a><br><sub>Windows x64 · Linux x64</sub></p>
+      <p><sub>Version</sub><br><a href="CHANGELOG.md"><strong>0.13.0</strong></a><br><strong>In development</strong></p>
+      <p><a href="https://github.com/MrMybal/MeshShade/releases/tag/v0.13.0"><strong>Release files</strong></a><br><sub>Windows x64 · Linux x64</sub></p>
     </td>
   </tr>
 </table>
@@ -21,7 +21,7 @@
 
 MeshShade is a native C++20 and Vulkan 3D editor for artists, technical designers and developers who want to work on the same model from the viewport, scripts or an MCP client.
 
-MeshShade 0.12.1 supports multi-million-triangle scenes, per-face materials, Shaderixel coatings and projected or mesh decals. The Python SDK includes profile modeling and face selection by criteria. [Version notes](VERSION.md)
+MeshShade 0.13.0 adds the Cyveyl viewport, native bevels, typed module sockets and high-to-low baking with parallax occlusion mapping. [Version notes](VERSION.md)
 
 ![MeshShade retopology workspace with the projected cage and editing tools](.CyDocBuild/assets/workspace.png)
 
@@ -37,11 +37,11 @@ MeshShade 0.12.1 supports multi-million-triangle scenes, per-face materials, Sha
 
 ## Installation
 
-Download the Windows x64 offline setup, the Linux x64 .run or .deb, or the complete `*-portable.zip`. Linux targets Ubuntu 24.04-compatible systems. Both platforms need a Vulkan 1.1-capable driver. [Release files](https://github.com/MrMybal/MeshShade/releases/tag/v0.12.1)
+Download the Windows x64 offline setup, the Linux x64 .run or .deb, or the complete `*-portable.zip`. Linux targets Ubuntu 24.04-compatible systems. Both platforms need a Vulkan 1.1-capable driver. [Release files](https://github.com/MrMybal/MeshShade/releases/tag/v0.13.0)
 
 On Windows, the setup offers `%LOCALAPPDATA%\Programs\MeshShade` for the current user. You can choose another empty folder where you have write access. For portable use, extract the full archive and launch **MeshShade.exe** on Windows or **MeshShade** on Linux. Install Blender separately for Blender-backed tools.
 
-**File → Check for updates…** uses the copy’s local CyInstaller engine. GitHub mode verifies downloads with SHA-256 over HTTPS. Existing signed Windows 0.10.1 installations require uninstalling while keeping configuration and data, followed by the 0.12.1 offline setup. [Installation and migration manual](Documentation/Documentation.html#/en/install)
+**File → Check for updates…** uses the copy’s local CyInstaller engine. GitHub mode verifies downloads with SHA-256 over HTTPS. Existing signed Windows 0.10.1 installations require uninstalling while keeping configuration and data, followed by the 0.13.0 offline setup. [Installation and migration manual](Documentation/Documentation.html#/en/install)
 
 ## Build from source
 
@@ -57,6 +57,8 @@ cmake --build build
 cmake --install build --prefix build/stage
 ```
 
+For the optional Cyveyl viewport and PNG rendering, configure the desktop build with `-DMESHSHADE_CYVEYL_SOURCE_DIR=<Cyveyl-2.4-source>` and point `CMAKE_PREFIX_PATH` at the installed CMake packages for Cyprisme, CySkalyr and CySokl. The build compiles the shaders and installs a separate `meshshade-cyveyl` worker. See [rendering and high-to-low baking](.CyDocBuild/manual/en/materials.md) and the [vent example](examples/build_high_to_low.py).
+
 Use `CURL_ROOT` if CMake needs help finding libcurl. `MESHSHADE_PYTHON_RUNTIME` selects an embeddable Python matching the installed wheel ABI. Otherwise use `MESHSHADE_PYTHON` or Python on PATH. Set `MESHSHADE_BLENDER` if Blender is outside its standard install locations. Use `MESHSHADE_APP_LOCAL_CRT=ON` to stage the MSVC runtime with a portable release.
 
 CMake uses pinned dependency revisions and supports explicit local sources via `FETCHCONTENT_SOURCE_DIR_*`. CyMCPSDK 0.7.5 uses commit `35d2d4fd85982d3d0ba278594e85fa37f325b4f2`.
@@ -69,7 +71,7 @@ Use CyInstaller 0.1.0 and verify its download checksums before running the nativ
 
 ```sh
 python3 scripts/package-cyinstaller.py build --app-dir build/stage --out out/linux-x64 --engine ./tools/cyinstall
-python3 scripts/package-cyinstaller.py merge out/win-x64 out/linux-x64 --out out/v0.12.1 --engine ./tools/cyinstall
+python3 scripts/package-cyinstaller.py merge out/win-x64 out/linux-x64 --out out/v0.13.0 --engine ./tools/cyinstall
 ```
 
 </details>
@@ -82,6 +84,7 @@ MeshShade is licensed under [GPL-3.0-or-later](LICENSE). The Windows package inc
 
 | Component | License | Use |
 | --- | --- | --- |
+| Cyveyl, Cyprisme, CySkalyr, CySokl | MIT | Vulkan rendering and mesh processing |
 | [CyUI](https://github.com/MrMybal/CyUI) and [CyMCPSDK](https://github.com/MrMybal/CyMCPSDK) | See each repository’s license and the bundled notices | Interface, local automation and Ollama support |
 | [Shaderixel](third_party/shaderixel/NOTICE.md) | GPL-3.0-or-later | PBR presets and reused mesh baker |
 | Dear ImGui, GLM and nlohmann/json | MIT | Interface, geometry math and JSON |

@@ -2,6 +2,7 @@
 #pragma once
 
 #include "meshshade/geometry.hpp"
+#include "meshshade/workers.hpp"
 #include "meshshade/textures.hpp"
 #include "meshshade/paint.hpp"
 #include "meshshade/physics.hpp"
@@ -46,6 +47,12 @@ struct ShaderixelLink {
     Files loaded{}, pending{};
 };
 
+struct Parallax {
+    float depth = 0.f;
+    int min_steps = 8, max_steps = 32;
+    bool operator==(const Parallax&) const = default;
+};
+
 struct Material {
     glm::vec3 color{0.16f, 0.68f, 0.64f};
     float roughness = 0.30f;
@@ -57,6 +64,7 @@ struct Material {
     std::shared_ptr<const TextureSet> unpainted_textures;
 
     std::string name;
+    Parallax parallax;
     std::shared_ptr<const Coating> coating;
     // Explicit, session-only watches. Opening a document cannot start live I/O.
     std::shared_ptr<ShaderixelLink> link;
@@ -76,6 +84,12 @@ struct Decal {
     bool operator==(const Decal&) const = default;
 };
 
+struct ModuleSocket {
+    std::string name, type, polarity;
+    glm::vec3 position, normal, up;
+    bool operator==(const ModuleSocket&) const = default;
+};
+
 struct Object {
     std::uint64_t id{};
     std::string name, source;
@@ -88,6 +102,7 @@ struct Object {
     Material material;
     std::optional<Decal> decal;
     std::vector<Material> extra_materials;
+    std::vector<ModuleSocket> sockets;
 
     std::size_t material_count() const { return 1 + extra_materials.size(); }
     const Material& material_at(std::size_t slot) const { return slot ? extra_materials.at(slot - 1) : material; }
@@ -152,7 +167,7 @@ struct Scene {
 struct ViewportState {
     glm::vec3 target{0, 0, 1.0f};
     float yaw = -1.20f, pitch = 0.42f, distance = 6.7f;
-    bool path_preview = false;
+    bool path_preview = false, cyveyl_preview = false;
     std::string workspace = "model";
     std::string paint_layout = "model";
     int physics_frame = 0;
@@ -168,6 +183,8 @@ public:
     explicit Session(std::filesystem::path resources = {}, bool control_mcp_operations = false);
     Scene snapshot() const;
     ViewportState viewport() const;
+    std::shared_ptr<TextureImage> cyveyl_frame(Scene document,const ViewportState& view,
+        int width,int height,int frames,const cymcp::Cancellation& cancellation) const;
     bool has_links() const;
     std::filesystem::path unreal_link() const;
     cymcp::Json sync_links(bool debounce);
@@ -197,6 +214,7 @@ private:
     std::filesystem::path unreal_live_;
     std::uint64_t unreal_stamp_{};
     mutable std::shared_ptr<const MeshSurface> surface_;
+    CyveylRender cyveyl_;
     Scene scene_;
     ViewportState viewport_;
     std::vector<Scene> undo_, redo_;

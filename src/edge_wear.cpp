@@ -86,7 +86,7 @@ Mesh edge_wear_mesh(const Mesh& source, bool support_edges) {
     }
     // A sparse cube has only corner samples. A matching inner ring keeps its
     // center clean. Never change skinned topology or overshoot the mesh budget.
-    if (!support_edges || count > mesh_vertex_limit || indices > mesh_index_limit) {
+    if (!support_edges || !fits_generation(count, indices)) {
         auto mesh = source;
         for (std::size_t i = 0; i < verts.size(); ++i) mesh.vertices[i].wear = vertex[welded[i]];
         return mesh;

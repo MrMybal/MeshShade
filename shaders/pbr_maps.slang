@@ -39,3 +39,24 @@ float3 mappedNormal(float3 normal, float3 e1, float3 e2, float2 t1, float2 t2, f
     if (dot(bitangent, vDirection) < 0.0) bitangent = -bitangent;
     return normalize(tangent * texel.x + bitangent * texel.y + normal * texel.z);
 }
+
+float heightAt(float2 uv, uint layer, uint unusedSampler) {
+    return mapSample(uv, int(layer)).r;
+}
+#include "parallax.slang"
+
+float2 parallaxUV(int material, int slot, float2 uv, float3 n, float3 viewDir,
+                  float3 e1, float3 e2, float2 t1, float2 t2) {
+    if (material < 0 || slot < 0) return uv;
+    float3 controls = lighting[material - 1].xyz;
+    if (controls.x <= 0.0) return uv;
+    float det = t1.x * t2.y - t1.y * t2.x;
+    if (abs(det) < 1e-12) return uv;
+    float3 t = (e1 * t2.y - e2 * t1.y) / det;
+    t -= dot(t, n) * n;
+    if (dot(t, t) < 1e-12) return uv;
+    t = normalize(t);
+    float3 b = normalize(cross(n,t));
+    if (dot(b, (e2*t1.x-e1*t2.x)/det) < 0.0) b = -b;
+    return reliefUV(uv, float3(dot(viewDir,t),dot(viewDir,b),dot(viewDir,n)), controls, uint(slot+8), 0);
+}

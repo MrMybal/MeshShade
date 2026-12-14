@@ -18,7 +18,6 @@ using cymcp::Json;
 using glm::vec3;
 using Index = std::uint32_t;
 
-constexpr std::size_t max_vertices = mesh_vertex_limit, max_indices = mesh_index_limit;
 
 const auto axis_schema = Json{{"enum", {"x", "y", "z"}}};
 const auto boolean = Json{{"type", "boolean"}};
@@ -99,9 +98,9 @@ Mesh catmull_clark(const Mesh& mesh) {
     const auto faces = mesh_faces(mesh);
     std::size_t corners = 0;
     for (const auto& face : faces) corners += face.size;
-    if (corners > max_indices / 6) throw Error("ModifierLimit", "Subdivision exceeds the triangle limit");
+    if (!fits_generation(mesh.vertices.size() + faces.size(), corners * 6)) throw Error("ModifierLimit", "Subdivision exceeds the triangle limit");
     const auto edges = mesh_edges(mesh, faces);
-    if (mesh.vertices.size() + faces.size() + edges.size() > max_vertices)
+    if (!fits_generation(mesh.vertices.size() + faces.size() + edges.size(), corners * 6))
         throw Error("ModifierLimit", "Subdivision exceeds the vertex limit");
     // A UV seam splits indices without making a geometric boundary.
     std::map<std::array<float, 3>, Index> coincident;
@@ -318,9 +317,9 @@ Mesh mirror(const Mesh& mesh, const Json& params) {
 
 Mesh solidify(const Mesh& mesh, float thickness, bool rim) {
     if (thickness == 0.f) return mesh;
+    if (!fits_generation(mesh.vertices.size() * 2, mesh.indices.size() * 2))
+        throw Error("ModifierLimit", "Shell exceeds the procedural memory budget");
     const auto faces = mesh_faces(mesh);
-    if (mesh.vertices.size() > max_vertices / 2 || mesh.indices.size() > max_indices / 2)
-        throw Error("ModifierLimit", "Shell exceeds the mesh capacity");
     std::unordered_map<Cell, Index, CellHash> positions;
     std::vector<Index> canonical;
     std::vector<vec3> normals(mesh.vertices.size(), vec3(0));
@@ -353,7 +352,8 @@ Mesh solidify(const Mesh& mesh, float thickness, bool rim) {
         append_face(out, face);
     }
     for (const auto& [key, edge] : boundaries) if (edge.count == 1) {
-        if (out.indices.size() + 6 > max_indices) throw Error("ModifierLimit", "Shell exceeds the triangle limit");
+        if (!fits_generation(out.vertices.size(), out.indices.size() + 6))
+            throw Error("ModifierLimit", "Shell exceeds the procedural memory budget");
         append_face(out, {{edge.b, edge.a, edge.a + shift, edge.b + shift}, 4});
     }
     if (thickness < 0.f) {
@@ -457,7 +457,7 @@ std::shared_ptr<const Mesh> evaluate_modifiers(std::shared_ptr<const Mesh> base,
             else if (type == "triangulate") next.face_sizes.clear();
         }
         if (next.indices.empty()) throw Error("ModifierEmpty", type + " produced an empty mesh");
-        if (next.vertices.size() > max_vertices || next.indices.size() > max_indices)
+        if (!fits_generation(next.vertices.size(), next.indices.size()))
             throw Error("ModifierLimit", type + " exceeds the mesh capacity");
         for (const auto& vertex : next.vertices)
             if (!std::isfinite(vertex.position.x) || !std::isfinite(vertex.position.y) || !std::isfinite(vertex.position.z) ||
