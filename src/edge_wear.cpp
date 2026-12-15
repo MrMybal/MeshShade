@@ -94,6 +94,9 @@ Mesh edge_wear_mesh(const Mesh& source, bool support_edges) {
     Mesh out;
     out.vertices.reserve(count);
     out.vertices = verts;
+    out.uv_present = source.uv_present;
+    out.colors = source.colors;
+    out.uv1 = source.uv1;
     out.indices.reserve(indices);
     for (std::size_t i = 0; i < faces.size(); ++i) {
         const auto& f = faces[i];
@@ -118,6 +121,14 @@ Mesh edge_wear_mesh(const Mesh& source, bool support_edges) {
             v.mask = glm::mix(v.mask, center.mask, .12f);
             inner.vertices[j] = static_cast<std::uint32_t>(out.vertices.size());
             out.vertices.push_back(v);
+            const auto inner_point = [&](const auto& layer, auto& dest) {
+                if (layer.empty()) return;
+                auto mean = layer[f.vertices[0]];
+                for (unsigned k = 1; k < f.size; ++k) mean += layer[f.vertices[k]];
+                dest.push_back(glm::mix(layer[f.vertices[j]], mean / float(f.size), .12f));
+            };
+            inner_point(source.uv1, out.uv1);
+            inner_point(source.colors, out.colors);
         }
         append_face(out, inner);
         for (unsigned j = 0; j < f.size; ++j) {
@@ -126,6 +137,7 @@ Mesh edge_wear_mesh(const Mesh& source, bool support_edges) {
             for (auto n : {j, k}) {
                 auto v = verts[f.vertices[n]];
                 v.wear = weights[i][j];
+                out.copy_channels(source, f.vertices[n]);
                 out.vertices.push_back(v);
             }
             append_face(out, {{start, start + 1, inner.vertices[k], inner.vertices[j]}, 4, f.material});

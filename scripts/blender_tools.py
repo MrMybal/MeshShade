@@ -1,12 +1,18 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """MeshShade's access to Blender's BMesh, modifiers, sculpt remesher and format readers."""
 
+import hashlib
+import itertools
 import json
 import math
 import os
+import re
 from pathlib import Path
 import sys
 import tempfile
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from meshshade_exchange import prepare_import, finish_glb
 
 import bpy
 import bmesh
@@ -24,7 +30,7 @@ def select(obj):
     bpy.context.view_layer.objects.active = obj
 
 
-def mesh_object(entry, weld=False, use_polygons=False):
+def mesh_object(entry, weld=False, use_polygons=False, glb_slots=None):
     mesh = bpy.data.meshes.new(entry.get("name", "MeshShade Mesh"))
     indices = entry["indices"]
     if use_polygons and entry.get("face_sizes"):
@@ -54,12 +60,26 @@ def mesh_object(entry, weld=False, use_polygons=False):
         layer = mesh.uv_layers.new(name="UVMap")
         for loop in mesh.loops:
             layer.uv[loop.index].vector = entry["uv"][loop.vertex_index]
-    if "vertex_wear" in entry:
+    if "uv1" in entry:
+        layer = mesh.uv_layers.new(name="UVMap.001")
+        for loop in mesh.loops:
+            layer.uv[loop.index].vector = entry["uv1"][loop.vertex_index]
+        mesh.uv_layers.active_index = 0
+    if "colors" in entry:
+        colors = mesh.color_attributes.new(name="Color", type="FLOAT_COLOR", domain="CORNER")
+        colors.data.foreach_set("color", [c for loop in mesh.loops for c in entry["colors"][loop.vertex_index]])
+        mesh.color_attributes.active_color = colors
+    elif "vertex_wear" in entry:
         colors = mesh.color_attributes.new(name="EdgeWear", type="FLOAT_COLOR", domain="POINT")
         colors.data.foreach_set("color", [c for value in entry["vertex_wear"] for c in (value, 0., 0., 1.)])
         mesh.color_attributes.active_color = colors
     materials = [entry["material"], *entry.get("extra_materials", ())] if "material" in entry else []
     for material in materials:
+        if glb_slots is not None:
+            surface = bpy.data.materials.new(f"MSlot_{len(glb_slots):08d}")
+            glb_slots[surface.name] = material
+            mesh.materials.append(surface)
+            continue
         surface = bpy.data.materials.new(material.get("name") or entry.get("name", "MeshShade Material"))
         surface.diffuse_color = (*material["color"], 1)
         surface.roughness = material["roughness"]
@@ -186,7 +206,10 @@ def extract(source, use_uv=True, original=False, transform=None, keep_normals=Tr
         linear = matrix.to_3x3()
         unit = bpy.context.scene.unit_settings.scale_length
         reverse = linear.determinant() < 0
-        uv = mesh.uv_layers.active if use_uv else None
+        uv = mesh.uv_layers[0] if use_uv and mesh.uv_layers else None
+        uv1 = mesh.uv_layers[1] if use_uv and len(mesh.uv_layers) > 1 else None
+        colors = mesh.color_attributes.active_color
+        secondary, rgba = [], []
         entry = {"name": source.name, "position": tuple(matrix.translation * unit)}
         sizes, indices = [], []
         # Import split normals along with UVs. Keep source indices for rig weights.
@@ -194,7 +217,8 @@ def extract(source, use_uv=True, original=False, transform=None, keep_normals=Tr
         if custom:
             normal_matrix = linear.inverted_safe().transposed()
             normals = []
-        if uv or custom:
+        split = uv or custom or colors is not None
+        if split:
             positions, coordinates, mapped, source_indices = [], [], {}, []
         else:
             positions = [tuple((linear @ vert.co) * unit) for vert in mesh.vertices]
@@ -207,10 +231,15 @@ def extract(source, use_uv=True, original=False, transform=None, keep_normals=Tr
             face = []
             for index in loops:
                 vertex = mesh.loops[index].vertex_index
-                if uv or custom:
+                if split:
                     texcoord = tuple(uv.uv[index].vector) if uv else None
                     normal = tuple((normal_matrix @ mesh.corner_normals[index].vector).normalized()) if custom else None
-                    key = (vertex, texcoord, normal)
+                    second = tuple(uv1.uv[index].vector) if uv1 else None
+                    color = None
+                    if colors is not None:
+                        color = tuple(max(0., min(1., c)) for c in
+                                      colors.data[index if colors.domain == "CORNER" else vertex].color)
+                    key = (vertex, texcoord, normal, second, color)
                     if key not in mapped:
                         mapped[key] = len(positions)
                         positions.append(tuple((linear @ mesh.vertices[vertex].co) * unit))
@@ -218,6 +247,10 @@ def extract(source, use_uv=True, original=False, transform=None, keep_normals=Tr
                             coordinates.append(texcoord)
                         if custom:
                             normals.append(normal)
+                        if second is not None:
+                            secondary.append(second)
+                        if color is not None:
+                            rgba.append(color)
                         source_indices.append(vertex)
                     face.append(mapped[key])
                 else:
@@ -230,6 +263,10 @@ def extract(source, use_uv=True, original=False, transform=None, keep_normals=Tr
             entry["normals"] = normals
         if uv:
             entry["uv"] = coordinates
+        if secondary:
+            entry["uv1"] = secondary
+        if rgba:
+            entry["colors"] = rgba
         if 4 in sizes:
             entry["face_sizes"] = sizes
         entry.update(positions=positions, indices=indices)
@@ -333,7 +370,87 @@ def sample_import_motion(scene, targets, frames, units, offset):
             for target, (placement, tracks) in collected.items()}
 
 
+def fbx_module(obj, sockets, boxes, single):
+    module = {"name": obj.name, "sockets": sockets, "ucx": boxes}
+    # Unreal replaces socket names when importing a separate LOD file.
+    # Use the same namespace as the base mesh for every level of that chain.
+    prefix = re.sub(r"(?<=.)_LOD[1-9][0-9]*$", "", obj.name) if single else obj.name
+    for socket in sockets:
+        n, up = Vector(socket["normal"]), Vector(socket["up"])
+        node = bpy.data.objects.new(f"SOCKET_{prefix}_{socket['name']}", None)
+        bpy.context.collection.objects.link(node)
+        node.parent = obj
+        node.matrix_local = Matrix.Translation(socket["position"]) @ Matrix((up.cross(n), up, n)).transposed().to_4x4()
+        node["MeshShadeSocket"] = json.dumps(socket, separators=(",", ":"))
+    for index, box in enumerate(boxes):
+        axes = Matrix(box.get("axes", Matrix.Identity(3))).transposed()
+        if (any(abs(axis.length - 1) > 1e-4 for axis in axes.col)
+                or abs(abs(axes.determinant()) - 1) > 1e-4):
+            raise ValueError("UCX axes must form an orthonormal basis")
+        name = f"UCX_{obj.name}_{index:02d}"
+        mesh = bpy.data.meshes.new(name)
+        points = [Vector(box["centre"]) + axes @ Vector([v * length * .5 for v, length in zip(signs, box["size"])])
+                  for signs in itertools.product((-1, 1), repeat=3)]
+        faces = [(0, 1, 3, 2), (4, 6, 7, 5), (0, 4, 5, 1), (2, 3, 7, 6), (1, 5, 7, 3), (0, 2, 6, 4)]
+        mesh.from_pydata(points, [], faces if axes.determinant() > 0 else [f[::-1] for f in faces])
+        hull = bpy.data.objects.new(name, mesh)
+        hull["MeshShadeUCX"] = obj.name
+        bpy.context.collection.objects.link(hull)
+        hull.parent = obj
+    return module
+
+
+def read_assembly(path, result, nodes):
+    report = {"warnings": [], "sockets": 0, "ucx": sum(bool(n.get("MeshShadeUCX")) for n in nodes)}
+    manifest = path.with_suffix(".meshshade.json")
+    modules = {}
+    if manifest.is_file():
+        data = json.loads(manifest.read_bytes())
+        if data.get("schema") == "meshshade.fbx.v1" and data.get("sha256") == hashlib.sha256(path.read_bytes()).hexdigest():
+            modules = {m["name"]: m for m in data["modules"]}
+            report["manifest"] = str(manifest)
+            report["modules"] = data["modules"]
+        else:
+            report["warnings"].append("Ignoring mismatched FBX manifest")
+    for entry in result["objects"]:
+        module = modules.get(entry["name"])
+        if module:
+            sockets = module["sockets"]
+        else:
+            sockets = [json.loads(o["MeshShadeSocket"]) for o in nodes if o.type == "EMPTY" and
+                       o.parent and o.parent.name == entry["name"] and "MeshShadeSocket" in o]
+        if sockets:
+            entry["sockets"] = sockets
+            report["sockets"] += len(sockets)
+    result["exchange"] = report
+
+
 def import_scene(request):
+    path = Path(request["path"]).absolute()
+    kind = path.suffix.lower()
+    if kind in (".glb", ".gltf"):
+        with tempfile.TemporaryDirectory() as work:
+            target, slots, report = prepare_import(path, Path(work), Path(request["image_directory"]))
+            result = read_scene(dict(request, path=str(target)))
+            for entry in result["objects"]:
+                def restore(value):
+                    key = value.get("name", "").split(".")[0]
+                    if key.startswith("MSlot_") and key not in slots:
+                        raise ValueError(f"Unknown glTF material {key}")
+                    return slots.get(key, value)
+                if "material" in entry:
+                    entry["material"] = restore(entry["material"])
+                if "extra_materials" in entry:
+                    entry["extra_materials"] = [restore(m) for m in entry["extra_materials"]]
+            result["exchange"] = report
+            return result
+    result = read_scene(request)
+    if kind == ".fbx":
+        read_assembly(path, result, bpy.context.scene.objects)
+    return result
+
+
+def read_scene(request):
     path = str(Path(request["path"]).absolute())
     kind = Path(path).suffix.lower()
     if kind == ".blend":
@@ -345,10 +462,11 @@ def import_scene(request):
                    ".gltf": bpy.ops.import_scene.gltf, ".glb": bpy.ops.import_scene.gltf}
         if kind not in readers:
             raise ValueError("Unsupported format. Choose BLEND, GLB, glTF, OBJ, STL, PLY or FBX")
-        if "FINISHED" not in readers[kind](filepath=path):
+        opts = {"colors_type": "LINEAR"} if kind == ".fbx" else {}
+        if "FINISHED" not in readers[kind](filepath=path, **opts):
             raise ValueError("Blender could not import the file")
     scene = bpy.context.scene
-    actors = [obj for obj in scene.objects if obj.type == "MESH"]
+    actors = [obj for obj in scene.objects if obj.type == "MESH" and not (kind == ".fbx" and obj.get("MeshShadeUCX"))]
     if not request.get("animation", True):
         return {"objects": [entry for obj in actors if (entry := extract(obj))]}
     driven = [(obj, skeleton) for obj in actors if (skeleton := obj.find_armature())]
@@ -477,8 +595,14 @@ def export_scene(request):
     if timeline:
         scene.frame_start, scene.frame_end = timeline["first"], timeline["last"]
         scene.render.fps = timeline["fps"]
+    extension = Path(request["path"]).suffix.lower()
+    glb_slots = {} if extension == ".glb" else None
+    modules = []
+    report = {}
     for entry in request["objects"]:
-        obj = mesh_object(entry, use_polygons=True)
+        obj = mesh_object(entry, use_polygons=True, glb_slots=glb_slots)
+        if extension == ".fbx" and (entry.get("sockets") or request.get("ucx")):
+            modules.append(fbx_module(obj, entry.get("sockets", []), request.get("ucx", []), len(request["objects"]) == 1))
         if "rig" in entry:
             obj, has_bone_keys = export_armature(obj, entry["rig"])
             animated |= has_bone_keys
@@ -489,15 +613,19 @@ def export_scene(request):
     extension = target.suffix.lower()
     writers = {".blend": (bpy.ops.wm.save_as_mainfile, {"check_existing": False}),
                ".fbx": (bpy.ops.export_scene.fbx, {"bake_anim": False, "colors_type": "LINEAR",
-                                                  "use_custom_props": False, "add_leaf_bones": False}),
+                                                  "use_custom_props": True, "add_leaf_bones": False, "use_tspace": True}),
                ".obj": (bpy.ops.wm.obj_export, {}),
                ".glb": (bpy.ops.export_scene.gltf, {"export_format": "GLB"}),
                ".stl": (bpy.ops.wm.stl_export, {}), ".ply": (bpy.ops.wm.ply_export, {})}
     if extension not in writers:
         raise ValueError("Unsupported format. Choose BLEND, GLB, FBX, OBJ, STL or PLY")
     writer, options = writers[extension]
-    if extension == ".glb" and animated:
-        options["export_animation_mode"] = "SCENE"
+    if extension == ".glb":
+        if animated:
+            options["export_animation_mode"] = "SCENE"
+        if "export_vertex_color" in writer.get_rna_type().properties:
+            options["export_vertex_color"] = "ACTIVE"
+        options["export_tangents"] = any("uv" in o for o in request["objects"])
     # OBJ may also create a material sidecar. Move it adjacent to the mesh before promotion.
     with tempfile.TemporaryDirectory(prefix=".meshshade-", dir=target.parent) as directory:
         output = Path(directory) / target.name
@@ -506,8 +634,20 @@ def export_scene(request):
         mtl = output.with_suffix(".mtl")
         if extension == ".obj" and mtl.exists():
             os.replace(mtl, target.with_suffix(".mtl"))
+        if extension == ".glb":
+            report = finish_glb(output, glb_slots)
+        if modules:
+            manifest = target.with_suffix(".meshshade.json")
+            data = {"schema": "meshshade.fbx.v1", "units": "metre", "modules": modules,
+                    "sha256": hashlib.sha256(output.read_bytes()).hexdigest()}
+            staged = output.with_suffix(".meshshade.json")
+            staged.write_text(json.dumps(data, indent=2), encoding="utf-8")
+            report.update(manifest=str(manifest), sockets=sum(len(m["sockets"]) for m in modules),
+                          ucx=sum(len(m["ucx"]) for m in modules))
         os.replace(output, target)
-    return {"exported": len(request["objects"])}
+        if modules:
+            os.replace(staged, manifest)
+    return {"exported": len(request["objects"]), "exchange": report}
 
 
 def edit_bmesh(obj, action, request):
@@ -680,7 +820,12 @@ def edit_mesh(request):
     elif action == "uv":
         bpy.ops.object.mode_set(mode="EDIT")
         bpy.ops.mesh.select_all(action="SELECT")
-        bpy.ops.uv.smart_project(island_margin=0.025)
+        options = {}
+        if "value" in request:
+            if not 1 <= request["value"] <= 89:
+                raise ValueError("UV projection angle must be between 1 and 89 degrees")
+            options["angle_limit"] = math.radians(request["value"])
+        bpy.ops.uv.smart_project(island_margin=request.get("uv_margin", 0.025), **options)
         bpy.ops.object.mode_set(mode="OBJECT")
     elif action == "bevel":
         modifier = obj.modifiers.new("Bevel", "BEVEL")

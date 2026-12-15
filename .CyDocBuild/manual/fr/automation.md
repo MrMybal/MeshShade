@@ -5,7 +5,7 @@ description: Automatiser la création de maillages et connecter des outils au do
 section: Manuel MeshShade
 parent: overview
 order: 6
-sourceRevision: 6
+sourceRevision: 9
 ---
 
 # CLI, SDK et MCP
@@ -105,6 +105,92 @@ with Client("meshshade-cli.exe") as c:
 Dans **Object → Module sockets**, saisir un nom unique par objet, le type, la position locale en mètres, la normale sortante et un axe haut non parallèle. Enregistrer avec **Add socket**. Pour aligner le module actif, choisir une prise enregistrée puis une cible compatible et cliquer sur **Snap module**. Le type doit être identique. Un `plug` et une `socket` se complètent. Une prise `neutral` accepte les deux. Les normales se font face. `turn` tourne le haut autour de la normale cible en degrés et `gap` règle l’écart en mètres.
 
 Les commandes `socket.set`, `socket.list`, `socket.remove` et `socket.snap` utilisent le même repère. Le projet enregistre les prises. L’alignement déplace une seule fois l’objet de base, sans contrainte permanente ni détection de collision.
+
+## Instances, LOD et volumes {#production}
+
+Dans **Instances, LODs and volume**, créez une copie liée ou détachez-la pour modifier sa géométrie. La source pilote le maillage évalué et les prises. Chaque placement garde sa transformation et ses matériaux. Détachez les instances avant de supprimer la source. Une scène avec des liens utilise le format 9. Conservez une copie pour les versions antérieures.
+
+```python
+from meshshade_sdk import Client
+
+with Client("meshshade-cli.exe") as c:
+    source = c.invoke("mesh.add", type="sphere", dimensions=[2, 2, 2])["id"]
+    other = c.instance(source, offset=[3, 0, 0])
+    batch = c.generate_lods([source, other], [.80, .55, .30], sharp_angle=55)
+    for level in batch["levels"]:
+        print(level["source"], level["level"], level["triangles"])
+    print(batch["skipped"])
+    c.detach(other)
+    params = dict(mode="base", resolution=96, strength=.8, smooth=5,
+                  protect=[dict(min=[-.2, -1, -1], max=[.2, 1, 0])])
+    preview = c.reconstruct_volume(other, **params)
+    print(preview["silhouette_change"], preview["topology"])
+```
+
+Pour un assemblage, utilisez `c.assemble(plan, {"A": "A.meshshade"})` avec un objet statique par fichier. Le plan en mètres contient une liste `instances` de placements avec `id`, `module`, `origin_m` et éventuellement `yaw_deg`. Chaque entrée de `links` relie deux extrémités, par exemple `[["p1","droite"],["p2","gauche"]]`. Le premier placement de chaque module devient sa source. Utilisez `scene.check_connections` pour contrôler positions, occupations, types et orientations après déplacement. Les raccords ne déplacent pas les pièces. Vérifiez `c.refresh_source(source, chemin)` avant de répéter avec `apply=True`. Gardez les mêmes noms, ordre et nombre de matériaux.
+
+**LOD** — Les ratios décroissants sont relatifs à la source. Le calcul protège bords ouverts, coupures UV, limites de matériaux, plis et sommets masqués à plus de 50 %. Un niveau peut rester au-dessus de la cible (`constrained`). Les doublons sont signalés dans `skipped`. Les niveaux produits sont des objets statiques masqués et indépendants. Régénérez-les après une modification de la source. Exportez chaque niveau par son ID avec `scene.export_file`. Pour Unreal, fournissez les UCX au FBX de base puis importez les fichiers suivants comme LOD. Le suffixe `_LOD1`, `_LOD2`… est retiré du préfixe des prises lors de l’export FBX individuel. Pour peindre dans Shaderixel, exportez un GLB séparé sans collisions.
+
+**Volume** — Sur une surface fermée, `solid` conserve les intervalles intérieurs, `base` étend les colonnes vers le sol local selon `strength`, et `envelope` remplit entre le premier et le dernier impact selon Z. `dimensions` fixe les trois dimensions locales en mètres. `protect` restaure l’occupation originale dans des boîtes locales avant lissage. Les changements de silhouette comparent les voxels avant lissage. Les détails plus fins que la grille peuvent disparaître. Contrôlez `odd_columns`, les composantes, les intersections et les ouvertures. Après validation, `c.reconstruct_volume(other, apply=True, **params)` masque la source et crée une copie neutre, annulable. Dépliez cette copie avec `c.unwrap_uv(id, angle=38)` (Blender), vérifiez `c.analyze_topology(id, uv_overlaps=True)`, puis reprojetez textures et masques.
+
+## Transfert et livraison {#delivery}
+
+`mesh.transfer_attributes` mesure les écarts entre deux objets distincts, dans la scène et en mètres. Contrôlez les sommets manquants, les normales opposées et la distribution des faces. Avec `apply=True`, le transfert reprend les couleurs RGBA linéaires, le masque de sculpture et les UV1 disponibles. Les UV0 de la cible restent en place. `materials="copy"` suppose des UV compatibles. Avec `materials="atlas"`, chaque emplacement reçoit son nom d’origine et partage l’atlas de la cible. La face source la plus proche du centre détermine l’emplacement. Une distance maximale dépassée bloque l’application. Activez `fit_bounds=True` pour faire coïncider les boîtes locales après un redimensionnement volontaire.
+
+```python
+from meshshade_sdk import Client, ShaderixelLive
+
+with Client("meshshade-cli.exe") as c:
+    source = c.invoke("mesh.add", type="box", dimensions=[2, 1, 1])["id"]
+    result = c.finish_asset(source, "Delivery", volume=dict(resolution=48, smooth=2),
+                            front=.12, back=.12, nearest_distance=.4, resolution=512,
+                            view=dict(target=[0, 0, .5], distance=5, pitch=.3, yaw=-1.3))
+    print(result["ready"], result["warnings"])
+    if result["ready"]:
+        mesh = result["target"]
+        c.generate_lods([mesh], [.65, .35], distances=[12, 30])
+        print(c.invoke("scene.budget"))
+        c.export_unreal_assembly("Kit", objects=[mesh], hierarchical=True)
+```
+
+`finish_asset` utilise un nouveau dossier. Il crée une copie reconstruite, ou utilise une cible de travail indépendante avec un seul matériau. Fournissez `quad_faces` pour créer une nouvelle topologie avec QuadriFlow. Les étapes sont annulables séparément. Après correction des orientations, il essaie plusieurs projections UV dans Blender. Utilisez `uv_angles=()` pour conserver des UV existants. Les textures doivent utiliser UV0 sans transformation, en répétition. Aplatissez les revêtements complexes avant le bake.
+
+Le fichier `report.json` distingue le masque des rayons manqués, les texels récupérés par proximité et les correspondances dont les normales sont opposées. Par défaut, la récupération par proximité est désactivée. Si des texels restent sans source, les cartes restent sur disque sans être appliquées. Le rapport signale plus de 25 % de récupération par proximité par défaut. Relisez les avertissements avant livraison, même si le GLB a été produit. Le comparatif utilise une caméra commune. Avec Pillow, l’écart moyen par canal inclut les changements de silhouette et d’éclairage.
+
+**Géométrie et affichage** — `c.boolean(a, b, "difference", resolution=128)` prévisualise une opération volumétrique native. Les autres modes sont `union` et `intersection`. Utilisez des volumes fermés. Les détails plus fins que la grille peuvent disparaître. Avec `apply=True`, le résultat neutre est indépendant et les deux sources sont masquées. `c.bevel(obj, .02, adaptive=True)` réduit le rayon en cas d’intersection, de face dégénérée ou d’arête non-manifold détectée. `c.audit_asset(obj, triangles=500000)` associe la topologie de la pièce et le budget de la scène visible. Les octets indiqués couvrent les charges utiles des maillages et images en mémoire.
+
+Dans le viewport raster Vulkan, les objets compatibles partagent leurs sommets et sont regroupés par matériau. Les distances croissantes des LOD sont mesurées entre la caméra et le pivot. Le viewport utilise un niveau par placement ou par réseau. Une modification géométrique de la source désactive ses anciens niveaux. Les rendus par rayons conservent le maillage complet.
+
+**Unreal** — Fournissez `ucx={source: boites}` pour les collisions locales. Le script `unreal_assembly.py` du dossier exporté crée un Blueprint ISM ou HISM sous un nouveau dossier de contenu. Il requiert Python et Editor Scripting Utilities. Il importe les LOD par ordre et laisse Unreal régler les transitions à l’écran. Les variantes partagent les textures et les parents PBR. Les revêtements, les calques peints et le POM nécessitent une préparation spécifique. Consultez les avertissements de `assembly.json`.
+
+**Shaderixel** — Dans une session Paint 3D dédiée, créez `bridge = ShaderixelLive(c, mesh, chemin_cli_shaderixel, pid)`. Le pont ajoute un calque de remplissage et synchronise la couleur de base, la rugosité et le métal. Appelez `bridge.tick()` ou `bridge.watch(stop_event)` depuis le script qui possède le client. Le changement d’onglet ou un conflit sur le même canal interrompt les écritures. Enregistrez le document dans Shaderixel. La liaison SXL existante reste le moyen de suivre les revêtements.
+
+## Échange et contrôle des maillages {#exchange}
+
+Dans le dépôt de développement, `scene.exchange_info` vérifie le chemin de Blender. Pour préciser le chemin, définir `MESHSHADE_BLENDER` sur l’exécutable avant de démarrer le client. Les commandes suivantes fonctionnent dans le SDK et utilisent le même catalogue que le CLI et MCP.
+
+```python
+from meshshade_sdk import Client
+
+with Client("meshshade-cli.exe") as c:
+    assert c.invoke("scene.exchange_info")["available"]
+    obj = c.invoke("scene.import_file", path="part.glb")["selected"]
+    report = c.analyze_topology(obj, intersections=True, uv_overlaps=True, resolution=4096)
+    print(report["raw"]["boundary_edges"], report["welded"]["samples"])
+    print(c.repair_orientation(obj))  # aperçu sans modification
+    c.invoke("scene.save", path="part.meshshade")
+
+with Client("meshshade-cli.exe") as c:
+    c.invoke("scene.open", path="part.meshshade")
+    print(c.invoke("scene.export_file", path="verified.glb")["exchange"])
+```
+
+- **GLB et glTF**. Les images PNG et JPEG intégrées, encodées en base64 ou situées sous le dossier source sont mutualisées par empreinte. Déplacer le projet avec son dossier `.assets`. Les documents utilisant les nouveaux canaux ou les métadonnées glTF nécessitent le format de projet 8. L’export GLB recalcule les tangentes avec Blender et convertit les normales DirectX en OpenGL. Les coordonnées UV1, les transformations et les échantillonneurs se conservent à l’échange. Le rendu local utilise UV0 et ne reproduit pas toutes les extensions PBR. Consulter `exchange.warnings`.
+- **FBX**. Les prises deviennent des nœuds `SOCKET_` accompagnés d’un manifeste `.meshshade.json` lié au fichier par SHA-256. Le rôle symétrique `peer` correspond à la polarité `neutral`. Pour un module, passer à `scene.export_file` une liste `ucx` de boîtes. Chaque boîte contient `centre` et `size` en mètres et éventuellement les trois axes unitaires orthogonaux dans `axes`. Ces données sont exprimées dans le repère du maillage exporté, rotation et échelle appliquées. Les volumes fournis restent dans le manifeste et dans le rapport de réimportation.
+- **Topologie**. Dans l’éditeur, ouvrir **Model → Modifiers → Topology and UVs** pour contrôler le maillage de base et prévisualiser les corrections d’orientation. `mesh.analyze_topology` compare les indices bruts et une soudure virtuelle, exacte par défaut. `tolerance` est en mètres locaux. `limit` borne les listes, les totaux restent complets. Les indices commencent à zéro. Une valeur nulle signifie que la mesure ne s’applique pas ou que le contrôle est désactivé. Les contacts et auto-intersections comparent les triangles sans sommet commun. Les recouvrements UV mesurent les paires d’intérieurs qui se chevauchent sur UV0. La densité suppose une carte carrée. Décider manuellement quels contacts, trous ou superpositions sont voulus.
+- **Orientation et congés**. `mesh.repair_orientation` propose le nombre minimal d’inversions locales par composante. `apply=True` les applique avec annulation possible. La commande conserve les normales personnalisées et le sens global. `modifier.add` accepte le type `bevel` avec `radius`, `segments`, `angle`, `smooth` et `clamp` dans le repère local. Les couleurs et UV1 des nouvelles surfaces sont interpolées depuis le triangle le plus proche. Contrôler les coutures après modification.
+- **Attributs**. `mesh.create` accepte `uv1` en plus de `uv`, ainsi que `colors` par sommet ou `corner_colors` par coin de polygone. `mesh.read` renvoie les valeurs RGBA linéaires dans [0, 1] sur les sommets dédoublés. `Client.ice_mesh` encode le profil opaque `qanga.ice.v1` depuis la courbure normalisée et l’épaisseur mesurée en centimètres. Les métadonnées des matériaux GLB décrivent les canaux de `COLOR_0`. L’alpha au carré multiplié par `spanCm` redonne l’épaisseur bornée. Un consommateur générique peut multiplier la couleur par le masque. Configurer le matériau cible pour lire des données.
+- **Projection**. `material.bake_high_to_low` renvoie `miss_mask`, blanc pour les rayons manqués. Avec `transfer_material=True`, le calcul réutilise les impacts pour la couleur, l’ORM et les éventuels `source_mesh_maps` et `vertex_colors`. La projection utilise UV0 avec répétition, sans transformation. Aplatir au préalable les revêtements complexes. Les masques de la source restent séparés de la nouvelle carte `mesh_maps`.
 
 ## MCP local {#mcp}
 

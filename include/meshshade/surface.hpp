@@ -10,7 +10,10 @@ struct SurfacePoint {
     Vertex vertex;
     std::uint32_t triangle{};
     float distance{};
+    glm::vec3 weights{};
 };
+
+void project_channels(std::shared_ptr<const Mesh> source, Mesh& target);
 
 class MeshSurface {
 public:

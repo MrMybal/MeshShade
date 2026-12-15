@@ -1,6 +1,6 @@
 # Décalques MeshShade · Proposition d’échange pour Shaderixel
 
-MeshShade 0.13.0 lit directement une image PNG RGBA ou un fichier JSON de matériau par décalque. Ce format est implémenté dans MeshShade. Sa prise en charge par Shaderixel reste à coordonner.
+MeshShade 0.14.0 lit directement une image PNG RGBA ou un fichier JSON de matériau par décalque. Ce format est implémenté dans MeshShade. Sa prise en charge par Shaderixel reste à coordonner.
 
 ## Un matériau par fichier
 

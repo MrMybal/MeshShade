@@ -169,6 +169,213 @@ class Client:
         return self.invoke("socket.snap", id=obj, socket=socket, target=target,
                            target_socket=target_socket, turn=turn, gap=gap)
 
+    def transfer_attributes(self, source, target, *, apply=False, materials="none", **options):
+        """Preview distances or transfer linear RGBA, mask, UV1 and polygon slots.
+
+        "atlas" names individual slots while retaining a shared baked target atlas.
+        "copy" copies the original bindings and assumes a compatible target UV0.
+        Provide max_distance in metres to reject any unmatched sample atomically.
+        """
+        return self.invoke("mesh.transfer_attributes", source=source, target=target,
+                           materials=materials, apply=apply, **options)
+
+    def boolean(self, obj, operand, operation, *, resolution=96, smooth=0, apply=False):
+        """Native voxel union, difference or intersection, with preview by default."""
+        if operation not in ("union", "difference", "intersection"):
+            raise ValueError("Choose union, difference or intersection")
+        return self.reconstruct_volume(obj, mode=operation, resolution=resolution,
+                                       operand=operand, smooth=smooth, apply=apply)
+
+    def retopologize(self, obj, *, faces=2000, **options):
+        """Create an independent quad cage with Blender QuadriFlow."""
+        return self.invoke("retopo.auto", target=obj, faces=faces, **options)
+
+    def audit_asset(self, obj, *, uv=True, **limits):
+        """Check topology and visible scene budgets without editing the scene."""
+        topology = self.analyze_topology(obj, intersections=True, uv_overlaps=uv, limit=16)["welded"]
+        budget = self.invoke("scene.budget")
+        failures = [key for key in ("boundary_edges", "winding_conflicts", "non_manifold_edges",
+                                     "degenerate_triangles", "singular_vertices", "self_intersections")
+                    if topology.get(key)]
+        if uv:
+            failures.extend(k for k in ("zero_uv_triangles", "uv_overlap_pairs") if topology.get(k))
+        for key, limit in limits.items():
+            if key not in budget:
+                raise ValueError(f"Unknown scene budget {key}")
+            if budget[key] > limit:
+                failures.append(key)
+        return dict(topology=topology, visible_scene=budget, limits=limits,
+                    issues=failures, passed=not failures)
+
+    def compare_assets(self, source, target, directory, *, view, width=720, height=440):
+        """Render both objects in isolation without mutating visibility or selection."""
+        root = Path(directory).resolve()
+        root.mkdir(parents=True, exist_ok=True)
+        pair = {}
+        for key, obj in (("source", source), ("target", target)):
+            path = root / (key + ".png")
+            if path.exists():
+                raise FileExistsError(path)
+            pair[key] = self.invoke("render.image", path=str(path), isolate=obj, view=view, mode="raster",
+                                    width=width, height=height, samples=1)
+        try:
+            from PIL import Image, ImageChops, ImageStat
+        except ImportError:
+            return pair
+        with Image.open(root / "source.png") as a, Image.open(root / "target.png") as b:
+            stats = ImageStat.Stat(ImageChops.difference(a.convert("RGB"), b.convert("RGB")))
+            pair["mae_rgb_8bit"] = stats.mean
+        return pair
+
+    def finish_asset(self, source, directory, *, target=None, volume=None, quad_faces=None,
+                     resolution=1024, rays=16, front=.05, back=.05, nearest_distance=0,
+                     uv_angles=(45, 38, 28), uv_margin=.002, view=None, fit_bounds=None,
+                     max_nearest_ratio=.25, export=True):
+        """Reconstruct or finish an independent mesh, bake a shared atlas, check and export.
+
+        Uses a new directory. Each scene edit is undoable. If supplied, target must
+        be a disposable, unpainted single-slot copy. Use uv_angles=() to keep UVs.
+        Returns evidence and warnings, including a separate nearest coverage mask.
+        """
+        if target is not None and (volume is not None or quad_faces is not None):
+            raise ValueError("Choose an existing target or generate a new one")
+        if not 0 <= max_nearest_ratio <= 1:
+            raise ValueError("max_nearest_ratio must be in [0,1]")
+        if target is not None:
+            current = next((o for o in self.invoke("scene.inspect")["objects"] if o["id"] == target), None)
+            if not current or target == source or current.get("instance_of") or current["material_count"] != 1:
+                raise ValueError("Supply a distinct, independent single-slot target")
+        volume = dict(volume or {})
+        if fit_bounds is None:
+            fit_bounds = "dimensions" in volume
+        root = Path(directory).resolve()
+        root.mkdir(parents=True, exist_ok=False)
+        report = dict(source=source, fit_bounds=fit_bounds, warnings=[], ready=False)
+        try:
+            if target is None:
+                base = source
+                if volume or quad_faces is None:
+                    report["volume"] = self.reconstruct_volume(source, apply=True, **volume)
+                    base = report["volume"]["id"]
+                    if report["volume"]["odd_columns"]:
+                        report["warnings"].append("odd_columns")
+                target = self.retopologize(base, faces=quad_faces, hide_target=True)["id"] if quad_faces else base
+            report["target"] = target
+            preview = self.repair_orientation(target)
+            if preview["count"]:
+                report["orientation"] = self.repair_orientation(target, apply=True)
+            report["uv_trials"] = []
+            for angle in tuple(uv_angles) or (None,):
+                if angle is not None:
+                    self.unwrap_uv(target, angle=angle, margin=uv_margin)
+                audit = self.analyze_topology(target, uv_overlaps=True, limit=4)["welded"]
+                report["uv_trials"].append(dict(angle=angle, overlaps=audit["uv_overlap_pairs"],
+                                                collapsed=audit["zero_uv_triangles"]))
+                if not audit["uv_overlap_pairs"] and not audit["zero_uv_triangles"]:
+                    break
+            else:
+                raise ValueError("Cannot bake overlapping or collapsed UVs")
+            preview = self.transfer_attributes(source, target, materials="atlas", fit_bounds=fit_bounds)
+            report["preview"] = preview
+            if preview["opposing_normals"]:
+                report["warnings"].append("opposing_normals")
+            bake = self.bake_high_to_low(source, target, root / "Maps", resolution=resolution, rays=rays,
+                                         attach=True, transfer_material=True, prefer_source_masks=True, stabilize_normals=True,
+                                         front=front, back=back, nearest_distance=nearest_distance,
+                                         max_miss_ratio=0, fit_bounds=fit_bounds)
+            report["bake"] = bake
+            if not bake["attached"]:
+                report["warnings"].append("incomplete_coverage")
+                return report
+            if bake["nearest_texels"] > bake["texels"] * max_nearest_ratio:
+                report["warnings"].append("nearest_coverage")
+            report["transfer"] = self.transfer_attributes(source, target, materials="atlas",
+                                                          fit_bounds=fit_bounds, apply=True)
+            report["audit"] = self.audit_asset(target)
+            if view is not None:
+                report["comparison"] = self.compare_assets(source, target, root, view=view)
+            if export:
+                self.invoke("scene.export_file", id=target, path=str(root / "surface.glb"), animation=False)
+            report["ready"] = report["audit"]["passed"] and not report["warnings"]
+            return report
+        except Exception as exc:
+            report["failure"] = str(exc)
+            raise
+        finally:
+            (root / "report.json").write_text(json.dumps(report, indent=2, ensure_ascii=False), encoding="utf-8")
+
+    def unwrap_uv(self, obj, *, angle=45, margin=.025):
+        """Use Blender's Smart UV Project with an angle in degrees after reconstructing a surface."""
+        return self.invoke("mesh.blender_edit", id=obj, method="uv", value=angle, uv_margin=margin)
+
+    def generate_lods(self, objects, ratios=(.65, .35), *, sharp_angle=50, distances=None):
+        """Generate hidden levels. Constrained levels may retain more triangles."""
+        options = {} if distances is None else {"distances": list(distances)}
+        return self.invoke("mesh.generate_lods", ids=list(objects), ratios=list(ratios), sharp_angle=sharp_angle, **options)
+
+    def reconstruct_volume(self, obj, *, mode="solid", resolution=96, apply=False, **options):
+        """Preview voxel silhouettes or create a new surface and hide the original.
+
+        Use protect=[dict(min=[...], max=[...])] in original object space.
+        Set mode="base" to extend the occupied columns toward the local floor.
+        UVs and masks need reprojection on the new untextured mesh.
+        """
+        return self.invoke("mesh.reconstruct_volume", id=obj, mode=mode, resolution=resolution,
+                           apply=apply, **options)
+
+    def instance(self, source, offset=(0, 0, 0), **options):
+        """Share evaluated geometry and sockets with independent material slots and placement."""
+        return self.invoke("object.duplicate", id=source, offset=offset, linked=True, **options)["id"]
+
+    def detach(self, obj):
+        return self.invoke("object.detach", id=obj)
+
+    def assemble(self, layout, modules):
+        """Load a metre layout with named placements and pairs of socket endpoints."""
+        if not isinstance(layout, dict):
+            layout = json.loads(Path(layout).read_bytes())
+        if layout.get("unit", "m") != "m":
+            raise ValueError("Convert the layout to metres first")
+        return self.invoke("scene.assemble", modules={k:str(Path(v).resolve()) for k,v in modules.items()},
+                           instances=layout["instances"], links=layout.get("links", []))
+
+    def refresh_source(self, obj, path, *, apply=False):
+        """Preview impact on sockets and links before applying the replacement."""
+        return self.invoke("object.refresh_source", id=obj, path=str(Path(path).resolve()), apply=apply)
+
+    def ice_mesh(self, name, positions, indices, normals, curvature, thickness_cm, **options):
+        """Create opaque qanga.ice.v1 masks from measured values in local Z-up space.
+
+        Supply normalized curvature (flat = 0.5) and thickness in cm per vertex.
+        Geometry is in metres. No thickness is inferred from AO or bounding boxes.
+        """
+        if not positions or any(len(values) != len(positions) for values in (normals, curvature, thickness_cm)):
+            raise ValueError("Supply a normal, curvature and thickness for each position")
+        z_min = min(p[2] for p in positions)
+        size = [max(col) - min(col) for col in zip(*positions)]
+        span_cm = 100 * max(size)
+        if span_cm <= 0 or any(not math.isfinite(t) or t < 0 for t in thickness_cm):
+            raise ValueError("Expected a positive span and non-negative thickness")
+        if any(math.hypot(*n) == 0 for n in normals):
+            raise ValueError("Expected nonzero local normals")
+        colors = [[r, .5 + .5 * n[2] / math.hypot(*n), (p[2] - z_min) / size[2] if size[2] else 0,
+                   math.sqrt(min(1., t / span_cm))]
+                  for p, n, r, t in zip(positions, normals, curvature, thickness_cm)]
+        return self.invoke("mesh.create", name=name, positions=positions, indices=indices, normals=normals,
+                           colors=colors, mask_profile="qanga.ice.v1", **options)["id"]
+
+    def analyze_topology(self, obj, *, tolerance=0, intersections=False, uv_overlaps=False, **options):
+        """Read-only audit. Tolerance is local metres, zero means exact position.
+        Contact IDs are representative triangle indices in component_details.
+        Null measurements mean unchecked or not applicable.
+        """
+        return self.invoke("mesh.analyze_topology", id=obj, tolerance=tolerance, intersections=intersections,
+                           uv_overlaps=uv_overlaps, **options)
+
+    def repair_orientation(self, obj, *, apply=False):
+        """Preview inconsistent face winding. Explicit application is undoable."""
+        return self.invoke("mesh.repair_orientation", id=obj, apply=apply)
+
     def bevel(self, obj, radius, *, segments=4, angle=30, edges=None, **options):
         """Native bevel in metres. Choose explicit vertex pairs or a dihedral threshold."""
         if edges is not None:
@@ -187,7 +394,9 @@ class Client:
         """Project evaluated high detail onto the low UVs. front and back are in metres.
 
         Use a new or empty folder. Normal maps default to DirectX. Pass
-        directx_normal=False for OpenGL. Check result["misses"] before shipping.
+        directx_normal=False for OpenGL. Check misses and the white pixels of
+        miss_mask. transfer_material=True also projects base color, ORM and
+        available vertex or mesh masks from the actual high-poly hits.
         """
         return self.invoke("material.bake_high_to_low", high=high, low=low,
                            directory=str(Path(directory).resolve()), resolution=resolution,
@@ -210,6 +419,74 @@ class Client:
         if obj is not None:
             options["id"] = obj
         return self.invoke("decal.mesh", **decal_input(image), **options)["id"]
+
+    def export_unreal_assembly(self, directory, *, objects=None, ucx=None, hierarchical=False):
+        """Package one local FBX per source, optional LODs, collisions and grouped placements.
+
+        Pass a mapping from source IDs to local UCX boxes. Unreal import only
+        creates content assets, never places or saves actors in the open level.
+        """
+        import hashlib
+        import shutil
+        root = Path(directory).resolve()
+        root.mkdir(parents=True, exist_ok=False)
+        scene = self.invoke("scene.inspect")
+        items = {o["id"]: o for o in scene["objects"]}
+        selected = set(objects) if objects is not None else {i for i, o in items.items() if o.get("visible", True)}
+        if not selected or not selected.issubset(items):
+            raise ValueError("Select existing static placements")
+        sources, groups, textures = {}, {}, {}
+        warnings = []
+        for obj_id in sorted(selected):
+            o = items[obj_id]
+            if any(k in o for k in ("decal", "rig", "keyframes", "lod_of")):
+                raise ValueError("Use static base meshes, not decals, animations or individual levels")
+            source = o.get("instance_of", obj_id)
+            if source not in sources:
+                stem = f"SM_Mesh_{source}"
+                boxes = (ucx or {}).get(source, [])
+                self.invoke("scene.export_file", id=source, local_fbx_name=stem, animation=False,
+                            path=str(root / (stem + ".fbx")), ucx=boxes)
+                levels = sorted((x for x in items.values() if x.get("lod_of") == source),
+                                key=lambda x: x["lod_distance"])
+                record = dict(id=source, name=stem, label=items[source]["name"], lods=[])
+                for i, lod in enumerate(levels, 1):
+                    name = f"{stem}_LOD{i}"
+                    self.invoke("scene.export_file", id=lod["id"], local_fbx_name=name,
+                                path=str(root / (name + ".fbx")), animation=False)
+                    record["lods"].append(dict(name=name, distance_m=lod["lod_distance"]))
+                sources[source] = record
+            mats = []
+            for slot in [o["material"], *o.get("extra_materials", [])]:
+                m = {k: slot[k] for k in ("name", "color", "metallic", "roughness") if k in slot}
+                maps = slot.get("textures", {})
+                if any(k in slot for k in ("coating", "paint_channels", "parallax")) or "occlusion" in maps:
+                    warnings.append(f"{obj_id} / {slot.get('name', '')}: export uses base PBR only")
+                for key in ("base_color", "normal", "orm", "emissive"):
+                    if key not in maps:
+                        continue
+                    src = Path(maps[key])
+                    if src not in textures:
+                        digest = hashlib.sha256(src.read_bytes()).hexdigest()
+                        filename = "T_" + digest + ".png"
+                        if not (root / filename).exists():
+                            shutil.copyfile(src, root / filename)
+                        textures[src] = filename
+                    m[key] = textures[src]
+                m["directx"] = maps.get("directx_normal", False)
+                m["mr_only"] = maps.get("mr_only", False)
+                mats.append(m)
+            key = (source, json.dumps(mats, sort_keys=True))
+            group = groups.setdefault(key, dict(source=source, materials=mats, placements=[]))
+            for i in range(o["array_count"]):
+                pos = [p + i * d for p, d in zip(o["position"], o["array_step"])]
+                group["placements"].append(dict(id=obj_id, name=o["name"], location=pos,
+                                                scale=o.get("scale", [1, 1, 1]), rotation=o.get("rotation", [0, 0, 0])))
+        package = dict(format="MeshShade.Assembly.1", unit="m", component="HISM" if hierarchical else "ISM",
+                       sources=list(sources.values()), groups=list(groups.values()), warnings=warnings)
+        shutil.copyfile(Path(__file__).with_name("unreal_assembly.py"), root / "unreal_assembly.py")
+        (root / "assembly.json").write_text(json.dumps(package, ensure_ascii=False, indent=2), encoding="utf-8")
+        return package
 
     def export_decals(self, directory, *, glb=True, unreal=False):
         """Create a new, relocatable folder. Mesh exports use local Blender."""
@@ -243,3 +520,93 @@ def projector_rotation(normal):
     horizontal = math.hypot(x, y)
     return [math.degrees(math.atan2(horizontal, z)), 0,
             math.degrees(math.atan2(x, -y)) if horizontal else 0]
+
+
+class ShaderixelLive:
+    """Explicit, single-document bridge to a new Paint 3D fill. No background writes on project open."""
+
+    def __init__(self, client, obj, cli, pid, *, slot=0):
+        import uuid
+        self.client, self.obj, self.slot = client, obj, slot
+        self.command = [str(cli), "--instance", str(int(pid)), "invoke"]
+        self.label = "MeshShade_" + uuid.uuid4().hex[:12]
+        self.last = self._local()
+        self.document = self._call("document.info")["name"]
+        self.mesh = self._call("paint3d.info")["mesh"]
+        self.tab = self._call("document.list")["active"]
+        fill = self._call("paint3d.material", action="fill", name=self.label, fullMask=True,
+                          baseColor=list(self.last[:3]), roughness=self.last[3], metallic=self.last[4])
+        self.layer = fill["id"]
+        # Shaderixel allocates the three fill layers in base, roughness, metallic order.
+        # Verify the IDs, kind, initial values and dedicated name before writing.
+        layers = self._layers()
+        self.ids = tuple(sorted(layers))
+        if len(self.ids) != 3 or self.ids[0] != fill["activeLayer"] or not self._same(self.last, self._remote(layers)):
+            raise ValueError("Unexpected Paint 3D fill layout")
+
+    def _call(self, tool, **params):
+        proc = subprocess.run([*self.command, tool, "-"], input=json.dumps(params).encode("utf-8"),
+                              capture_output=True, timeout=15)
+        result = json.loads(proc.stdout or proc.stderr)
+        if proc.returncode or "error" in result:
+            raise RuntimeError(result.get("error", tool))
+        return result
+
+    def _layers(self):
+        if self._call("document.list")["active"] != self.tab:
+            raise RuntimeError("Shaderixel tab changed")
+        doc = self._call("document.info")
+        if doc["name"] != self.document:
+            raise RuntimeError("Shaderixel document changed")
+        return {x["id"]: x["effect"]["params"]["color"] for x in doc["layers"]
+                if x["name"] == self.label and x.get("effect", {}).get("effect") == "solid_color"}
+
+    def _local(self):
+        objects = self.client.invoke("scene.inspect")["objects"]
+        item = next((o for o in objects if o["id"] == self.obj), None)
+        if not item:
+            raise RuntimeError("Linked MeshShade object is missing")
+        mat = [item["material"], *item.get("extra_materials", [])][self.slot]
+        return tuple(mat["color"]) + (mat["roughness"], mat["metallic"])
+
+    def _remote(self, layers):
+        if tuple(sorted(layers)) != self.ids:
+            raise RuntimeError("Shaderixel layer binding changed")
+        a, b, c = self.ids
+        return tuple(layers[a][:3]) + (layers[b][0], layers[c][0])
+
+    @staticmethod
+    def _same(a, b):
+        return all(abs(x-y) < 1e-5 for x, y in zip(a, b))
+
+    def tick(self):
+        """Merge disjoint edits. Stop before writing if both sides changed a channel differently."""
+        local = self._local()
+        layers = self._layers()
+        remote = self._remote(layers)
+        merged = []
+        for i, (a, b, base) in enumerate(zip(local, remote, self.last)):
+            if abs(a-b) >= 1e-5 and abs(a-base) >= 1e-5 and abs(b-base) >= 1e-5:
+                raise RuntimeError(f"Concurrent edit to channel {i}. Reconcile before resuming the link")
+            merged.append(a if abs(a-base) >= 1e-5 else b)
+        push, pull = not self._same(remote, merged), not self._same(local, merged)
+        if push:
+            if self._layers() != layers:
+                raise RuntimeError("Shaderixel changed during synchronization")
+            for idx, value in zip(self.ids, (merged[:3], [merged[3]]*3, [merged[4]]*3)):
+                if not self._same(layers[idx][:3], value):
+                    self._call("layer.update", id=idx, params={"color": value+[layers[idx][3]]})
+            if not self._same(self._remote(self._layers()), merged):
+                raise RuntimeError("Shaderixel did not accept all channel changes")
+        if pull:
+            if not self._same(local, self._local()):
+                raise RuntimeError("MeshShade changed during synchronization")
+            self.client.invoke("material.set", id=self.obj, slot=self.slot, color=merged[:3],
+                               roughness=merged[3], metallic=merged[4])
+        self.last = tuple(merged)
+        return dict(to_shaderixel=push, to_meshshade=pull, values=merged)
+
+    def watch(self, stop_event, interval=.5):
+        """Poll on the calling thread. Stop via threading.Event or interrupt."""
+        while not stop_event.wait(max(.1, interval)):
+            self.tick()

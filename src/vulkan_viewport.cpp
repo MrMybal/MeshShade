@@ -12,6 +12,8 @@
 #include <glm/geometric.hpp>
 #include <glm/gtc/matrix_inverse.hpp>
 #include <algorithm>
+#include <map>
+#include <glm/gtc/quaternion.hpp>
 #include <array>
 #include <bit>
 #include <unordered_map>
@@ -69,7 +71,8 @@ struct Range {
 struct Frame {
     VkFramebuffer framebuffer{};
     Image depth, color;
-    Buffer geometry, path_data, lights, texture_upload;
+    Buffer geometry, instances, path_data, lights, texture_upload;
+    std::uint64_t raster_triangles{}, raster_draws{};
     std::uint64_t lights_revision = std::numeric_limits<std::uint64_t>::max();
     std::uint64_t material_revision = std::numeric_limits<std::uint64_t>::max();
     VkDescriptorSet path_set{};
@@ -202,6 +205,7 @@ struct VulkanViewport::Impl {
     void clear_frames() {
         for (auto& frame : frames) {
             release(frame.geometry);
+            release(frame.instances);
             release(frame.path_data);
             release(frame.lights);
             release(frame.texture_upload);
@@ -545,18 +549,23 @@ struct VulkanViewport::Impl {
             VkPipelineShaderStageCreateInfo{VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
                 nullptr, 0, VK_SHADER_STAGE_FRAGMENT_BIT, modules.fragment, "fragmentMain", nullptr},
         };
-        const VkVertexInputBindingDescription binding{0, sizeof(Vertex), VK_VERTEX_INPUT_RATE_VERTEX};
+        const VkVertexInputBindingDescription bindings[]{
+            {0,sizeof(Vertex),VK_VERTEX_INPUT_RATE_VERTEX},{1,sizeof(glm::vec4)*4,VK_VERTEX_INPUT_RATE_INSTANCE}};
         const std::array attributes{
             VkVertexInputAttributeDescription{0, 0, VK_FORMAT_R32G32B32_SFLOAT, offsetof(Vertex, position)},
             VkVertexInputAttributeDescription{1, 0, VK_FORMAT_R32G32B32_SFLOAT, offsetof(Vertex, normal)},
             VkVertexInputAttributeDescription{2, 0, VK_FORMAT_R32G32_SFLOAT, offsetof(Vertex, uv)},
             VkVertexInputAttributeDescription{3, 0, VK_FORMAT_R32_SFLOAT, offsetof(Vertex, mask)},
             VkVertexInputAttributeDescription{4, 0, VK_FORMAT_R32_SFLOAT, offsetof(Vertex, wear)},
+            VkVertexInputAttributeDescription{5,1,VK_FORMAT_R32G32B32A32_SFLOAT,0},
+            VkVertexInputAttributeDescription{6,1,VK_FORMAT_R32G32B32A32_SFLOAT,16},
+            VkVertexInputAttributeDescription{7,1,VK_FORMAT_R32G32B32A32_SFLOAT,32},
+            VkVertexInputAttributeDescription{8,1,VK_FORMAT_R32G32B32A32_SFLOAT,48},
         };
         VkPipelineVertexInputStateCreateInfo vertex{};
         vertex.sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO;
-        vertex.vertexBindingDescriptionCount = use_path ? 0 : 1;
-        vertex.pVertexBindingDescriptions = &binding;
+        vertex.vertexBindingDescriptionCount = use_path ? 0 : 2;
+        vertex.pVertexBindingDescriptions = bindings;
         vertex.vertexAttributeDescriptionCount = use_path ? 0 : static_cast<std::uint32_t>(attributes.size());
         vertex.pVertexAttributeDescriptions = attributes.data();
         VkPipelineInputAssemblyStateCreateInfo assembly{};
@@ -763,19 +772,34 @@ struct VulkanViewport::Impl {
 
 #include "vulkan_ray_query.inl"
 
-    void upload(Frame& frame, const Scene& scene) {
-        const auto visible_mesh = [](const Object& object) -> std::shared_ptr<const Mesh> {
-            return object.visible ? render_mesh(object) : nullptr;
-        };
-        if (frame.geometry.handle && std::ranges::equal(frame.uploaded, scene.objects, {}, std::identity{}, visible_mesh))
-            return;
-        std::size_t vertices = ground.size(), indices = ground_indices.size();
-        for (const auto& object : scene.objects) {
-            if (!object.visible) continue;
-            const auto& mesh = *render_mesh(object);
-            vertices += mesh.vertices.size();
-            indices += mesh.indices.size();
+    void upload(Frame& frame, const Scene& scene,glm::vec3 eye) {
+        // Only raster rendering substitutes hidden distance levels. Never change the editable scene.
+        std::vector<std::shared_ptr<const Mesh>> visible;
+        std::map<const Mesh*,std::size_t> shared;
+        std::size_t vertices=ground.size(),indices=ground_indices.size();
+        for (const auto& obj:scene.objects) {
+            if (!obj.visible) {visible.push_back(nullptr);continue;}
+            const bool local=render_mesh(obj)==effective_mesh(obj);
+            auto mesh=local?local_mesh(obj):render_mesh(obj);
+            if (local && !obj.decal && !obj.rig && !obj.lod_of) {
+                const auto distance=glm::distance(obj.position,eye);
+                float best=0;
+                for (const auto& level:scene.objects) {
+                    if (!level.lod_of || level.visible || level.lod_distance>distance || level.lod_distance<=best ||
+                        (level.lod_of!=obj.id && level.lod_of!=obj.instance_of) || level.material_count()>obj.material_count()) continue;
+                    mesh=modified_mesh(level);
+                    best=level.lod_distance;
+                }
+            }
+            visible.push_back(mesh);
+            if (shared.emplace(mesh.get(),0).second) {
+                vertices+=mesh->vertices.size();
+                indices+=mesh->indices.size();
+            }
         }
+        if (frame.geometry.handle && frame.uploaded==visible) return;
+        if (vertices>INT32_MAX || indices>UINT32_MAX) throw std::runtime_error("Raster index capacity exceeded");
+        shared.clear();
         const auto bytes = vertices * sizeof(Vertex) + indices * sizeof(std::uint32_t);
         reserve(frame.geometry, bytes, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT);
         frame.index_offset = vertices * sizeof(Vertex);
@@ -785,20 +809,17 @@ struct VulkanViewport::Impl {
         std::memcpy(index_data, ground_indices.data(), sizeof(ground_indices));
         vertices = ground.size();
         indices = ground_indices.size();
-        frame.uploaded.clear();
+        frame.uploaded=std::move(visible);
         frame.ranges.clear();
-        for (const auto& object : scene.objects) {
-            if (!object.visible) {
-                frame.ranges.push_back({});
-                frame.uploaded.push_back(nullptr);
+        frame.ranges.reserve(frame.uploaded.size());
+        for (const auto& ptr:frame.uploaded) {
+            if (!ptr || ptr->indices.empty()) {frame.ranges.emplace_back();continue;}
+            const auto [it,first_mesh]=shared.emplace(ptr.get(),frame.ranges.size());
+            if (!first_mesh) {
+                frame.ranges.push_back(frame.ranges[it->second]);
                 continue;
             }
-            const auto& mesh = *render_mesh(object);
-            if (mesh.indices.empty()) {
-                frame.ranges.emplace_back();
-                frame.uploaded.push_back(render_mesh(object));
-                continue;
-            }
+            const auto& mesh=*ptr;
             std::memcpy(vertex_data + vertices * sizeof(Vertex), mesh.vertices.data(),
                         mesh.vertices.size() * sizeof(Vertex));
             // Group polygon indices by material without changing the editable mesh or vertex order.
@@ -829,7 +850,6 @@ struct VulkanViewport::Impl {
                     source += width;
                 }
             }
-            frame.uploaded.push_back(render_mesh(object));
             vertices += mesh.vertices.size();
             indices += mesh.indices.size();
         }
@@ -838,11 +858,16 @@ struct VulkanViewport::Impl {
     void prepare_atlas(const Scene& scene, VkCommandBuffer command, Frame& frame) {
         std::vector<std::shared_ptr<const TextureSet>> textures;
         std::unordered_map<const TextureSet*, std::size_t> indices;
+        std::map<decltype(TextureSet::images),std::size_t> shared_sets;
         for (const auto& object : scene.objects) {
             if (!object.visible) continue;
             for (std::size_t slot = 0; slot < object.material_count(); ++slot) {
                 const auto& set = object.material_at(slot).textures;
-                if (set && indices.emplace(set.get(), textures.size() * TextureSet::layers).second) textures.push_back(set);
+                if (!set || indices.contains(set.get())) continue;
+                // Separate material records can refer to the same immutable decoded images.
+                const auto [it,first]=shared_sets.emplace(set->images,textures.size()*TextureSet::layers);
+                if (first) textures.push_back(set);
+                indices.emplace(set.get(),it->second);
             }
         }
         if (!atlas.handle || textures != atlas_contents) {
@@ -956,8 +981,9 @@ struct VulkanViewport::Impl {
                 for (auto& f : frames) f.lights_revision = std::numeric_limits<std::uint64_t>::max();
             atlas_regions = std::move(metadata);
             atlas_contents = std::move(textures);
-            atlas_indices = std::move(indices);
         }
+        // Aliases can change even when no new atlas upload is needed.
+        atlas_indices = std::move(indices);
         if (!frame.path_set) {
             VkDescriptorSetAllocateInfo info{};
             info.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
@@ -1032,6 +1058,7 @@ struct VulkanViewport::Impl {
         if (smart_revision == revision) return;
         smart_slots.assign(scene.objects.size(), {});
         smart_layers.clear();
+        std::map<std::tuple<float,int,int>,int> parallax_slots;
         for (std::size_t i = 0; i < scene.objects.size(); ++i) {
             const auto& object = scene.objects[i];
             smart_slots[i].assign(object.material_count(), -1);
@@ -1041,6 +1068,11 @@ struct VulkanViewport::Impl {
                 const bool pom = mat.parallax.depth > 0 && mat.unpainted_textures && mat.texture_files &&
                                  mat.texture_files->contains("height");
                 if (!pom && !mat.coating && !mat.shaderixel) continue;
+                if (pom && !mat.coating && !mat.shaderixel) {
+                    const auto key=std::tuple{mat.parallax.depth,mat.parallax.min_steps,mat.parallax.max_steps};
+                    const auto [it,first]=parallax_slots.emplace(key,static_cast<int>(26+smart_layers.size()));
+                    if (!first) {smart_slots[i][slot]=it->second;continue;}
+                }
                 // Immediately before every smart-material record, including height-only slots.
                 smart_layers.push_back({pom ? mat.parallax.depth : 0.f, float(mat.parallax.min_steps),
                                         float(mat.parallax.max_steps), 0.f});
@@ -1182,7 +1214,7 @@ struct VulkanViewport::Impl {
         return true;
     }
 
-    void draw_scene(VkCommandBuffer cmd, const Frame& frame, const Scene& scene, const VkRect2D& scissor,
+    void draw_scene(VkCommandBuffer cmd, Frame& frame, const Scene& scene, const VkRect2D& scissor,
                     const ViewCamera& camera, bool use_path, bool hardware, int samples = 3,
                     bool accumulate = false) {
         if (!scissor.extent.width || !scissor.extent.height) return;
@@ -1205,48 +1237,82 @@ struct VulkanViewport::Impl {
         }
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
         vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0, 1, &frame.path_set, 0, nullptr);
-        const VkDeviceSize start = 0;
-        vkCmdBindVertexBuffers(cmd, 0, 1, &frame.geometry.handle, &start);
-        vkCmdBindIndexBuffer(cmd, frame.geometry.handle, frame.index_offset, VK_INDEX_TYPE_UINT32);
-        PushConstants push{camera.clip, {0, 0, 0, 2}, {}, {camera.eye, 0}, {-1, -1, 0, 0}};
-        const auto draw = [&](Range range) {
-            vkCmdPushConstants(cmd, layout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
-                               0, sizeof(push), &push);
-            vkCmdDrawIndexed(cmd, range.count, 1, range.first, range.vertex, 0);
+        struct Instance {
+            glm::vec4 offset{};
+            glm::vec4 x{1,0,0,1},y{0,1,0,1},z{0,0,1,1};
         };
-        draw({0, 6, 0});
-        const auto draw_object = [&](std::size_t i) {
-            const auto& object = scene.objects[i];
-            push.extra.z = object.decal ? 1.f + object.decal->opacity : 0.f;
-            for (std::size_t slot = 0; slot < frame.ranges[i].size(); ++slot) {
-                const auto& range = frame.ranges[i][slot];
+        struct Batch {
+            Range range;
+            PushConstants constants;
+            std::vector<Instance> transforms;
+        };
+        std::vector<Batch> batches;
+        std::map<std::pair<std::uint32_t,std::array<std::uint32_t,32>>,std::size_t> identical;
+        frame.raster_triangles=frame.raster_draws=0;
+        PushConstants push{camera.clip, {0, 0, 0, 2}, {}, {camera.eye, 0}, {-1, -1, 0, 0}};
+        batches.push_back({{0,6,0},push,{Instance{}}});
+        const auto append=[&](std::size_t i) {
+            const auto& object=scene.objects[i];
+            Instance transform;
+            if (render_mesh(object)==effective_mesh(object)) {
+                const auto rotation=object_orientation(object.rotation);
+                transform.x={rotation*glm::vec3(1,0,0),object.scale.x};
+                transform.y={rotation*glm::vec3(0,1,0),object.scale.y};
+                transform.z={rotation*glm::vec3(0,0,1),object.scale.z};
+            }
+            push.extra.z=object.decal?1.f+object.decal->opacity:0.f;
+            push.offset_and_mode.w=object.show_skin_weights?3.f:object.id==scene.selected?1.f:0.f;
+            for (std::size_t slot=0;slot<frame.ranges[i].size();++slot) {
+                const auto& range=frame.ranges[i][slot];
                 if (!range.count) continue;
-                const auto& mat = object.material_at(slot);
-                push.color_and_roughness = {mat.render_color(), mat.render_roughness()};
-                push.eye_and_metallic.w = mat.render_metallic();
-                push.extra.x = mat.textures ? static_cast<float>(atlas_indices.at(mat.textures.get())) : -1.f;
-                push.extra.y = static_cast<float>(smart_slots[i][slot]);
-                const float selected = object.show_skin_weights ? 3.0f : object.id == scene.selected ? 1.0f : 0.0f;
-                for (std::uint32_t copy = 0; copy < object.array_count; ++copy) {
-                    push.offset_and_mode = {object.position + object.array_step * static_cast<float>(copy),
-                                            selected};
-                    draw(range);
+                const auto& mat=object.material_at(slot);
+                push.color_and_roughness={mat.render_color(),mat.render_roughness()};
+                push.eye_and_metallic.w=mat.render_metallic();
+                push.extra.x=mat.textures?static_cast<float>(atlas_indices.at(mat.textures.get())):-1.f;
+                push.extra.y=static_cast<float>(smart_slots[i][slot]);
+                auto index=batches.size();
+                if (!object.decal) {
+                    const auto key=std::make_pair(range.first,std::bit_cast<std::array<std::uint32_t,32>>(push));
+                    index=identical.try_emplace(key,index).first->second;
+                }
+                if (index==batches.size()) batches.push_back({range,push,{}});
+                for (std::uint32_t copy=0;copy<object.array_count;++copy) {
+                    transform.offset={object.position+object.array_step*float(copy),0};
+                    batches[index].transforms.push_back(transform);
+                    frame.raster_triangles+=range.count/3;
                 }
             }
         };
         std::vector<std::size_t> overlays;
-        for (std::size_t i = 0; i < scene.objects.size(); ++i) {
-            if (!scene.objects[i].visible) continue;
+        for (std::size_t i=0;i<scene.objects.size();++i) if (scene.objects[i].visible) {
             if (scene.objects[i].decal) overlays.push_back(i);
-            else draw_object(i);
+            else append(i);
         }
-        if (!overlays.empty()) {
-            std::stable_sort(overlays.begin(), overlays.end(), [&](auto a, auto b) {
-                return scene.objects[a].decal->order < scene.objects[b].decal->order;
-            });
-            vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, decal_pipeline);
-            for (auto i : overlays) draw_object(i);
+        const auto first_overlay=batches.size();
+        std::stable_sort(overlays.begin(),overlays.end(),[&](auto a,auto b) {
+            return scene.objects[a].decal->order<scene.objects[b].decal->order;
+        });
+        for (auto i:overlays) append(i);
+        std::size_t count=0;
+        for (const auto& batch:batches) count+=batch.transforms.size();
+        if (count>UINT32_MAX) throw std::runtime_error("Too many raster instances");
+        reserve(frame.instances,count*sizeof(Instance),VK_BUFFER_USAGE_VERTEX_BUFFER_BIT);
+        const VkDeviceSize starts[]{0,0};
+        const VkBuffer bindings[]{frame.geometry.handle,frame.instances.handle};
+        vkCmdBindVertexBuffers(cmd,0,2,bindings,starts);
+        vkCmdBindIndexBuffer(cmd,frame.geometry.handle,frame.index_offset,VK_INDEX_TYPE_UINT32);
+        std::uint32_t first=0;
+        for (std::size_t i=0;i<batches.size();++i) {
+            if (i==first_overlay) vkCmdBindPipeline(cmd,VK_PIPELINE_BIND_POINT_GRAPHICS,decal_pipeline);
+            const auto& batch=batches[i];
+            const auto& range=batch.range;
+            const auto size=static_cast<std::uint32_t>(batch.transforms.size());
+            std::memcpy(frame.instances.mapped+first*sizeof(Instance),batch.transforms.data(),size*sizeof(Instance));
+            vkCmdPushConstants(cmd,layout,VK_SHADER_STAGE_VERTEX_BIT|VK_SHADER_STAGE_FRAGMENT_BIT,0,sizeof(push),&batch.constants);
+            vkCmdDrawIndexed(cmd,range.count,size,range.first,range.vertex,first);
+            first+=size;
         }
+        frame.raster_draws=batches.size()-1;
     }
 
 #include "vulkan_denoise.inl"
@@ -1317,7 +1383,7 @@ struct VulkanViewport::Impl {
         auto& swap_frame = swap.Frames[swap.FrameIndex];
         auto& frame = frames[swap.FrameIndex];
         check(vkWaitForFences(device, 1, &swap_frame.Fence, VK_TRUE, UINT64_MAX));
-        if (!use_path) upload(frame, scene);
+        if (!use_path) upload(frame, scene,camera.eye);
         check(vkResetCommandPool(device, swap_frame.CommandPool, 0));
         const auto cmd = swap_frame.CommandBuffer;
         VkCommandBufferBeginInfo begin{};

@@ -163,7 +163,7 @@
                     cymcp::PrivateFile bake("decal-export","");
                     const bool fbx=file.extension()==".fbx";
                     auto objects=export_meshes(scene,id,fbx ? std::filesystem::path{} : bake.path().parent_path(),
-                                               context.cancellation,false,!fbx,false,fbx);
+                                               context.cancellation,false,!fbx,false,fbx,!fbx);
                     Json request{{"action","export"},{"path",cymcp::path_utf8(file)},{"objects",std::move(objects)}};
                     run_worker(resources_,"blender_tools.py",request,context,blender);
                 };

@@ -10,6 +10,7 @@
 #include "mesh/Mesh.h"
 
 #include <atomic>
+#include <functional>
 #include <memory>
 
 namespace sx {
@@ -45,8 +46,16 @@ struct BakeOptions {
     bool normal = true, ao = true, curvature = true, thickness = true, height = true, position = false, worldNormal = false;
     int id = -1;  // color ID map: -1 none, 0 mesh parts, 1 materials of the model, 2 UV islands (of the detail model)
     bool matchByName = false;
+    bool stabilizeNormals = false;
     bool strictUV = false; // MeshShade projection: reject overlapping UV interiors and collapsed faces.
     int padding = 16;  // texels painted past the UV islands (dilation)
+    // MeshShade: optional per-hit transfer. The caller owns the RGBA buffers.
+    std::function<void(size_t, u32, float, float, float)> project;
+    std::vector<std::vector<float>*> projectedLayers;
+    std::vector<float>* missMask = nullptr;
+    // Optional bounded nearest-surface recovery, in normalized baker space.
+    std::function<bool(size_t, float3&, u32&, float&, float&, float&)> recover;
+    std::function<float3(u32, float, float, float, float3)> detailNormal;
 };
 
 struct BakeResult {

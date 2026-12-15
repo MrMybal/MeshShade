@@ -692,7 +692,11 @@ struct Editor {
     int bake_resolution = 512, bake_rays = 24;
     std::uint64_t bake_source{};
     float bake_front = .05f, bake_back = .05f;
-    bool bake_attach = true, bake_directx = true;
+    bool bake_attach = true, bake_directx = true, bake_material = false;
+    float lod_angle=50.f, lod_start=10.f, volume_strength=1.f;
+    std::uint64_t detail_source=0;
+    int volume_mode=0, volume_resolution=96, volume_smooth=3;
+    bool audit_intersections = false, audit_uv = false;
     std::string decal_path;
     bool place_projector = false;
     vec3 decal_size{1, .5f, .15f};
@@ -1166,7 +1170,8 @@ struct Editor {
             ImGui::DragFloat("Front / m", &bake_front, .001f, .000001f, 100000.f, "%.6f", ImGuiSliderFlags_AlwaysClamp);
             ImGui::DragFloat("Back / m", &bake_back, .001f, .000001f, 100000.f, "%.6f", ImGuiSliderFlags_AlwaysClamp);
             ImGui::Checkbox("DirectX normal / Unreal", &bake_directx);
-            ImGui::Checkbox("Apply normal, height and masks to low poly", &bake_attach);
+            ImGui::Checkbox("Transfer base color, ORM and source masks", &bake_material);
+            ImGui::Checkbox("Apply baked material maps to low poly", &bake_attach);
         }
         if (active_file == FileAction::bake_maps || active_file == FileAction::bake_detail) {
             ImGui::DragInt("Resolution", &bake_resolution, 8, 64, 8192, "%d px", ImGuiSliderFlags_AlwaysClamp);
@@ -1221,7 +1226,7 @@ struct Editor {
                 params = {{"low", material_target}, {"high", bake_source}, {"slot", inspector.slot},
                           {"directory", std::string(file_path.data())}, {"resolution", bake_resolution},
                           {"rays", bake_rays}, {"front", bake_front}, {"back", bake_back},
-                          {"attach", bake_attach}, {"directx_normal", bake_directx}};
+                          {"attach", bake_attach}, {"directx_normal", bake_directx}, {"transfer_material", bake_material}};
             }
             if (active_file == FileAction::bake_maps) {
                 params["id"] = material_target;

@@ -562,6 +562,7 @@ BakeResult BakeMeshes(const MeshData& low, const MeshData* high, const BakeOptio
     std::vector<float3> TV, BV;
     if (o.normal) Tangents(low, TV, BV);
     const size_t N = (size_t)S * S;
+    if (o.missMask) o.missMask->assign(N, 0.f);
     out.maps.assign(N * 4, 0.0f);
     if (o.normal) out.normal.assign(N * 3, 0.5f);
     if (o.ao) out.ao.assign(N, 1.0f);
@@ -616,6 +617,7 @@ BakeResult BakeMeshes(const MeshData& low, const MeshData* high, const BakeOptio
         const Texel& tx = texels[i];
         float3 p = tx.p, n = tx.n;
         float offset = 0;
+        bool nearest=false;
         u32 dtri = tx.tri;
         float dw0 = tx.w0, dw1 = tx.w1, dw2 = tx.w2;
         if (high) {
@@ -639,12 +641,18 @@ BakeResult BakeMeshes(const MeshData& low, const MeshData* high, const BakeOptio
                 dw0 = 1 - h.u - h.v, dw1 = h.u, dw2 = h.v;
                 n = H.Normal(dtri, dw0, dw1, dw2);
                 offset = Dot(p - tx.p, tx.n);
+            } else if (o.recover && o.recover(tx.idx,p,dtri,dw0,dw1,dw2)) {
+                nearest=true;
+                n = H.Normal(dtri, dw0, dw1, dw2);
+                offset = Dot(p - tx.p, tx.n);
             } else {
+                if (o.missMask) (*o.missMask)[tx.idx] = 1.f;
                 misses.fetch_add(1);
                 dtri = ~0u;
             }
         }
         const bool onDetail = !high || dtri != ~0u;
+        if (high && onDetail && o.project) o.project(tx.idx,dtri,dw0,dw1,dw2);
         const Analyzed& A = onDetail ? D : L;
         if (!onDetail) { dtri = tx.tri; dw0 = tx.w0, dw1 = tx.w1, dw2 = tx.w2; }
         float ao = 1, th = 1;
@@ -685,6 +693,15 @@ BakeResult BakeMeshes(const MeshData& low, const MeshData* high, const BakeOptio
             T = Normalize(T - ln * Dot(ln, T));
             B = B - ln * Dot(ln, B);
             B = Normalize(B - T * Dot(T, B));
+            if (high && onDetail && o.detailNormal) n=o.detailNormal(dtri,dw0,dw1,dw2,n);
+            // Newly filled sides may project onto a back face. Preserve the target's
+            // orientation and fade the tangent perturbation on distant fallback hits.
+            if (o.stabilizeNormals && high && onDetail) {
+                const float facing = std::clamp(Dot(n,ln)*2.f,0.f,1.f);
+                const float fade = nearest ? std::min(1.f,std::max(o.front,o.back)/std::max(Length(p-tx.p),1e-6f)) : 1.f;
+                const float blend=facing*fade;
+                n=Normalize(n*blend+ln*(1.f-blend));
+            }
             float3 ts{Dot(n, T), Dot(n, B), Dot(n, ln)};
             ts = Normalize(ts);
             float* px = &out.normal[(size_t)tx.idx * 3];
@@ -698,6 +715,7 @@ BakeResult BakeMeshes(const MeshData& low, const MeshData* high, const BakeOptio
     Denoise3x3(out.maps, 4, 0, S, filled, texels);
     if (o.ao) Denoise3x3(out.ao, 1, 0, S, filled, texels);
     const int pad = std::max(o.padding, 2);
+    for (auto* layer : o.projectedLayers) Dilate(*layer, 4, S, filled, pad);
     Dilate(out.maps, 4, S, filled, pad);
     if (o.normal) Dilate(out.normal, 3, S, filled, pad);
     if (o.ao) Dilate(out.ao, 1, S, filled, pad);

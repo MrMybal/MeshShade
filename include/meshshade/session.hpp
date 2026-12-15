@@ -19,7 +19,12 @@
 #include <string>
 #include <vector>
 
+namespace cymcp { class PrivateFile; }
 namespace meshshade {
+Mesh simplify_level(const Mesh&, double ratio, double sharp, const cymcp::Cancellation&);
+Mesh volume_surface(const Mesh&, const cymcp::Json&, cymcp::Json& report, const cymcp::Cancellation&, const Mesh* operand=nullptr);
+std::vector<std::uint32_t> orientation_plan(const Mesh& mesh, const cymcp::Cancellation& cancellation);
+cymcp::Json analyze_topology(const Mesh& mesh, const cymcp::Json& options, const cymcp::Cancellation& cancellation);
 
 // Shared Shaderixel mask inputs, independently editable per material slot.
 // Paint, Roughness and Metallic use the normal Material controls.
@@ -60,6 +65,7 @@ struct Material {
     std::shared_ptr<const cymcp::Json> shaderixel;
     std::shared_ptr<const TextureSet> textures;
     std::shared_ptr<const cymcp::Json> texture_files;
+    std::shared_ptr<const cymcp::Json> gltf;
     std::shared_ptr<const PaintStack> paint;
     std::shared_ptr<const TextureSet> unpainted_textures;
 
@@ -92,6 +98,8 @@ struct ModuleSocket {
 
 struct Object {
     std::uint64_t id{};
+    std::uint64_t instance_of{}, lod_of{};
+    float lod_distance{};
     std::string name, source;
     glm::vec3 dimensions{1.0f};
     glm::vec3 position{};
@@ -152,6 +160,7 @@ struct Light {
 
 struct Scene {
     std::vector<Object> objects;
+    std::vector<cymcp::Json> connections;
     std::uint64_t selected{};
     std::uint64_t revision{};
     std::uint64_t content_revision{};
@@ -208,6 +217,7 @@ private:
     void register_plugins();
 
     std::filesystem::path resources_;
+    std::shared_ptr<cymcp::PrivateFile> exchange_assets_;
     mutable std::mutex mutex_;
     mutable std::mutex surface_mutex_;
     std::mutex sync_mutex_;

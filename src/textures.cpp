@@ -4,8 +4,10 @@
 
 #define STB_IMAGE_IMPLEMENTATION
 #define STBI_ONLY_PNG
+#define STBI_ONLY_JPEG
 #define STBI_NO_STDIO
 #include <stb_image.h>
+#include <stb_image_write.h>
 
 #include <algorithm>
 #include <limits>
@@ -69,7 +71,40 @@ std::shared_ptr<const TextureSet> load_textures(const Json& maps) {
     for (std::size_t i = 0; i < TextureSet::layers; ++i)
         if (const auto file = maps.find(TextureSet::names[i]); file != maps.end())
             result->images[i] = read_png(path_of(*file), i == 7 || (i == 1 && result->directx_normal));
+    // glTF permits an independent AO map, or no AO at all. The viewport samples
+    // packed ORM. Never modify the decoded cache or the images used for exchange.
+    if (maps.contains("occlusion") || maps.value("mr_only", false)) {
+        const auto ao = maps.contains("occlusion") ? read_png(path_of(maps.at("occlusion")), false) : nullptr;
+        const auto& mr = *result->images[2];
+        const auto strength = std::clamp(maps.value("occlusion_strength", 1.f), 0.f, 1.f);
+        auto combined = std::make_shared<TextureImage>(mr);
+        if (ao && !maps.contains("orm")) {
+            combined->width = ao->width;
+            combined->height = ao->height;
+            combined->rgba.assign(ao->rgba.size(), 255);
+        }
+        const auto w = combined->width, h = combined->height;
+        for (std::size_t y = 0; y < h; ++y)
+            for (std::size_t x = 0; x < w; ++x) {
+                const int red = ao ? ao->rgba[4 * ((y * ao->height / h) * ao->width + x * ao->width / w)] : 255;
+                combined->rgba[4 * (y * w + x)] = static_cast<std::uint8_t>(255.f - strength * (255 - red) + .5f);
+            }
+        result->images[2] = std::move(combined);
+    }
     return result;
+}
+
+void write_normal_gl(const TextureSet& textures, const std::filesystem::path& path) {
+    // load_textures already flipped the green component for DirectX inputs.
+    const auto& normal = *textures.images[1];
+    std::ofstream out(path, std::ios::binary);
+    const auto write = [](void* stream, void* data, int length) {
+        static_cast<std::ofstream*>(stream)->write(static_cast<const char*>(data), length);
+    };
+    const bool encoded = stbi_write_png_to_func(write, &out, normal.width, normal.height, 4,
+                                                 normal.rgba.data(), normal.width * 4) != 0;
+    out.close();
+    if (!encoded || !out) throw Error("TextureWrite", "Cannot encode OpenGL normal map");
 }
 
 Json shaderixel_files(const std::filesystem::path& directory, const std::string& prefix, bool directx) {

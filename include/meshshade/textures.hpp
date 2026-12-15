@@ -8,6 +8,7 @@
 
 namespace meshshade {
 struct Mesh;
+struct Object;
 
 struct TextureImage {
     std::uint32_t width = 1, height = 1;
@@ -24,9 +25,10 @@ struct TextureSet {
 };
 
 std::shared_ptr<const TextureSet> load_textures(const cymcp::Json& maps);
+void write_normal_gl(const TextureSet& textures, const std::filesystem::path& path);
 cymcp::Json shaderixel_files(const std::filesystem::path& directory, const std::string& prefix,
                              bool directx);
-cymcp::Json bake_high_to_low(const Mesh& low, const Mesh& high, glm::vec3 offset,
+cymcp::Json bake_high_to_low(const Mesh& low, const Object& source, glm::vec3 offset,
                              const std::filesystem::path& directory, const cymcp::Json& params,
                              const cymcp::Cancellation& cancellation);
 void bake_shaderixel_maps(const Mesh& mesh, const std::filesystem::path& output, int resolution, int rays,

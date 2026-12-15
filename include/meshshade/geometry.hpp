@@ -2,6 +2,7 @@
 #pragma once
 
 #include <glm/vec3.hpp>
+#include <glm/vec4.hpp>
 #include <glm/vec2.hpp>
 #include <array>
 #include <cstdint>
@@ -38,6 +39,21 @@ struct Mesh {
     // One slot per polygon. An empty table means slot zero everywhere.
     std::vector<std::uint32_t> face_materials;
     bool custom_normals{};
+    // Optional split-vertex channels stay out of the viewport's packed Vertex buffer.
+    std::vector<glm::vec4> colors;
+    std::vector<glm::vec2> uv1;
+    bool uv_present{};
+
+    void copy_channels(const Mesh& src, std::size_t i) {
+        if (!src.colors.empty()) colors.push_back(src.colors.at(i));
+        if (!src.uv1.empty()) uv1.push_back(src.uv1.at(i));
+        uv_present |= src.uv_present;
+    }
+    void mix_channels(const Mesh& src, std::size_t i, std::size_t j, float t) {
+        if (!src.colors.empty()) colors.push_back((1-t)*src.colors.at(i) + t*src.colors.at(j));
+        if (!src.uv1.empty()) uv1.push_back((1-t)*src.uv1.at(i) + t*src.uv1.at(j));
+        uv_present |= src.uv_present;
+    }
 
     std::size_t face_count() const { return face_sizes.empty() ? indices.size() / 3 : face_sizes.size(); }
     std::uint32_t slot(std::size_t face) const { return face_materials.empty() ? 0 : face_materials.at(face); }

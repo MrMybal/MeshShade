@@ -60,6 +60,15 @@ void append(Mesh& destination, const Mesh& mesh, glm::vec3 offset, glm::mat3 bas
     if (!fits_generation(destination.vertices.size() + mesh.vertices.size(), destination.indices.size() + mesh.indices.size()))
         throw Error("GraphLimit", "Procedural result exceeds the mesh capacity");
     destination.custom_normals |= mesh.custom_normals;
+    destination.uv_present |= mesh.uv_present;
+    const auto append_layer = [&](const auto& source, auto& dest, auto fallback) {
+        if (source.empty() && dest.empty()) return;
+        dest.resize(destination.vertices.size(), fallback);
+        if (source.empty()) dest.resize(dest.size() + mesh.vertices.size(), fallback);
+        else dest.insert(dest.end(), source.begin(), source.end());
+    };
+    append_layer(mesh.colors, destination.colors, glm::vec4(1));
+    append_layer(mesh.uv1, destination.uv1, glm::vec2(0));
     const auto start = static_cast<std::uint32_t>(destination.vertices.size());
     for (auto vertex : mesh.vertices) {
         vertex.position = basis * vertex.position + offset;

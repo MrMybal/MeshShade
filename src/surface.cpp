@@ -7,6 +7,7 @@
 #include <cmath>
 #include <limits>
 #include <numeric>
+#include <stdexcept>
 
 namespace meshshade {
 namespace {
@@ -175,7 +176,7 @@ std::optional<SurfacePoint> MeshSurface::ray(vec3 origin, vec3 direction) const 
                 const auto triangle = order_[b.first + i];
                 const auto tri = corners(*mesh_, triangle);
                 if (const auto barycentric = ray_triangle(tri, origin, direction, best))
-                    hit = SurfacePoint{interpolate(tri, *barycentric), triangle, best};
+                    hit = SurfacePoint{interpolate(tri, *barycentric), triangle, best, *barycentric};
             }
             return;
         }
@@ -211,7 +212,7 @@ std::optional<SurfacePoint> MeshSurface::nearest(vec3 point, float max_distance)
                 if (squared <= best) {
                     if (squared == best && hit && triangle >= hit->triangle) continue;
                     best = squared;
-                    hit = SurfacePoint{vertex, triangle, std::sqrt(squared)};
+                    hit = SurfacePoint{vertex, triangle, std::sqrt(squared), barycentric};
                 }
             }
             return;
@@ -225,4 +226,24 @@ std::optional<SurfacePoint> MeshSurface::nearest(vec3 point, float max_distance)
     return hit;
 }
 
+
+// The bevel cuts new rings and end caps. Sample the old split surface for
+// auxiliary layers while keeping the bevel generator's own UV0 and normals.
+void project_channels(std::shared_ptr<const Mesh> source, Mesh& target) {
+    if (source->colors.empty() && source->uv1.empty()) return;
+    const MeshSurface surface(source);
+    if (!source->colors.empty()) target.colors.resize(target.vertices.size());
+    if (!source->uv1.empty()) target.uv1.resize(target.vertices.size());
+    for (std::size_t i=0;i<target.vertices.size();++i) {
+        const auto hit=surface.nearest(target.vertices[i].position,1e6f);
+        if (!hit) throw std::invalid_argument("Cannot reproject vertex attributes");
+        const auto* v=source->indices.data()+std::size_t(hit->triangle)*3;
+        const auto w=hit->weights;
+        const auto sample=[&](const auto& layer) {
+            return layer[v[0]]*w.x + layer[v[1]]*w.y + layer[v[2]]*w.z;
+        };
+        if (!source->colors.empty()) target.colors[i]=glm::clamp(sample(source->colors),0.f,1.f);
+        if (!source->uv1.empty()) target.uv1[i]=sample(source->uv1);
+    }
+}
 } // namespace meshshade

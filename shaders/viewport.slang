@@ -20,6 +20,10 @@ struct VertexIn {
     [[vk::location(2)]] float2 uv : TEXCOORD0;
     [[vk::location(3)]] float mask : TEXCOORD1;
     [[vk::location(4)]] float wear : TEXCOORD2;
+    [[vk::location(5)]] float4 offset : TEXCOORD3;
+    [[vk::location(6)]] float4 axisX : TEXCOORD4;
+    [[vk::location(7)]] float4 axisY : TEXCOORD5;
+    [[vk::location(8)]] float4 axisZ : TEXCOORD6;
 };
 
 struct Surface {
@@ -29,14 +33,19 @@ struct Surface {
     [[vk::location(2)]] float2 uv : TEXCOORD2;
     [[vk::location(3)]] float mask : TEXCOORD3;
     [[vk::location(4)]] float wear : TEXCOORD4;
+    [[vk::location(5)]] float3 localPosition : TEXCOORD5;
 };
 
 [shader("vertex")]
 Surface vertexMain(VertexIn input) {
     Surface output;
-    output.world = input.position + view.offsetAndMode.xyz;
+    float3 scale = float3(input.axisX.w,input.axisY.w,input.axisZ.w);
+    float3 p = input.position * scale;
+    output.localPosition = input.axisX.xyz*p.x + input.axisY.xyz*p.y + input.axisZ.xyz*p.z;
+    output.world = output.localPosition + input.offset.xyz;
     output.clip = mul(view.clipFromWorld, float4(output.world, 1.0));
-    output.normal = input.normal;
+    float3 n = input.normal / scale;
+    output.normal = normalize(input.axisX.xyz*n.x + input.axisY.xyz*n.y + input.axisZ.xyz*n.z);
     output.uv = input.uv;
     output.mask = input.mask;
     output.wear = input.wear;
@@ -80,7 +89,7 @@ float4 fragmentMain(Surface surface) : SV_Target {
     float3 emission = float3(0.0);
     float2 uv = parallaxUV(int(view.extra.y), int(view.extra.x), surface.uv, n, v,
                            ddx(surface.world), ddy(surface.world), ddx(surface.uv), ddy(surface.uv));
-    smartMaterial(int(view.extra.y), int(view.extra.x), uv, surface.world - view.offsetAndMode.xyz,
+    smartMaterial(int(view.extra.y), int(view.extra.x), uv, surface.localPosition,
                   n, base, roughness, metallic);
     if (view.extra.x >= 0.0) {
         int layer = int(view.extra.x);

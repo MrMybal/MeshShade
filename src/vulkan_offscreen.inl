@@ -50,7 +50,7 @@
         prepare_atlas(scene, command, frame);
         upload_lights(frame, scene);
         if (request.path_trace) upload_path(frame, scene, ray_query && !request.software);
-        else upload(frame, scene);
+        else upload(frame, scene,camera.eye);
         const bool hardware = request.path_trace && ray_query && !request.software && !path.triangles.empty();
         if (hardware) prepare_acceleration(command, frame);
         std::array<VkClearValue, 2> clear{};
@@ -120,7 +120,8 @@
         }
         return {{"path", cymcp::path_utf8(request.path)}, {"gpu", gpu}, {"width", request.width},
                 {"height", request.height}, {"samples", request.path_trace ? request.samples : 1},
-                {"denoised", request.denoise}, {"triangles", count_triangles(scene)},
+                {"denoised", request.denoise}, {"triangles", request.path_trace?count_triangles(scene):frame.raster_triangles},
+                {"raster_draws",frame.raster_draws},
                 {"texture_sets", atlas_contents.size()}, {"path_capacity", path_capacity(ray_query && !request.software)},
                 {"backend", !request.path_trace ? "vulkan-raster" :
                     hardware ? "vulkan-ray-query" : "vulkan-software-bvh"}};

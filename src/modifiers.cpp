@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "meshshade/modifiers.hpp"
+#include "meshshade/surface.hpp"
 #include "graph_operators.hpp"
 
 #include <glm/common.hpp>
@@ -49,6 +50,9 @@ const std::array kinds{
          {{"axis", axis_schema}, {"factor", number(-.99f, 10)}}),
     kind("displace", "Noise displacement", {{"amplitude", .12f}, {"frequency", 2.f}, {"seed", 1}, {"octaves", 2}},
          {{"amplitude", number(-100, 100)}, {"frequency", number(.00001f, 1000)}, {"seed", integer(0, 2147483647)}, {"octaves", integer(1, 6)}}),
+    kind("bevel", "Bevel", {{"radius",.02f},{"segments",4},{"angle",30.f},{"clamp",true},{"smooth",true}},
+         {{"radius",number(.000001f,10000)},{"segments",integer(1,32)},{"angle",number(0,180)},
+          {"clamp",boolean},{"smooth",boolean}}),
     kind("triangulate", "Triangulate", Json::object(), Json::object()),
 };
 
@@ -124,6 +128,9 @@ Mesh catmull_clark(const Mesh& mesh) {
     std::vector<Sums> sums(mesh.vertices.size());
     Mesh output;
     output.vertices = mesh.vertices;
+    output.colors = mesh.colors;
+    output.uv1 = mesh.uv1;
+    output.uv_present = mesh.uv_present;
     output.vertices.reserve(mesh.vertices.size() + edges.size() + faces.size());
     output.indices.reserve(corners * 6);
     output.face_sizes.reserve(corners);
@@ -132,6 +139,14 @@ Mesh catmull_clark(const Mesh& mesh) {
     for (const auto& face : faces) {
         const auto center = average(mesh, face);
         output.vertices.push_back(center);
+        const auto mean = [&face](const auto& source, auto& dest) {
+            if (source.empty()) return;
+            auto value = source[face.vertices[0]];
+            for (unsigned i = 1; i < face.size; ++i) value += source[face.vertices[i]];
+            dest.push_back(value / float(face.size));
+        };
+        mean(mesh.colors, output.colors);
+        mean(mesh.uv1, output.uv1);
         for (unsigned i = 0; i < face.size; ++i) {
             auto& sum = sums[alias[face.vertices[i]]];
             sum.faces += center.position;
@@ -148,6 +163,7 @@ Mesh catmull_clark(const Mesh& mesh) {
         const auto& vb = mesh.vertices[b];
         const auto midpoint = (va.position + vb.position) * .5f;
         split.emplace(key, static_cast<Index>(output.vertices.size()));
+        output.mix_channels(mesh, a, b, .5f);
         output.vertices.push_back({edge.count == 2 ? (midpoint * 2.f + edge.centers) * .25f : midpoint,
                                   {}, (va.uv + vb.uv) * .5f, (va.mask + vb.mask) * .5f});
     }
@@ -233,6 +249,9 @@ Mesh weld(const Mesh& mesh, float distance, bool preserve_uv) {
                 const auto squared = glm::dot(n, n);
                 if (squared > nearest || (squared == nearest && index >= match)) continue;
                 if (preserve_uv && glm::length(vertex.uv - current.uv) > 1e-6f) continue;
+                if (preserve_uv && !mesh.uv1.empty() && mesh.uv1[remap.size()] != output.uv1[index]) continue;
+                if (!mesh.colors.empty() && mesh.colors[remap.size()] != output.colors[index]) continue;
+                if (mesh.custom_normals && glm::length(vertex.normal - current.normal) > 1e-5f) continue;
                 nearest = squared;
                 match = index;
             }
@@ -240,6 +259,7 @@ Mesh weld(const Mesh& mesh, float distance, bool preserve_uv) {
         if (match == std::numeric_limits<Index>::max()) {
             match = static_cast<Index>(output.vertices.size());
             cells[center].push_back(match);
+            output.copy_channels(mesh, remap.size());
             output.vertices.push_back(vertex);
         } else output.vertices[match].mask = std::max(vertex.mask, output.vertices[match].mask);
         remap.push_back(match);
@@ -258,7 +278,8 @@ Mesh weld(const Mesh& mesh, float distance, bool preserve_uv) {
         if (dedup.size == 3) key[3] = std::numeric_limits<Index>::max();
         if (used.insert(key).second) append_face(output, dedup);
     }
-    calculate_normals(output);
+    if (mesh.custom_normals) output.custom_normals = true;
+    else calculate_normals(output);
     return output;
 }
 
@@ -275,6 +296,7 @@ Mesh mirror(const Mesh& mesh, const Json& params) {
         const auto retained = [&](Index v) {
             if (point_map[v] == std::numeric_limits<Index>::max()) {
                 point_map[v] = static_cast<Index>(clipped.vertices.size());
+                clipped.copy_channels(mesh, v);
                 clipped.vertices.push_back(mesh.vertices[v]);
             }
             return point_map[v];
@@ -289,6 +311,7 @@ Mesh mirror(const Mesh& mesh, const Json& params) {
                 const float t = x / (x - y);
                 auto point = glm::mix(first.position, second.position, t);
                 point[axis] = offset;
+                clipped.mix_channels(mesh, a, b, t);
                 clipped.vertices.push_back({point, glm::mix(first.normal, second.normal, t),
                     glm::mix(first.uv, second.uv, t), glm::mix(first.mask, second.mask, t)});
             }
@@ -339,6 +362,7 @@ Mesh solidify(const Mesh& mesh, float thickness, bool rim) {
         const auto normal = normals[canonical[i]];
         const auto offset = glm::dot(normal, normal) > 1e-12f ? glm::normalize(normal) : vertex.normal;
         vertex.position -= offset * thickness;
+        out.copy_channels(mesh, i);
         out.vertices.push_back(vertex);
     }
     std::unordered_map<std::uint64_t, Edge> boundaries;
@@ -445,6 +469,14 @@ std::shared_ptr<const Mesh> evaluate_modifiers(std::shared_ptr<const Mesh> base,
         else if (type == "mirror") next = mirror(*result, params);
         else if (type == "solidify") next = solidify(*result, params.at("thickness").get<float>(), params.at("rim").get<bool>());
         else if (type == "weld") next = weld(*result, params.at("distance").get<float>(), params.at("preserve_uv").get<bool>());
+        else if (type == "bevel") {
+            try {
+                next = bevel_mesh(*result, vec3(1), params.at("radius").get<double>(),
+                                  params.at("segments").get<unsigned>(), params.at("angle").get<double>(), {},
+                                  params.at("clamp").get<bool>(), params.at("smooth").get<bool>(), {}).mesh;
+                project_channels(result, next);
+            } catch (const std::logic_error& error) { throw Error("Bevel",error.what()); }
+        }
         else if (type == "subdivision") {
             next = catmull_clark(*result);
             for (int i = 1; i < params.at("levels").get<int>(); ++i) next = catmull_clark(next);

@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-set(MESHSHADE_VERSION "0.13.0" CACHE STRING "MeshShade release version")
+set(MESHSHADE_VERSION "0.14.0" CACHE STRING "MeshShade release version")
 project(MeshShade VERSION "${MESHSHADE_VERSION}" LANGUAGES C CXX)
 
 if(MSVC AND CMAKE_GENERATOR MATCHES "Ninja")
@@ -46,7 +46,7 @@ add_subdirectory("${cymcpsdk_SOURCE_DIR}" "${CMAKE_BINARY_DIR}/deps/cymcpsdk" EX
 
 add_library(meshshade_sdk STATIC src/animation.cpp src/bim.cpp src/bevel.cpp src/geometry.cpp src/graph.cpp src/graph_operators.cpp src/modifiers.cpp
     src/paint.cpp src/physics.cpp src/plugins.cpp src/retopology.cpp src/rig.cpp src/session.cpp src/shaderixel_bake.cpp src/surface.cpp
-    src/textures.cpp src/sweep.cpp src/edge_wear.cpp src/workers.cpp)
+    src/textures.cpp src/production.cpp src/topology.cpp src/sweep.cpp src/edge_wear.cpp src/workers.cpp)
 find_package(Threads REQUIRED)
 add_library(meshshade_shaderixel_baker STATIC third_party/shaderixel/mesh/MeshBake.cpp)
 target_compile_features(meshshade_shaderixel_baker PRIVATE cxx_std_20)
@@ -94,9 +94,11 @@ endif()
 
 set(meshshade_resources
     "${PROJECT_SOURCE_DIR}/scripts/unreal_instances.py"
+    "${PROJECT_SOURCE_DIR}/scripts/unreal_assembly.py"
     "${PROJECT_SOURCE_DIR}/scripts/unreal_decals.py"
     "${PROJECT_SOURCE_DIR}/scripts/blender_mesh.py"
     "${PROJECT_SOURCE_DIR}/scripts/blender_tools.py"
+    "${PROJECT_SOURCE_DIR}/scripts/meshshade_exchange.py"
     "${PROJECT_SOURCE_DIR}/scripts/blender_physics.py"
     "${PROJECT_SOURCE_DIR}/scripts/engineering_worker.py"
     "${PROJECT_SOURCE_DIR}/scripts/sketch_solver.py"
