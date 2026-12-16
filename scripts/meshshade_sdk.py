@@ -77,7 +77,8 @@ class Client:
             # The document lives on the same machine, independent of ambient HTTP proxies.
             opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
             try:
-                with opener.open(req, timeout=150) as stream:
+                timeout = 10830 if request.get("name","").startswith("ai.") else 150
+                with opener.open(req, timeout=timeout) as stream:
                     response = json.load(stream)
             except urllib.error.HTTPError as error:
                 try:
@@ -107,6 +108,118 @@ class Client:
                     return self.invoke("mesh.create_file", path=str(path))
         return self._request(request)
 
+
+    def reconstruction(self, steps):
+        """Run explicit {op, args} steps, stopping on validation failures."""
+        return self.invoke("ai.workflow.run", steps=steps)
+
+    def organic(self, obj, mode, lower, upper, *, apply=False, **settings):
+        """Preview a local edit. Apply creates a separate copy by default."""
+        return self.invoke("mesh.organic",id=obj,mode=mode,min=lower,max=upper,apply=apply,**settings)
+
+    def variants(self, obj, lower, upper, modes=("organic","erode","fracture","asymmetric"), **settings):
+        return self.invoke("mesh.organic.variants",id=obj,min=lower,max=upper,modes=list(modes),**settings)
+
+    def compare_views(self, source, target, workspace, *, reference=None, **settings):
+        if reference is not None:
+            settings["reference"]=str(Path(reference).resolve())
+        return self.invoke("mesh.compare_views",source=source,target=target,workspace=str(Path(workspace).resolve()),**settings)
+
+    def adaptive_project(self, source, target, workspace, **settings):
+        return self.invoke("material.adaptive_project",source=source,target=target,workspace=str(Path(workspace).resolve()),**settings)
+
+    def patch(self, obj, image, workspace, lower, upper, **settings):
+        """Generate a donor or pass a dual.npz with resume=True. Fit only the specified region."""
+        return self.invoke("ai.mesh.patch",id=obj,input=str(Path(image).resolve()),workspace=str(Path(workspace).resolve()),
+                           min=lower,max=upper,**settings)
+
+    def game_ready(self, obj, workspace, name, **settings):
+        return self.invoke("unreal.prepare",id=obj,workspace=str(Path(workspace).resolve()),name=name,**settings)
+
+    def run_graph(self, graph, workspace, **settings):
+        """Take a node list, saved graph or graph path. Results are linked by $node/key/field."""
+        if isinstance(graph,(str,Path)):
+            graph=json.loads(Path(graph).read_bytes())
+        if isinstance(graph,list):
+            graph=dict(nodes=graph)
+        return self.invoke("workflow.run",workspace=str(Path(workspace).resolve()),graph=graph,**settings)
+
+    def thickness(self, obj, center=(0,0,0), direction=(0,0,1), **options):
+        """Local metres as input. Each grid value is solid thickness in cm, None for a miss or -1 for an odd hit count."""
+        return self.invoke("mesh.thickness",id=obj,center=center,direction=direction,**options)
+
+    def consolidate(self, obj, lower, upper, *, target_cm, max_move_cm, direction=(0,0,1), apply=False, **options):
+        """Preview by default. Pass the preview's expected_document_stamp when applying."""
+        return self.invoke("mesh.region.consolidate",id=obj,min=lower,max=upper,direction=direction,
+                           target_cm=target_cm,max_move_cm=max_move_cm,apply=apply,**options)
+
+    def quality_batch(self, items, workspace, *, profile="full", raster=False, uv_overlaps=False, roundtrip=False):
+        """Audit only the GLBs explicitly supplied. Each item is a path or a dict of per-file settings."""
+        entries=[]
+        for item in items:
+            row=dict(item) if isinstance(item,dict) else dict(path=item)
+            for key in ("path","reference"):
+                if key in row:
+                    row[key]=str(Path(row[key]).resolve())
+            entries.append(row)
+        return self.invoke("quality.batch",workspace=str(Path(workspace).resolve()),items=entries,profile=profile,
+                           raster=raster,uv_overlaps=uv_overlaps,roundtrip=roundtrip)
+
+    def quality_review(self, obj, workspace, *, center=(0,0,0), direction=(0,0,1), reference=None, **options):
+        """Local Qwen visual review with independent measurements. No scene changes."""
+        if reference:
+            options["reference"]=str(Path(reference).resolve())
+        return self.invoke("ai.quality.review",id=obj,workspace=str(Path(workspace).resolve()),center=center,
+                           direction=direction,**options)
+
+    def decode(self, image, workspace, *, seed, resolution=512, size_m=1., segment=True, remote=False, **options):
+        """Stop at a grey editable surface. Each file stage is independently cached."""
+        inputs = dict(workspace=str(Path(workspace).resolve()), input=str(Path(image).resolve()), remote=remote)
+        steps = []
+        if segment:
+            steps.append(dict(op="ai.reference.segment", args=dict(inputs, method="u2net")))
+            inputs["input"] = "$previous.output"
+        steps.append(dict(op="ai.mesh.generate", args=dict(inputs, seed=seed, resolution=resolution,
+                                                           size_m=size_m, **options)))
+        steps.append(dict(op="mesh.surface.load", args=dict(path="$previous.output")))
+        return self.reconstruction(steps)
+
+    def compare_reference(self, obj, reference, workspace, *, prompt=None, **options):
+        """Render the active camera and compare in a separate Qwen process."""
+        with tempfile.TemporaryDirectory(prefix="meshshade-view-") as directory:
+            path = str(Path(directory)/"render.png")
+            self.invoke("render.image", path=path, mode="raster", isolate=obj, frame_isolated=True,
+                        view=options.pop("view",{}), width=1024, height=1024)
+            if prompt:
+                options["prompt"] = prompt
+            return self.invoke("ai.reference.compare", input=path, reference=str(Path(reference).resolve()),
+                               workspace=str(Path(workspace).resolve()), **options)
+
+    def project_low(self, high, workspace, *, faces=30000, resolution=1024, max_miss_ratio=.05,
+                    transfer_material=False, reference=None, seed=42, grid=512, remote=False, **options):
+        """Retain the high object. Build UV0, import the low surface and bake with a coverage gate."""
+        import uuid
+        folder = Path(workspace).resolve()/("projection-"+uuid.uuid4().hex)
+        folder.mkdir(parents=True)
+        steps = [
+            dict(op="mesh.surface.save", args=dict(id=high, path=str(folder/"edited.msf"))),
+            dict(op="ai.mesh.retopology", args=dict(input="$previous.output", workspace=str(folder.parent),
+                                                     faces=faces, remote=remote)),
+            dict(op="mesh.surface.load", args=dict(path="$previous.surface", name="UV target")),
+            dict(op="material.bake_high_to_low", args=dict(high=high, low="$previous.id", directory=str(folder/"maps"),
+                 attach=True, resolution=resolution, transfer_material=transfer_material, max_miss_ratio=max_miss_ratio, **options))
+        ]
+        if reference is not None:
+            if resolution not in (512,1024,2048,4096):
+                raise ValueError("Textured delivery requires 512, 1024, 2048 or 4096 pixels")
+            steps.extend([
+                dict(op="ai.mesh.texture", args=dict(input="$steps/1/result/output", workspace=str(folder.parent),
+                     reference=str(Path(reference).resolve()), seed=seed, resolution=grid, atlas=resolution, remote=remote)),
+                dict(op="ai.mesh.finish", args=dict(input="$steps/1/result/output", workspace=str(folder.parent),
+                     texture="$previous.output", normal="$steps/3/result/maps/normal", ao="$steps/3/result/maps/ao",
+                     directx_normal="$steps/3/result/directx_normal"))
+            ])
+        return self.reconstruction(steps)
 
     # Coordinates are metres, Euler angles are degrees. Creation helpers return
     # an object ID so it can be passed directly to every subsequent operation.

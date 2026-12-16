@@ -120,4 +120,56 @@ Json shaderixel_files(const std::filesystem::path& directory, const std::string&
     maps["directx_normal"] = directx;
     return maps;
 }
+// Only write the reserved patch rectangles. Read from the immutable originals,
+// even if a later patch samples a coordinate in an earlier rectangle.
+Json reproject_uv_patches(const Json& maps,const Json& report,const std::filesystem::path& workspace,
+                          const cymcp::Cancellation& cancellation) {
+    const int size=report.at("resolution"), margin=report.at("margin_px"), side=report.at("patch_px");
+    const auto folder=std::filesystem::absolute(workspace)/("uv-"+cymcp::random_token(16));
+    std::filesystem::create_directories(folder.parent_path());
+    if (!std::filesystem::create_directory(folder)) throw Error("UV","New projection directory required");
+    Json files=maps;
+    for (auto& [key,value]:files.items()) {
+        if (!value.is_string()) continue;
+        if (key!="occlusion" && std::ranges::find(TextureSet::names,key)==TextureSet::names.end())
+            throw Error("UV","Unsupported texture channel");
+        const auto src=read_png(path_of(value),false);
+        if (int(src->width)!=size || int(src->height)!=size)
+            throw Error("UV","Local reprojection requires matching square textures at the specified resolution");
+        auto pixels=src->rgba;
+        for (const auto& patch:report.at("patches")) {
+            cancellation.check();
+            const auto& original=patch.at("original_uv");
+            const int ox=patch.at("origin_px")[0],oy=patch.at("origin_px")[1];
+            if (patch.contains("translation_px")) {
+                const int dx=patch["translation_px"][0],dy=patch["translation_px"][1],extent=patch.at("copy_px");
+                for (int j=-margin;j<extent+margin;++j) for (int i=-margin;i<extent+margin;++i) {
+                    const auto sx=std::clamp(ox+i-dx,0,size-1),sy=std::clamp(oy+j-dy,0,size-1);
+                    const auto from=4*((size-1-sy)*size+sx),to=4*((size-1-oy-j)*size+ox+i);
+                    std::copy_n(src->rgba.data()+from,4,pixels.data()+to);
+                }
+                continue;
+            }
+            for (int j=-margin;j<side+margin;++j) for (int i=-margin;i<side+margin;++i) {
+                double u=std::max(0.,(i+.5)/side),v=std::max(0.,(j+.5)/side);
+                if (u+v>1) {const auto sum=u+v;u/=sum;v/=sum;}
+                auto coord=[&](int dim) {
+                    double t=original[0][dim].get<double>()*(1-u-v)+original[1][dim].get<double>()*u+original[2][dim].get<double>()*v;
+                    return std::clamp(int(t*size),0,size-1);
+                };
+                const auto from=4*((size-1-coord(1))*size+coord(0));
+                const auto to=4*((size-1-oy-j)*size+ox+i);
+                std::copy_n(src->rgba.data()+from,4,pixels.data()+to);
+            }
+        }
+        const auto path=folder/(key+".png");
+        std::ofstream out(path,std::ios::binary);
+        const auto write=[](void* s,void* data,int n){static_cast<std::ofstream*>(s)->write(static_cast<const char*>(data),n);};
+        const bool ok=stbi_write_png_to_func(write,&out,size,size,4,pixels.data(),4*size)!=0;
+        out.close();
+        if (!ok || !out) throw Error("UV","Map write failed");
+        value=cymcp::path_utf8(path);
+    }
+    return files;
+}
 } // namespace meshshade

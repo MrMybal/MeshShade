@@ -73,7 +73,7 @@ static std::filesystem::path python_executable(const std::filesystem::path& reso
 }
 
 static Json run_request(cymcp::ProcessOptions options, const Json& request,
-                        const cymcp::CallContext& context) {
+                        const cymcp::CallContext& context, int minutes = 4) {
     constexpr auto limit = max_scene_bytes;
     const auto serialized = request.dump();
     if (serialized.size() > limit) throw Error("WorkerLimit", "Worker request is too large");
@@ -85,7 +85,7 @@ static Json run_request(cymcp::ProcessOptions options, const Json& request,
     cymcp::Process process(options);
     process.close_input();
     auto cancellation = context.cancellation.child();
-    cancellation.deadline = std::min(cancellation.deadline, cymcp::Clock::now() + std::chrono::minutes(4));
+    cancellation.deadline = std::min(cancellation.deadline, cymcp::Clock::now() + std::chrono::minutes(minutes));
     std::string diagnostic;
     cymcp::ProcessLine line;
     while (process.next(line, cancellation)) {
@@ -107,12 +107,12 @@ Json run_worker(const std::filesystem::path& resources, const std::filesystem::p
         throw Error("WorkerMissing", "Required worker script is missing");
     cymcp::ProcessOptions options;
     options.executable = blender.empty() ? python_executable(resources) : blender;
-    if (blender.empty()) options.arguments = {"-I"};
+    if (blender.empty()) options.arguments = {"-I", "-B"};
     else options.arguments = {"--background", "--factory-startup", "--disable-autoexec",
                               "--python-exit-code", "7", "--python"};
     options.arguments.push_back(cymcp::path_utf8(entry));
     if (!blender.empty()) options.arguments.push_back("--");
-    return run_request(std::move(options), request, context);
+    return run_request(std::move(options), request, context, script == "reconstruction.py" ? 180 : 4);
 }
 
 #ifdef MESHSHADE_HAS_CYVEYL

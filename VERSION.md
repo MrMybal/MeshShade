@@ -1,19 +1,20 @@
-# MeshShade 0.14.0
+# MeshShade 0.15.0
 
-[Français](VERSION.fr.md) · [README](README.md) · [Release files](https://github.com/MrMybal/MeshShade/releases/tag/v0.14.0)
+[Français](VERSION.fr.md) · [README](README.md) · [Release files](https://github.com/MrMybal/MeshShade/releases/tag/v0.15.0)
 
 MeshShade is in development. This release includes the desktop editor, CLI and Python SDK for Windows and Linux x64.
 
-- Linked instances share source geometry and sockets while retaining their own transforms and materials. Check assembly connections and preview source changes from the SDK.
-- Automatic LOD generation protects open edges, UV seams and material boundaries. The Vulkan raster viewport selects levels by distance and batches compatible instances. Ray rendering keeps full detail.
-- Voxel reconstruction creates a new mesh. Union, difference and intersection accuracy depends on voxel resolution.
-- Inspect topology and UV overlaps, preview winding repairs and transfer attributes. High-to-low baking can now transfer materials and highlight missed areas.
-- glTF and GLB exchange preserves PBR textures, secondary UVs and vertex colors. The Unreal exporter assembles an ISM or HISM Blueprint with LODs, materials and UCX collisions. The SDK can sync base color, roughness and metallic with a dedicated Shaderixel Paint 3D fill layer.
+- Install geometry, segmentation, Qwen3-VL 8B and LocalMesh with TRELLIS.2 separately in **File → AI Reconstruction**. Components download on demand. MeshStudio is not required.
+- Protect openings, measure thickness, sculpt a copy and generate variations. Compare silhouettes from seven matching views before reprojecting textures and inspecting texels that need attention.
+- Build a production graph, reuse verified results and schedule supported stages locally or on a configured SSH host.
+- Prepare LODs, lightmap UVs and collision volumes for review in Unreal. Exchange the GLB and review mask with Shaderixel as a separate application.
 
-Keep an earlier project copy before saving linked instances in format 9. In Unreal Editor, run the supplied import script with Python and Editor Scripting Utilities enabled. Paint layers, coatings and POM require separate preparation.
+Image-guided fitting is experimental and preserves existing mesh connectivity. Qwen provides visual suggestions. Installers exclude model weights and optional AI runtimes.
+
+[Reconstruction](Documentation/Reconstruction.fr.md) · [Quality checks](Documentation/Qualite.fr.md) · [Production](Documentation/Production.fr.md) (French guides)
 
 Linux targets Ubuntu 24.04-compatible systems. Some mesh, rig and simulation tools require a separate Blender installation.
 
-Existing signed Windows 0.10.1 installations require uninstalling while keeping configuration and data, followed by the 0.14.0 offline setup. [Installation and migration manual](Documentation/Documentation.html#/en/install)
+Existing signed Windows 0.10.1 installations require uninstalling while keeping configuration and data, followed by the 0.15.0 offline setup. [Installation and migration manual](Documentation/Documentation.html#/en/install)
 
 [Changelog](CHANGELOG.md) · [Issue tracker](https://github.com/MrMybal/MeshShade/issues)

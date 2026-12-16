@@ -14,6 +14,7 @@
         ImGui::SetCursorPos({162, 11});
         if (cyui::ghostButton("File", {43, 32})) ImGui::OpenPopup("files");
         if (ImGui::BeginPopup("files")) {
+            if (ImGui::MenuItem("AI Reconstruction")) reconstruction_open = true;
             if (ImGui::MenuItem("New project", "Ctrl+N", false, !file_job.valid())) request_project(ProjectAction::fresh);
             if (ImGui::MenuItem("Open project", "Ctrl+O", false, !file_job.valid())) request_project(ProjectAction::open);
             if (ImGui::BeginMenu("Open recent", !recent_projects.empty() && !file_job.valid())) {

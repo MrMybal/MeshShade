@@ -21,6 +21,10 @@
 
 namespace cymcp { class PrivateFile; }
 namespace meshshade {
+cymcp::Json thickness_grid(const Mesh&,const cymcp::Json&,const cymcp::Cancellation&);
+cymcp::Json check_deformation(const Mesh&,Mesh&,bool,const cymcp::Cancellation&);
+cymcp::Json patch_uv(Mesh&,const cymcp::Json&,const cymcp::Cancellation&);
+cymcp::Json raster_quality(const Mesh&,int,const cymcp::Cancellation&);
 Mesh simplify_level(const Mesh&, double ratio, double sharp, const cymcp::Cancellation&);
 Mesh volume_surface(const Mesh&, const cymcp::Json&, cymcp::Json& report, const cymcp::Cancellation&, const Mesh* operand=nullptr);
 std::vector<std::uint32_t> orientation_plan(const Mesh& mesh, const cymcp::Cancellation& cancellation);

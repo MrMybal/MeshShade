@@ -296,6 +296,45 @@ cymcp::Json bake_high_to_low(const Mesh& low, const Object& source, glm::vec3 of
         save("thickness", maps.thickness, 1);
         save("mesh_maps", maps.maps, 4);
         save("miss_mask", misses, 1);
+        if (params.value("review_mask",false)) {
+            // Shaderixel RGB mask. The blue channel compares matched triangle
+            // areas only when the high and low still have identical connectivity.
+            std::vector<float> review(misses.size()*3);
+            for (std::size_t i=0;i<misses.size();++i) {
+                review[3*i]=misses[i];
+                if (!recovered.empty()) review[3*i+1]=recovered[i];
+            }
+            if (low.indices==high.indices) {
+                const int size=maps.size;
+                std::size_t samples=0;
+                for (std::size_t j=0;j<low.indices.size();j+=3) {
+                    if (!(j%4096)) cancellation.check();
+                    auto area=[&](const Mesh& m) {
+                        const auto v=[&](int k){return glm::dvec3(m.vertices[m.indices[j+k]].position);};
+                        return glm::length(glm::cross(v(1)-v(0),v(2)-v(0)));
+                    };
+                    const auto a=area(low),b=area(high);
+                    if (std::max(a,b)<=1.25*1.25*std::min(a,b)) continue;
+                    auto texel=[&](int k) {
+                        auto uv=low.vertices[low.indices[j+k]].uv;
+                        return glm::dvec2(uv.x,1.-uv.y)*double(size);
+                    };
+                    const auto u=texel(0),v=texel(1),w=texel(2);
+                    const auto det=[](auto p,auto q){return p.x*q.y-p.y*q.x;};
+                    const double den=det(v-u,w-u);
+                    if (!den) continue;
+                    const auto lo=glm::clamp(glm::min(u,glm::min(v,w)),0.,double(size));
+                    const auto hi=glm::clamp(glm::max(u,glm::max(v,w)),0.,double(size));
+                    for (int y=int(lo.y);y<=int(hi.y)&&y<size;++y) for (int x=int(lo.x);x<=int(hi.x)&&x<size;++x) {
+                        if (++samples>600000000) throw Error("MeshBake","Review mask exceeds raster budget");
+                        const glm::dvec2 p(x+.5,y+.5);
+                        const double s=det(v-p,w-p)/den,t=det(w-p,u-p)/den;
+                        if (std::min({s,t,1-s-t})>=0) review[3*(y*size+x)+2]=1;
+                    }
+                }
+            }
+            save("review",review,3);
+        }
         if (!recovered.empty()) save("nearest_mask",recovered,1);
         if (!transfer.emission.empty()) save("emissive",transfer.emission,4);
         if (!transfer.color.empty()) {

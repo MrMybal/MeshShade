@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-set(MESHSHADE_VERSION "0.14.0" CACHE STRING "MeshShade release version")
+set(MESHSHADE_VERSION "0.15.0" CACHE STRING "MeshShade release version")
 project(MeshShade VERSION "${MESHSHADE_VERSION}" LANGUAGES C CXX)
 
 if(MSVC AND CMAKE_GENERATOR MATCHES "Ninja")
@@ -46,7 +46,7 @@ add_subdirectory("${cymcpsdk_SOURCE_DIR}" "${CMAKE_BINARY_DIR}/deps/cymcpsdk" EX
 
 add_library(meshshade_sdk STATIC src/animation.cpp src/bim.cpp src/bevel.cpp src/geometry.cpp src/graph.cpp src/graph_operators.cpp src/modifiers.cpp
     src/paint.cpp src/physics.cpp src/plugins.cpp src/retopology.cpp src/rig.cpp src/session.cpp src/shaderixel_bake.cpp src/surface.cpp
-    src/textures.cpp src/production.cpp src/topology.cpp src/sweep.cpp src/edge_wear.cpp src/workers.cpp)
+    src/textures.cpp src/production.cpp src/topology.cpp src/workflow.cpp src/sweep.cpp src/edge_wear.cpp src/workers.cpp)
 find_package(Threads REQUIRED)
 add_library(meshshade_shaderixel_baker STATIC third_party/shaderixel/mesh/MeshBake.cpp)
 target_compile_features(meshshade_shaderixel_baker PRIVATE cxx_std_20)
@@ -93,6 +93,10 @@ if(MSVC)
 endif()
 
 set(meshshade_resources
+    "${PROJECT_SOURCE_DIR}/scripts/reconstruction.py"
+    "${PROJECT_SOURCE_DIR}/scripts/reconstruction_components.py"
+    "${PROJECT_SOURCE_DIR}/scripts/reconstruction_engines.py"
+    "${PROJECT_SOURCE_DIR}/scripts/reconstruction_scheduler.py"
     "${PROJECT_SOURCE_DIR}/scripts/unreal_instances.py"
     "${PROJECT_SOURCE_DIR}/scripts/unreal_assembly.py"
     "${PROJECT_SOURCE_DIR}/scripts/unreal_decals.py"
@@ -125,6 +129,9 @@ if(TARGET meshshade-app)
     install(TARGETS meshshade-app RUNTIME DESTINATION .)
 endif()
 install(TARGETS meshshade-cli RUNTIME DESTINATION bin)
+if(UNIX)
+    install(PROGRAMS scripts/meshshade-reconstruction-peer DESTINATION bin)
+endif()
 install(FILES ${meshshade_resources} DESTINATION bin/resources)
 install(DIRECTORY unreal/MeshShadeLive DESTINATION Unreal PATTERN "__pycache__" EXCLUDE)
 install(FILES scripts/unreal_instances.py DESTINATION Unreal/MeshShadeLive/Content/Python RENAME meshshade_instances.py)
@@ -134,7 +141,8 @@ if(MESHSHADE_PYTHON_RUNTIME)
 endif()
 if(MESHSHADE_PYTHON_PACKAGES)
     install(DIRECTORY "${MESHSHADE_PYTHON_PACKAGES}/" DESTINATION bin/resources/python-packages
-        PATTERN "__pycache__" EXCLUDE)
+        PATTERN "__pycache__" EXCLUDE
+        REGEX "/numpy/([^/]+/)*tests(/|$)" EXCLUDE)
 endif()
 if(WIN32 AND MSVC AND MESHSHADE_APP_LOCAL_CRT)
     set(CMAKE_INSTALL_SYSTEM_RUNTIME_LIBS_SKIP TRUE)
@@ -185,6 +193,12 @@ if(BUILD_TESTING)
     endif()
     find_package(Python3 COMPONENTS Interpreter)
     if(Python3_Interpreter_FOUND)
+        add_test(NAME meshshade_production_tools
+            COMMAND "${Python3_EXECUTABLE}" -B "${PROJECT_SOURCE_DIR}/tests/production_tools_test.py"
+                "$<TARGET_FILE:meshshade-cli>")
+        add_test(NAME meshshade_reconstruction
+            COMMAND "${Python3_EXECUTABLE}" -B "${PROJECT_SOURCE_DIR}/tests/reconstruction_test.py"
+                "$<TARGET_FILE:meshshade-cli>")
         add_test(NAME meshshade_automation
             COMMAND "${Python3_EXECUTABLE}" "${PROJECT_SOURCE_DIR}/tests/automation.py"
                 "$<TARGET_FILE:meshshade-cli>")

@@ -1,5 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "meshshade/geometry.hpp"
+#include "organic.hpp"
+#include <stb_image_write.h>
+#include <fstream>
+#include <tuple>
 #include <cymcp/core.hpp>
 #include <glm/common.hpp>
 #include <glm/geometric.hpp>
@@ -403,4 +407,8 @@ std::vector<std::uint32_t> orientation_plan(const Mesh& mesh, const cymcp::Cance
     std::sort(plan.begin(),plan.end());
     return plan;
 }
+#include "quality.inl"
+#include "quality_uv.inl"
+#include "organic.inl"
+#include "compare_views.inl"
 } // namespace meshshade

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "meshshade/session.hpp"
+#include "organic.hpp"
 #include "meshshade/surface.hpp"
 #include "meshshade/bim.hpp"
 #include "meshshade/graph.hpp"
@@ -17,6 +18,7 @@
 #include <utility>
 
 namespace meshshade {
+cymcp::Json reproject_uv_patches(const cymcp::Json&,const cymcp::Json&,const std::filesystem::path&,const cymcp::Cancellation&);
 namespace {
 
 using cymcp::Error;
@@ -1411,6 +1413,7 @@ void Session::register_tools() {
             render_fields["bounces"] = {{"type", "integer"}, {"minimum", 1}, {"maximum", 8},
                                          {"description", "Cyveyl only. Maximum light path depth."}};
         render_fields["isolate"]=id_schema;
+        render_fields["frame_isolated"]={{"type","boolean"}};
         add("render.image", "Render the current scene to PNG on Vulkan without opening a window.", false,
             render_fields, {"path"},
             [this, render_executable, render_cyveyl](const Json& params, const cymcp::CallContext& context) {
@@ -1434,13 +1437,28 @@ void Session::register_tools() {
                 else if (camera.physics_frame) document = sample_physics(std::move(document), camera.physics_frame);
                 if (params.contains("isolate")) {
                     const auto id=params.at("isolate").get<std::uint64_t>();
-                    instance_source(document,id);
+                    const auto& subject=instance_source(document,id);
+                    if (params.value("frame_isolated",false)) {
+                        const auto& mesh=*effective_mesh(subject);
+                        if (mesh.vertices.empty()) throw Error("Render","Cannot frame an empty mesh");
+                        auto lo=mesh.vertices.front().position, hi=lo;
+                        for (const auto& v:mesh.vertices) {
+                            lo=glm::min(lo,v.position);
+                            hi=glm::max(hi,v.position);
+                        }
+                        const auto last=subject.array_step*float(subject.array_count-1);
+                        hi+=glm::max(last,vec3(0));
+                        lo+=glm::min(last,vec3(0));
+                        camera.target=subject.position+(lo+hi)*.5f;
+                        camera.distance=std::clamp(glm::length(hi-lo)*1.75f,.25f,500.f);
+                    }
                     for (auto& obj:document.objects) obj.visible=obj.id==id;
                     document.selected=0;
                 }
                 prepare_render_document(document);
                 auto options = params;
                 options.erase("isolate");
+                options.erase("frame_isolated");
                 const auto path = std::filesystem::absolute(path_of(params.at("path")));
                 if (path.extension() != ".png") throw Error("ImageFormat", "Choose a .png output path");
                 options["path"] = cymcp::path_utf8(path);
@@ -1706,6 +1724,8 @@ void Session::register_tools() {
         });
 #include "session_instance_tools.inl"
 #include "session_production_tools.inl"
+    // Surface editing, optional inference workers and staged workflows.
+#include "session_reconstruction.inl"
 #include "session_transfer_tools.inl"
     change("object.remove", "Delete an object by ID.", {{"id", id_schema}}, {"id"},
         [](Scene& next, const Json& params) {
@@ -2124,12 +2144,15 @@ void Session::register_tools() {
                 {"resolution", {{"type", "integer"}, {"minimum", 64}, {"maximum", 8192}}},
                 {"rays", {{"type", "integer"}, {"minimum", 4}, {"maximum", 96}}},
                 {"padding", {{"type", "integer"}, {"minimum", 2}, {"maximum", 128}}},
+                {"expected_document_stamp",{{"type","integer"},{"minimum",0}}},{"review_mask",{{"type","boolean"}}},
                 {"transfer_material", {{"type","boolean"}}},{"fit_bounds",{{"type","boolean"}}},{"nearest_distance",numeric(0,4000000)},
                 {"max_miss_ratio",numeric(0,1)},{"prefer_source_masks",{{"type","boolean"}}},{"stabilize_normals",{{"type","boolean"}}},
                 {"front", numeric(.000001f, 100000)}, {"back", numeric(.000001f, 100000)},
                 {"directx_normal", {{"type", "boolean"}}}, {"attach", {{"type", "boolean"}}}},
         {"high", "low", "directory"}, [this](const Json& params, const cymcp::CallContext& context) {
             const auto snapshot = this->snapshot();
+            if (params.value("expected_document_stamp",snapshot.document_stamp)!=snapshot.document_stamp)
+                throw Error("SceneChanged","Recalculate the projection cage");
             const Json target{{"id", params.at("low")}};
             const auto& low = find_object(snapshot, target);
             const auto high = projection_source(find_object(snapshot, Json{{"id", params.at("high")}}),low,params.value("fit_bounds",false));
@@ -2241,7 +2264,7 @@ void Session::register_tools() {
             return Json{{"imported", objects.size()}, {"selected", scene_.selected}};
         });
     add("scene.save", "Save the current project to a .meshshade file.", false,
-        {{"path", path_schema}}, {"path"},
+        {{"path", path_schema},{"bundle_textures",{{"type","boolean"}}}}, {"path"},
         [this](const Json& params, const auto&) {
             Scene scene;
             ViewportState view;
@@ -2257,15 +2280,19 @@ void Session::register_tools() {
             document["view"] = describe_view(view);
             for_each_texture_path(document, [&](Json& file) {
                 const auto source = path_of(file);
-                if ((assets && source.parent_path() == assets->path().parent_path()) ||
+                const auto folder=source.parent_path();
+                const bool bundle=params.value("bundle_textures",false) ||
+                    folder.parent_path().parent_path().filename()==".meshshade-ai" ||
+                    (cymcp::path_utf8(folder.filename()).starts_with("uv-") && folder.filename().native().size()==35);
+                if (bundle || (assets && source.parent_path() == assets->path().parent_path()) ||
                     (source.parent_path().extension() == ".assets" && source.stem().native().size() == 64 &&
                      (source.extension() == ".png" || source.extension() == ".jpg"))) {
                     auto directory = path;
                     directory.replace_extension(".assets");
                     std::filesystem::create_directories(directory);
-                    const auto dest = directory / source.filename();
+                    const auto dest = bundle ? directory / (cymcp::sha256_file(source)+source.extension().string()) : directory / source.filename();
                     if (source != dest && !std::filesystem::copy_file(source, dest, std::filesystem::copy_options::skip_existing)
-                        && cymcp::sha256_file(dest) != source.stem().string())
+                        && cymcp::sha256_file(dest) != dest.stem().string())
                         throw Error("TextureWrite", "A different image already exists at " + cymcp::path_utf8(dest));
                     file = cymcp::path_utf8(dest);
                 }

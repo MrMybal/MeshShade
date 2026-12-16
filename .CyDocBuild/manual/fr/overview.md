@@ -4,7 +4,7 @@ title: Premiers pas
 description: Ouvrir MeshShade, naviguer dans une scène et découvrir les espaces de travail.
 section: Manuel MeshShade
 order: 1
-sourceRevision: 1
+sourceRevision: 2
 ---
 
 # Premiers pas
@@ -28,3 +28,9 @@ Faire glisser avec le clic droit pour orbiter, avec le clic du milieu pour dépl
 - [CAO, architecture et nœuds](doc:engineering)
 - [Peinture, simulation et rendu](doc:materials)
 - [CLI, SDK et MCP](doc:automation)
+
+## Reconstruction et sculpture {#reconstruction}
+
+Ouvrir **File → AI Reconstruction**. Dans **Components**, vérifier la mémoire disponible et télécharger uniquement les composants souhaités. Les modèles et environnements IA facultatifs restent dans le stockage utilisateur. Dans **Exchange**, charger un GLB statique. Utiliser **Regions** pour protéger une ouverture, **Organic** pour sculpter une copie et **Production** pour comparer les silhouettes et reprojeter les textures. Les avis de Qwen restent indicatifs.
+
+Dans **Workflow**, charger un graphe JSON et vérifier ses liens avant le calcul. La reprise rejoue les modifications de scène et réutilise les résultats de fichiers vérifiés. Le calcul à distance nécessite une machine SSH de confiance configurée au préalable. Les guides détaillés se trouvent dans le dossier Documentation de l’installation.

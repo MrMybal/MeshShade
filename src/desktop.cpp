@@ -5,6 +5,7 @@
 #include "path_scene.hpp"
 #include "workspaces.hpp"
 #include "meshshade/workers.hpp"
+#include "meshshade/textures.hpp"
 
 #include <GLFW/glfw3.h>
 #ifdef _WIN32
@@ -719,6 +720,7 @@ struct Editor {
     std::string plugin_tool;
     std::array<char, 8192> plugin_arguments{'{', '}'};
     bool open_plugins{};
+#include "desktop_reconstruction.inl"
     bool open_lighting{};
     int light_slot{}, light_kind{};
     Light edit_light;
@@ -738,6 +740,7 @@ struct Editor {
     Editor(Session& session, GLFWwindow* window, PaintCanvasTexture& uv_canvas, CyInstallerUpdate& updates)
         : session(session), window(window), uv_canvas(uv_canvas), updates(updates) {}
     ~Editor() {
+        reconstruction_cancel.cancel();
         cancellation.cancel();
 #ifdef MESHSHADE_HAS_AI
         assistant_cancel.cancel();
@@ -1957,6 +1960,7 @@ int meshshade::run_desktop(const std::vector<std::string>& args, const std::file
         }
         const float width = io.DisplaySize.x, height = io.DisplaySize.y;
         editor.header(width, object);
+        editor.reconstruction_panel(object);
         const bool compact = !editor.welcome && width < compact_chrome_at;
         if (compact) editor.navigation(width);
         const float top = header_height + (compact ? workspace_height : 0);

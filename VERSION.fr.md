@@ -1,19 +1,20 @@
-# MeshShade 0.14.0
+# MeshShade 0.15.0
 
-[English](VERSION.md) · [README](README.fr.md) · [Fichiers de la version](https://github.com/MrMybal/MeshShade/releases/tag/v0.14.0)
+[English](VERSION.md) · [README](README.fr.md) · [Fichiers de la version](https://github.com/MrMybal/MeshShade/releases/tag/v0.15.0)
 
 MeshShade est en développement. Cette version comprend l’éditeur, la CLI et le SDK Python pour Windows et Linux x64.
 
-- Les instances liées partagent la géométrie et les prises de leur source. Chaque placement conserve ses transformations et ses matériaux. Le SDK permet de vérifier les connexions et de prévisualiser une mise à jour de la source.
-- MeshShade génère des LOD en protégeant les bords ouverts, les coutures UV et les limites de matériaux. Le viewport Vulkan en mode raster sélectionne le niveau par distance et regroupe les instances compatibles. Le lancer de rayons conserve le détail maximal.
-- La reconstruction volumétrique crée un nouveau maillage à partir de voxels. La précision des unions, différences et intersections dépend de la résolution choisie.
-- Les outils de topologie repèrent les défauts de géométrie et les chevauchements UV. La correction de l’orientation et le transfert des attributs proposent un aperçu avant application. Le bake high poly vers low poly peut aussi transférer les matériaux et signaler les zones manquées.
-- Les échanges glTF et GLB préservent les textures PBR, les UV secondaires et les couleurs de sommets. L’export Unreal regroupe les instances dans un Blueprint ISM ou HISM avec LOD, matériaux et collisions UCX. Le SDK synchronise la couleur, la rugosité et le métal avec un calque de remplissage Shaderixel Paint 3D.
+- Installer séparément les outils de géométrie, de segmentation, Qwen3-VL 8B et LocalMesh avec TRELLIS.2. Les téléchargements se font à la demande dans **File → AI Reconstruction**. MeshStudio n’est pas requis.
+- Protéger les ouvertures, mesurer l’épaisseur, sculpter une copie et produire des variantes. Comparer les silhouettes sur sept vues avant de reprojeter les textures et d’examiner les texels à reprendre.
+- Construire un graphe de production, reprendre les calculs vérifiés et planifier les étapes compatibles sur une machine locale ou un hôte SSH configuré.
+- Préparer les LOD, les UV d’éclairage et les volumes de collision à vérifier dans Unreal. Transmettre le GLB et son masque à Shaderixel séparément.
 
-Conserver une copie du projet avant de l’enregistrer avec des instances liées au format 9. Pour Unreal, exécuter le script fourni dans l’éditeur avec Python et Editor Scripting Utilities activés. Les couches de peinture, les revêtements et le POM demandent une préparation séparée.
+L’ajustement guidé par une image est expérimental et conserve la connectivité du maillage. Qwen fournit un avis visuel. Les modèles et leurs environnements IA ne sont pas inclus dans les installateurs.
+
+[Reconstruction](Documentation/Reconstruction.fr.md) · [Contrôle qualité](Documentation/Qualite.fr.md) · [Production](Documentation/Production.fr.md)
 
 Linux cible les distributions compatibles avec Ubuntu 24.04. Certains outils de maillage, d’armature et de simulation nécessitent une installation Blender séparée.
 
-Pour migrer une installation Windows 0.10.1 signée, la désinstaller en conservant la configuration et les données, puis lancer le setup hors ligne 0.14.0. [Manuel d’installation et de migration](Documentation/Documentation.html#/fr/install)
+Pour migrer une installation Windows 0.10.1 signée, la désinstaller en conservant la configuration et les données, puis lancer le setup hors ligne 0.15.0. [Manuel d’installation et de migration](Documentation/Documentation.html#/fr/install)
 
 [Journal des changements](CHANGELOG.md) · [Suivi des problèmes](https://github.com/MrMybal/MeshShade/issues)

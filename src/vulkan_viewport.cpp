@@ -1303,6 +1303,9 @@ struct VulkanViewport::Impl {
         vkCmdBindIndexBuffer(cmd,frame.geometry.handle,frame.index_offset,VK_INDEX_TYPE_UINT32);
         std::uint32_t first=0;
         for (std::size_t i=0;i<batches.size();++i) {
+            // Batch zero is the editor grid. From below it would depth-occlude
+            // the entire underside, including in isolated inspection captures.
+            if (i==0 && camera.eye.z<ground[0].position.z) continue;
             if (i==first_overlay) vkCmdBindPipeline(cmd,VK_PIPELINE_BIND_POINT_GRAPHICS,decal_pipeline);
             const auto& batch=batches[i];
             const auto& range=batch.range;

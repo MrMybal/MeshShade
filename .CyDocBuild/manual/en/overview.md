@@ -4,7 +4,7 @@ title: Get started
 description: Open MeshShade, navigate a scene and discover the workspaces.
 section: MeshShade manual
 order: 1
-revision: 1
+revision: 2
 ---
 
 # Get started
@@ -28,3 +28,9 @@ Right-drag to orbit, middle-drag to pan and scroll to zoom. Press **F** to frame
 - [CAD, architecture and nodes](doc:engineering)
 - [Paint, simulation and rendering](doc:materials)
 - [CLI, SDK and MCP](doc:automation)
+
+## Reconstruction and sculpting {#reconstruction}
+
+Open **File → AI Reconstruction**. In **Components**, inspect memory and download only the components you need. Optional models and AI runtimes stay in user storage. Open a static GLB in **Exchange**, protect an opening in **Regions**, sculpt a copy in **Organic** and compare silhouettes or reproject textures in **Production**. Qwen's comments are advisory.
+
+In **Workflow**, load a JSON graph and check its links before running it. Resuming replays scene edits and reuses verified file outputs. Remote computation requires a configured, trusted SSH host. The Documentation folder in the installation includes detailed guides in French.

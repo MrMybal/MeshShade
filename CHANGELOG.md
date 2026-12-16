@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.15.0] - 2026-12-16
+<!-- cyinstaller: severity=recommended -->
+
+- Le panneau AI Reconstruction installe séparément les composants de géométrie, de segmentation, Qwen3-VL 8B et LocalMesh avec TRELLIS.2. Les modèles et environnements IA sont téléchargés à la demande.
+- La sculpture sur copie protège les zones choisies, conserve le relief et produit des variantes. L’ajustement à partir d’une image reste expérimental et conserve les triangles existants.
+- La comparaison sur sept vues mesure les écarts de silhouette. Les contrôles d’épaisseur, de topologie et d’UV complètent la reprojection adaptative et son masque de contrôle.
+- L’éditeur de graphes rejoue les opérations de scène et réutilise les fichiers vérifiés. Les étapes compatibles peuvent être distribuées selon la mémoire disponible sur les machines configurées.
+- La préparation Unreal produit des LOD, un second canal UV et des collisions tenant compte du passage protégé. Les échanges avec Shaderixel conservent les applications séparées.
+
 ## [0.14.0] - 2026-12-15
 <!-- cyinstaller: severity=recommended -->
 
