@@ -36,11 +36,17 @@ std::shared_ptr<const std::vector<Modifier>> read_modifier_stack(const Json& dat
 }
 
 void refresh_modifiers(Object& object, const Object* old = nullptr) {
-    if (old && old->mesh == object.mesh && old->modifiers == object.modifiers) {
+    if (!old || old->mesh != object.mesh || old->morphs != object.morphs || old->morph_edit != object.morph_edit) {
+        object.morph_mesh.reset();
+        if (!object.morph_edit.empty() || std::ranges::any_of(object.morphs, [](const auto& m) { return m.weight != 0; }))
+            object.morph_mesh = std::make_shared<Mesh>(apply_morphs(*object.mesh, object.morphs, object.morph_edit));
+    }
+    const auto& input = morphed_mesh(object);
+    if (old && morphed_mesh(*old) == input && old->modifiers == object.modifiers) {
         object.modifier_mesh = old->modifier_mesh;
     } else if (object.modifiers) {
-        auto mesh = evaluate_modifiers(object.mesh, *object.modifiers);
-        object.modifier_mesh = mesh != object.mesh ? std::move(mesh) : nullptr;
+        auto mesh = evaluate_modifiers(input, *object.modifiers);
+        object.modifier_mesh = mesh != input ? std::move(mesh) : nullptr;
     } else object.modifier_mesh.reset();
     if (old && old->modifier_mesh == object.modifier_mesh && old->rig == object.rig) {
         object.modifier_rig = old->modifier_rig;
@@ -55,6 +61,6 @@ void refresh_modifiers(Object& object, const Object* old = nullptr) {
         old->modifier_mesh == object.modifier_mesh && old->mesh == object.mesh)
         evaluated->skin = old->modifier_rig->skin;
     else evaluated->skin = std::make_shared<std::vector<SkinWeights>>(
-        transfer_skin(*object.mesh, *object.modifier_mesh, *object.rig->skin));
+        transfer_skin(*input, *object.modifier_mesh, *object.rig->skin, {object.rig->max_influences}));
     object.modifier_rig = std::move(evaluated);
 }

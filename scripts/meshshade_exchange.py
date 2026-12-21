@@ -72,12 +72,117 @@ def image_type(data):
     raise ValueError("Expected a PNG or JPEG texture")
 
 
+def expose_morphs(doc):
+    """Carry raw accessor values through Blender's vertex splits, including normal-only shapes.
+
+    The temporary geometry uses custom point attributes. Blender shape keys alone
+    recompute normals and clamp weights, losing authored corrective deltas.
+    """
+    for mesh in doc.get("meshes", []):
+        count = len(mesh["primitives"][0].get("targets", []))
+        if not count:
+            continue
+        extras = mesh.setdefault("extras", {})
+        names = extras.pop("targetNames", [f"Target_{i}" for i in range(count)])
+        weights = mesh.pop("weights", [0.0] * count)
+        if len(names) != count or len(weights) != count:
+            raise ValueError("Inconsistent morph names or weights")
+        categories = extras.pop("MeshShadeCategories", ["AnatomicalSlider"] * count)
+        if len(categories) != count:
+            raise ValueError("Inconsistent morph categories")
+        extras["MeshShadeMorphs"] = json.dumps([names, weights, categories])
+        for prim in mesh["primitives"]:
+            targets = prim.pop("targets", [])
+            if len(targets) != count:
+                raise ValueError("Inconsistent morph count between primitives")
+            for i, target in enumerate(targets):
+                for channel in ("POSITION", "NORMAL"):
+                    if channel in target:
+                        prim["attributes"][f"_MS_{channel}_{i}"] = target[channel]
+    for node in doc.get("nodes", []):
+        if "weights" in node:
+            node.setdefault("extras", {})["MeshShadeWeights"] = json.dumps(node.pop("weights"))
+    # MeshShade stores current weights. Leave transform and skeletal tracks intact.
+    for clip in doc.get("animations", []):
+        clip["channels"] = [c for c in clip["channels"] if c["target"].get("path") != "weights"]
+    if "animations" in doc:
+        doc["animations"] = [c for c in doc["animations"] if c["channels"]]
+        if not doc["animations"]:
+            del doc["animations"]
+
+
+def attach_morphs(doc, binary, slots):
+    """Map sparse rest indices to each exported primitive via a temporary scalar attribute."""
+    def view(data):
+        binary.extend(b"\0" * (-len(binary) % 4))
+        doc["bufferViews"].append({"buffer": 0, "byteOffset": len(binary), "byteLength": len(data)})
+        binary.extend(data)
+        return len(doc["bufferViews"]) - 1
+
+    def accessor(count, rows, position):
+        item = {"type": "VEC3", "componentType": 5126, "count": count}
+        if position:
+            values = [v for _, v in rows]
+            if len(values) < count:
+                values.append((0, 0, 0))
+            item.update(min=list(map(min, zip(*values))), max=list(map(max, zip(*values))))
+        if rows:
+            indices = view(b"".join(struct.pack("<I", i) for i, _ in rows))
+            values = view(b"".join(struct.pack("<3f", *v) for _, v in rows))
+            item["sparse"] = {"count": len(rows), "indices": {"bufferView": indices, "componentType": 5125},
+                              "values": {"bufferView": values}}
+        doc["accessors"].append(item)
+        return len(doc["accessors"]) - 1
+
+    for mesh in doc["meshes"]:
+        for prim in mesh["primitives"]:
+            if "material" not in prim:
+                continue
+            targets = slots.get(doc["materials"][prim["material"]]["name"])
+            if not targets:
+                continue
+            mesh.setdefault("extras", {})["targetNames"] = [m["name"] for m in targets]
+            mesh["extras"]["MeshShadeVertexOrder"] = True
+            mesh["extras"]["MeshShadeCategories"] = [m["category"] for m in targets]
+            mesh["weights"] = [m["weight"] for m in targets]
+            mapping = doc["accessors"][prim["attributes"]["_MS_VERTEX"]]
+            source = doc["bufferViews"][mapping["bufferView"]]
+            if mapping["componentType"] != 5126 or mapping["type"] != "SCALAR":
+                raise ValueError("Unexpected morph vertex mapping")
+            count = mapping["count"]
+            start = source.get("byteOffset", 0) + mapping.get("byteOffset", 0)
+            reverse = {}
+            for i in range(count):
+                original, = struct.unpack_from("<f", binary, start + i * source.get("byteStride", 4))
+                reverse.setdefault(int(original), []).append(i)
+            prim["targets"] = []
+            for morph in targets:
+                target = {}
+                for channel, field in (("POSITION", 1), ("NORMAL", 2)):
+                    rows = []
+                    for row in morph["deltas"]:
+                        x, y, z = row[field]
+                        if x or y or z:
+                            rows.extend((i, (x, z, -y)) for i in reverse.get(row[0], ()))
+                    if rows or channel == "POSITION":
+                        target[channel] = accessor(count, sorted(rows), channel == "POSITION")
+                prim["targets"].append(target)
+
+
+def embedded_gltf(source, target):
+    doc, binary = read_gltf(source)
+    raw = binary[:doc["buffers"][0]["byteLength"]]
+    doc["buffers"][0]["uri"] = "data:application/octet-stream;base64," + base64.b64encode(raw).decode("ascii")
+    target.write_text(json.dumps(doc, allow_nan=False, separators=(",", ":")), encoding="utf-8")
+
+
 def prepare_import(source, folder, assets):
     """Use unique slot keys, even for unnamed or identically named materials.
     Blender handles geometry and animation. Preserve image bytes independently of
     its Principled shader graph, colour management and packed file lifetimes.
     """
     doc, binary = read_gltf(source)
+    expose_morphs(doc)
     root = source.resolve().parent
     buffers = []
     for i, buf in enumerate(doc.get("buffers", [])):
@@ -176,12 +281,14 @@ def prepare_import(source, folder, assets):
                              "bindings": sum(len(e["gltf"]["bindings"]) for e in entries.values())}
 
 
-def finish_glb(path, materials):
+def finish_glb(path, materials, morphs=None):
     """Rebuild bindings for the actual exported slot order, after mesh edits."""
     doc, raw = read_gltf(path)
     buf = doc["buffers"][0]
     binary = bytearray(raw[:buf["byteLength"]])
     del raw
+    if morphs:
+        attach_morphs(doc, binary, morphs)
     images, files, samplers, textures = {}, {}, {}, {}
     used = set(doc.get("extensionsUsed", []))
     conversions = bindings = 0

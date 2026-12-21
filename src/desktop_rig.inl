@@ -250,8 +250,9 @@
             if (!rig.skin) {
                 property_label("Bind falloff");
                 ImGui::SliderFloat("##bind-falloff", &rig_falloff, .25f, 12.f, "%.2f");
+                ImGui::Checkbox("Up to 8 influences", &rig_eight_influences);
                 if (cyui::primaryButton("Bind mesh", {-1, 30}))
-                    invoke("rig.bind", {{"id", object->id}, {"falloff", rig_falloff}}, "Mesh bound");
+                    invoke("rig.bind", {{"id", object->id}, {"falloff", rig_falloff}, {"max_influences", rig_eight_influences ? 8 : 4}}, "Mesh bound");
             } else if (cyui::ghostButton("Unbind mesh"))
                 invoke("rig.unbind", {{"id", object->id}}, "Skin binding removed");
         }

@@ -35,9 +35,12 @@ Json read_json(const std::filesystem::path& path, std::size_t limit) {
 }
 
 void write_json(const std::filesystem::path& path, const Json& value, std::size_t limit) {
+    write_bytes(path, value.dump(), limit);
+}
+
+void write_bytes(const std::filesystem::path& path, std::string_view data, std::size_t limit) {
     auto temporary = path;
     temporary += "." + cymcp::random_token(16) + ".tmp";
-    const auto data = value.dump();
     if (data.size() > limit) throw Error("WriteError", "File exceeds the size limit");
     try {
         std::ofstream file(temporary, std::ios::binary | std::ios::trunc);

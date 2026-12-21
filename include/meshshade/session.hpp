@@ -7,7 +7,7 @@
 #include "meshshade/paint.hpp"
 #include "meshshade/physics.hpp"
 #include "meshshade/animation.hpp"
-#include "meshshade/rig.hpp"
+#include "meshshade/character_fit.hpp"
 #include "meshshade/modifiers.hpp"
 #include "meshshade/retopology.hpp"
 #include <cymcp/core.hpp>
@@ -121,6 +121,9 @@ struct Object {
     Material& material_at(std::size_t slot) { return slot ? extra_materials.at(slot - 1) : material; }
 
     std::shared_ptr<const Mesh> mesh;
+    std::vector<MorphTarget> morphs;
+    std::string morph_edit;
+    std::shared_ptr<const Mesh> morph_mesh;
     std::shared_ptr<const Mesh> modifier_mesh;
     std::shared_ptr<const Mesh> pose_mesh;
     std::shared_ptr<const Mesh> deformed_mesh;
@@ -138,8 +141,11 @@ struct Object {
     bool visible{true};
 };
 
+inline const std::shared_ptr<const Mesh>& morphed_mesh(const Object& object) {
+    return object.morph_mesh ? object.morph_mesh : object.mesh;
+}
 inline const std::shared_ptr<const Mesh>& modified_mesh(const Object& object) {
-    return object.modifier_mesh ? object.modifier_mesh : object.mesh;
+    return object.modifier_mesh ? object.modifier_mesh : morphed_mesh(object);
 }
 inline const std::shared_ptr<const Mesh>& local_mesh(const Object& object) {
     return object.deformed_mesh ? object.deformed_mesh : modified_mesh(object);
@@ -218,6 +224,7 @@ private:
     void register_physics();
     void register_animation();
     void register_rig();
+    void register_character();
     void register_plugins();
 
     std::filesystem::path resources_;

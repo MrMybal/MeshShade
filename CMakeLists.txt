@@ -45,7 +45,7 @@ set(CYMCP_BUILD_TESTS OFF)
 add_subdirectory("${cymcpsdk_SOURCE_DIR}" "${CMAKE_BINARY_DIR}/deps/cymcpsdk" EXCLUDE_FROM_ALL)
 
 add_library(meshshade_sdk STATIC src/animation.cpp src/bim.cpp src/bevel.cpp src/geometry.cpp src/graph.cpp src/graph_operators.cpp src/modifiers.cpp
-    src/paint.cpp src/physics.cpp src/plugins.cpp src/retopology.cpp src/rig.cpp src/session.cpp src/shaderixel_bake.cpp src/surface.cpp
+    src/character_fit.cpp src/cydna_export.cpp src/morph.cpp src/paint.cpp src/physics.cpp src/plugins.cpp src/retopology.cpp src/rig.cpp src/session.cpp src/shaderixel_bake.cpp src/surface.cpp
     src/textures.cpp src/production.cpp src/topology.cpp src/workflow.cpp src/sweep.cpp src/edge_wear.cpp src/workers.cpp)
 find_package(Threads REQUIRED)
 add_library(meshshade_shaderixel_baker STATIC third_party/shaderixel/mesh/MeshBake.cpp)
@@ -84,6 +84,8 @@ if(MESHSHADE_DESKTOP)
 endif()
 
 if(MSVC)
+    # The unified operation registry instantiates more than 65k COFF sections on MSVC.
+    set_property(SOURCE src/session.cpp APPEND PROPERTY COMPILE_OPTIONS /bigobj)
     foreach(target meshshade_sdk meshshade-cli meshshade meshshade-desktop meshshade-app)
         if(TARGET ${target})
             target_compile_options(${target} PRIVATE /W4 /permissive- /utf-8)
@@ -181,6 +183,13 @@ if(MESHSHADE_HTTP)
 endif()
 
 if(BUILD_TESTING)
+    set(MESHSHADE_CYDNA_SOURCE_DIR "" CACHE PATH "Optional CyDNA checkout for testing binary interoperability")
+    if(MESHSHADE_CYDNA_SOURCE_DIR)
+        add_subdirectory("${MESHSHADE_CYDNA_SOURCE_DIR}" "${CMAKE_BINARY_DIR}/deps/cydna" EXCLUDE_FROM_ALL)
+        add_executable(meshshade_cydna_exchange tests/cydna_exchange.cpp)
+        target_link_libraries(meshshade_cydna_exchange PRIVATE MeshShade::SDK CyDNA::Core)
+        add_test(NAME meshshade_cydna_exchange COMMAND meshshade_cydna_exchange)
+    endif()
     if(MESHSHADE_AI)
         add_executable(meshshade_modelhub_fixture tests/modelhub_completion_fixture.cpp)
         target_compile_features(meshshade_modelhub_fixture PRIVATE cxx_std_20)
@@ -193,6 +202,16 @@ if(BUILD_TESTING)
     endif()
     find_package(Python3 COMPONENTS Interpreter)
     if(Python3_Interpreter_FOUND)
+        add_test(NAME meshshade_character
+            COMMAND "${Python3_EXECUTABLE}" -B "${PROJECT_SOURCE_DIR}/tests/character_test.py"
+                "$<TARGET_FILE:meshshade-cli>")
+        if(DEFINED ENV{MESHSHADE_BLENDER})
+            add_test(NAME meshshade_character_exchange
+                COMMAND "${Python3_EXECUTABLE}" -B "${PROJECT_SOURCE_DIR}/tests/character_test.py"
+                    "$<TARGET_FILE:meshshade-cli>" --exchange)
+            set_tests_properties(meshshade_character_exchange PROPERTIES
+                ENVIRONMENT "MESHSHADE_BLENDER=$ENV{MESHSHADE_BLENDER}")
+        endif()
         add_test(NAME meshshade_production_tools
             COMMAND "${Python3_EXECUTABLE}" -B "${PROJECT_SOURCE_DIR}/tests/production_tools_test.py"
                 "$<TARGET_FILE:meshshade-cli>")

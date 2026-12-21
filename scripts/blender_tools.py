@@ -12,7 +12,7 @@ import sys
 import tempfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from meshshade_exchange import prepare_import, finish_glb
+from meshshade_exchange import prepare_import, finish_glb, embedded_gltf
 
 import bpy
 import bmesh
@@ -272,6 +272,51 @@ def extract(source, use_uv=True, original=False, transform=None, keep_normals=Tr
         entry.update(positions=positions, indices=indices)
         if len(positions) > 0xFFFFFFFF:
             raise ValueError(f"Mesh exceeds the document limit after splitting UV seams: {source.name}")
+        if "MeshShadeMorphs" in source.data:
+            # Loop order and material primitives can reorder (or split) vertices.
+            # Restore the author's index order before remapping weights and morphs.
+            order = mesh.attributes.get("_MS_VERTEX") if source.data.get("MeshShadeVertexOrder") else None
+            if order is not None:
+                original_ids = [int(order.data[v].value) for v in source_indices]
+                columns = [k for k in ("positions", "normals", "uv", "uv1", "colors") if k in entry]
+                permutation, remap = [], [0] * len(source_indices)
+                previous = None
+                for i in sorted(range(len(source_indices)), key=original_ids.__getitem__):
+                    key = (original_ids[i], *(entry[k][i] for k in columns))
+                    if key != previous:
+                        permutation.append(i)
+                        previous = key
+                    remap[i] = len(permutation) - 1
+                for k in columns:
+                    entry[k] = [entry[k][i] for i in permutation]
+                source_indices = [source_indices[i] for i in permutation]
+                entry["indices"] = [remap[i] for i in indices]
+            names, weights, categories = json.loads(source.data["MeshShadeMorphs"])
+            if "MeshShadeWeights" in source:
+                weights = json.loads(source["MeshShadeWeights"])
+            if len(names) != len(weights):
+                raise ValueError("Inconsistent morph weights on glTF node")
+            entry["morphs"] = []
+            normal_matrix = linear.inverted_safe().transposed()
+            # Deltas share the normalization factor of the transformed rest normal.
+            lengths = [max(1e-10, (normal_matrix @ v.normal).length) for v in mesh.vertices]
+
+            def offset(layer, index):
+                if layer is None:
+                    return Vector((0, 0, 0))
+                x, y, z = layer.data[index].vector
+                return Vector((x, -z, y))
+
+            for k, (name, weight) in enumerate(zip(names, weights)):
+                dp = mesh.attributes.get(f"_MS_POSITION_{k}")
+                dn = mesh.attributes.get(f"_MS_NORMAL_{k}")
+                rows = []
+                for i, vertex in enumerate(source_indices):
+                    position = (linear @ offset(dp, vertex)) * unit
+                    normal = (normal_matrix @ offset(dn, vertex)) / lengths[vertex]
+                    if position.length_squared or normal.length_squared:
+                        rows.append([i, tuple(position), tuple(normal)])
+                entry["morphs"].append({"name": name, "category": categories[k], "weight": weight, "deltas": rows})
         if original:
             entry["_source_indices"] = source_indices
         if mesh.materials:
@@ -315,8 +360,8 @@ def import_armature(obj, skeleton, units):
     if not entry:
         return None
     bones = list(skeleton.data.bones)
-    if not bones or len(bones) > 128:
-        raise ValueError("An imported armature must contain between 1 and 128 bones")
+    if not bones or len(bones) > 512:
+        raise ValueError("An imported armature must contain between 1 and 512 bones")
     identifiers = {bone.name: index + 1 for index, bone in enumerate(bones)}
     rig = {"bones": []}
     for bone in bones:
@@ -333,7 +378,7 @@ def import_armature(obj, skeleton, units):
         weights = []
         for index in source_indices:
             influences = sorted(((item.weight, groups[item.group]) for item in obj.data.vertices[index].groups
-                                 if item.group in groups and item.weight > 0), reverse=True)[:4]
+                                 if item.group in groups and item.weight > 0), reverse=True)[:8]
             total = sum(weight for weight, _ in influences)
             weights.append([value for weight, bone in influences for value in (bone, weight / total)])
         rig["weights"] = weights
@@ -596,11 +641,27 @@ def export_scene(request):
         scene.frame_start, scene.frame_end = timeline["first"], timeline["last"]
         scene.render.fps = timeline["fps"]
     extension = Path(request["path"]).suffix.lower()
-    glb_slots = {} if extension == ".glb" else None
+    gltf = extension in (".gltf", ".glb")
+    glb_slots = {} if gltf else None
+    morphs = {}
     modules = []
     report = {}
     for entry in request["objects"]:
         obj = mesh_object(entry, use_polygons=True, glb_slots=glb_slots)
+        if entry.get("morphs") and gltf:
+            if len(obj.data.vertices) > 2**24:
+                raise ValueError("Morph exchange exceeds exact float vertex indices")
+            layer = obj.data.attributes.new("_MS_VERTEX", "FLOAT", "POINT")
+            layer.data.foreach_set("value", list(range(len(obj.data.vertices))))
+            for material in obj.data.materials:
+                morphs[material.name] = entry["morphs"]
+        elif entry.get("morphs") and extension == ".blend":
+            obj.shape_key_add(name="Basis")
+            for morph in entry["morphs"]:
+                key = obj.shape_key_add(name=morph["name"], from_mix=False)
+                for index, position, _ in morph["deltas"]:
+                    key.data[index].co += Vector(position)
+                key.value = morph["weight"]
         if extension == ".fbx" and (entry.get("sockets") or request.get("ucx")):
             modules.append(fbx_module(obj, entry.get("sockets", []), request.get("ucx", []), len(request["objects"]) == 1))
         if "rig" in entry:
@@ -617,10 +678,14 @@ def export_scene(request):
                ".obj": (bpy.ops.wm.obj_export, {}),
                ".glb": (bpy.ops.export_scene.gltf, {"export_format": "GLB"}),
                ".stl": (bpy.ops.wm.stl_export, {}), ".ply": (bpy.ops.wm.ply_export, {})}
+    writers[".gltf"] = writers[".glb"]
     if extension not in writers:
         raise ValueError("Unsupported format. Choose BLEND, GLB, FBX, OBJ, STL or PLY")
     writer, options = writers[extension]
-    if extension == ".glb":
+    if gltf:
+        if morphs:
+            options["export_attributes"] = True
+        options["export_all_influences"] = True
         if animated:
             options["export_animation_mode"] = "SCENE"
         if "export_vertex_color" in writer.get_rna_type().properties:
@@ -629,13 +694,18 @@ def export_scene(request):
     # OBJ may also create a material sidecar. Move it adjacent to the mesh before promotion.
     with tempfile.TemporaryDirectory(prefix=".meshshade-", dir=target.parent) as directory:
         output = Path(directory) / target.name
+        if gltf:
+            output = output.with_suffix(".glb")
         if "FINISHED" not in writer(filepath=str(output), **options):
             raise ValueError("Blender could not export the scene")
         mtl = output.with_suffix(".mtl")
         if extension == ".obj" and mtl.exists():
             os.replace(mtl, target.with_suffix(".mtl"))
-        if extension == ".glb":
-            report = finish_glb(output, glb_slots)
+        if gltf:
+            report = finish_glb(output, glb_slots, morphs)
+            if extension == ".gltf":
+                embedded_gltf(output, output.with_suffix(".gltf"))
+                output = output.with_suffix(".gltf")
         if modules:
             manifest = target.with_suffix(".meshshade.json")
             data = {"schema": "meshshade.fbx.v1", "units": "metre", "modules": modules,

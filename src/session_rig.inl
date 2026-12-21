@@ -84,16 +84,17 @@ void Session::register_rig() {
                 auto weights = std::make_shared<std::vector<SkinWeights>>(*rig->skin);
                 for (auto& row : *weights) {
                     if (skin_weight(row, id) == 0) continue;
-                    set_skin_weight(row, id, 0, parent ? parent : rig->bones.front().id);
+                    set_skin_weight(row, id, 0, parent ? parent : rig->bones.front().id, rig->max_influences);
                 }
                 rig->skin = std::move(weights);
             }
             object.rig = std::move(rig);
             return Json{{"removed", id}, {"bones", object.rig->bones.size()}};
         });
-    edit("rig.bind", "Bind the mesh to its armature with up to four normalized distance-based bone influences per vertex.",
-         {{"falloff", numeric(.25f, 12.f)}}, {}, [require_rig](Object& object, const Json& args, const auto&) {
+    edit("rig.bind", "Bind the mesh to its armature with four or eight normalized distance-based bone influences per vertex.",
+         {{"falloff", numeric(.25f, 12.f)}, {"max_influences", {{"enum", {4, 8}}}}}, {}, [require_rig](Object& object, const Json& args, const auto&) {
             auto rig = std::make_shared<Rig>(require_rig(object));
+            rig->max_influences = args.value("max_influences", 4u);
             rig->skin = std::make_shared<std::vector<SkinWeights>>(bind_skin(*object.mesh, *rig, args.value("falloff", 3.f)));
             const auto count = rig->skin->size();
             object.rig = std::move(rig);
@@ -134,6 +135,7 @@ void Session::register_rig() {
                 const auto index = assignment.at("vertex").get<std::size_t>();
                 if (index >= weights->size()) throw Error("InvalidVertex", "Vertex index is outside the rest mesh");
                 (*weights)[index] = read_skin_row(assignment.at("weights"), *rig);
+                if (assignment.at("weights").size() > 8) rig->max_influences = 8;
             }
             rig->skin = std::move(weights);
             object.rig = std::move(rig);
@@ -158,7 +160,7 @@ void Session::register_rig() {
             for (const auto& point : args.at("dabs"))
                 dabs.push_back({vector(point.at("center")), point.value("pressure", 1.f)});
             const auto changed = paint_skin(*object.mesh, *weights, bone, other, dabs,
-                args.at("radius").get<float>(), args.at("strength").get<float>());
+                args.at("radius").get<float>(), args.at("strength").get<float>(), rig->max_influences);
             if (changed) {
                 rig->skin = std::move(weights);
                 object.rig = std::move(rig);

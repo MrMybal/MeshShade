@@ -12,16 +12,20 @@
     edit["search_m"]=numeric(.00001f,100000);
     edit["replace"]=flag;
     const auto static_target=[](const Object& o){
-        if (o.rig || o.keys || o.decal || o.instance_of || o.lod_of || o.design || o.modifiers || o.array_count!=1 ||
+        if (((o.rig || o.keys) && o.morph_edit.empty()) || o.decal || o.instance_of || o.lod_of || o.design || o.modifiers || o.array_count!=1 ||
             !o.sculpt_levels.empty() || !o.mesh || o.mesh->indices.empty()) throw Error("Organic","Select an independent baked static mesh");
     };
     const auto organics=[this,static_target,clearance,read_surface](const Json& p,const cymcp::CallContext& c) {
         auto next=snapshot();
         if (next.document_stamp!=p.value("expected_document_stamp",next.document_stamp)) throw Error("SceneChanged","Repeat preview");
-        const auto src=find_object(next,p);
+        auto src=find_object(next,p);
         static_target(src);
+        if (!src.morph_edit.empty()) {
+            if (!p.contains("mode")) throw Error("Morph", "Use a single brush on the active morph");
+            src.mesh = sculpt_source(src);
+        }
         const auto modes=p.value("modes",std::vector<std::string>{p.value("mode","bridge")});
-        const bool multiple=p.contains("modes"),replace=p.value("replace",false);
+        const bool multiple=p.contains("modes"),replace=!src.morph_edit.empty() || p.value("replace",false);
         if (!replace && next.objects.size()+modes.size()>max_objects) throw Error("SceneLimit","Not enough object slots");
         if (multiple && src.mesh->vertices.size()*modes.size()*sizeof(Vertex)>generation_bytes)
             throw Error("Budget","Reduce the variant count");
@@ -74,7 +78,7 @@
             std::size_t k=0;
             for (auto& trial:variants) if (trial.at("valid")==true) {
                 if (replace) {
-                    apply_sculpt_edit(find_object(next,p),candidates[k++]);
+                    sculpt_target(find_object(next,p),candidates[k++]);
                     trial["id"]=src.id;
                 } else {
                     auto part=geometry_copy(src,cursor++);

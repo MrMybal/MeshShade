@@ -5,7 +5,24 @@
     static constexpr const char* quality_profiles[]={"full","qanga","metal_rough","color"};
     std::vector<std::pair<std::string,std::shared_ptr<const TextureImage>>> quality_views;
 
+    std::uint64_t canonical_reference{};
+    bool canonical_symmetry = true;
+    float canonical_plane{};
+    int canonical_axis{};
     void quality_panel(const Object& obj,auto& run) {
+        if (ImGui::CollapsingHeader("Canonical topology")) {
+            if (ImGui::Button("Use selected neutral")) canonical_reference = obj.id;
+            ImGui::SameLine();
+            ImGui::Text("Reference %llu", static_cast<unsigned long long>(canonical_reference));
+            ImGui::Checkbox("Check mirrored connectivity", &canonical_symmetry);
+            ImGui::Combo("Left / right", &canonical_axis, "X\0Y\0");
+            ImGui::DragFloat("Mirror plane (m)", &canonical_plane, .001f);
+            ImGui::BeginDisabled(!canonical_reference);
+            if (ImGui::Button("Verify selection"))
+                run("mesh.verify_canonical", {{"id",obj.id},{"reference",canonical_reference},
+                    {"symmetry",canonical_symmetry},{"plane",canonical_plane},{"mirror_axis",canonical_axis ? "Y" : "X"}});
+            ImGui::EndDisabled();
+        }
         ImGui::DragFloat3("Centre (m)",quality_center,.005f);
         ImGui::DragFloat3("Direction",quality_axis,.01f);
         ImGui::DragFloat("Step (cm)",&quality_pitch,.1f,.01f,10000);

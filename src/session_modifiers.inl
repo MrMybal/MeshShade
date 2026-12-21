@@ -119,6 +119,8 @@ void Session::register_modifiers() {
         empty, {}, [](Object& object, const Json&) {
             if (!object.modifiers) throw Error("ModifierNotFound", "The object has no modifiers");
             if (object.modifier_mesh) {
+                if (!object.morphs.empty())
+                    throw Error("MorphTopology", "Remove morph targets before baking a modifier stack");
                 object.mesh = object.modifier_mesh;
                 object.source = "mesh";
                 object.sculpt_levels.clear();

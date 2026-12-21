@@ -179,6 +179,8 @@
             if (cyui::primaryButton("Bake to mesh", {-1, 31})) invoke("mesh.bake", {{"id", id}}, "Design baked");
             return;
         }
+        auto morph_action = [this](const char* op, const Json& args) { invoke(op, args, "Morph updated"); };
+        morph_controls(object, morph_action);
         section_title("Sculpt brushes");
         const auto width = (ImGui::GetContentRegionAvail().x - 8.f) / 3.f;
         for (int i = 0; i < IM_ARRAYSIZE(sculpt_names); ++i) {

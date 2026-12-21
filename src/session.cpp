@@ -371,6 +371,9 @@ void import_sockets(Object& object, const Json& entry) {
     }
 }
 
+Json describe_morphs(const Object& object, bool full);
+void read_morphs(Object& object, const Json& entry);
+
 Json export_meshes(const Scene& scene, std::uint64_t selected, const std::filesystem::path& paint_directory,
                    const cymcp::Cancellation& cancellation, bool animation, bool transforms, bool include_hidden, bool fbx, bool glb) {
     Json objects = Json::array();
@@ -399,8 +402,12 @@ Json export_meshes(const Scene& scene, std::uint64_t selected, const std::filesy
         if (object.decal && object.mesh->indices.empty()) continue;
         if (!selected && !include_hidden && !object.visible) continue;
         cancellation.check();
-        const auto& mesh = fbx ? render_mesh(object) : transforms ? modified_mesh(object) : effective_mesh(object);
+        const bool targets = transforms && !object.morphs.empty();
+        if (targets && object.modifier_mesh)
+            throw Error("MorphTopology", "Disable modifiers before exporting morph targets");
+        const auto& mesh = targets ? object.mesh : fbx ? render_mesh(object) : transforms ? modified_mesh(object) : effective_mesh(object);
         auto entry = mesh_json(*mesh, true);
+        if (targets) entry["morphs"] = describe_morphs(object, true);
         if (fbx) for (const auto& socket : object.sockets) {
             const auto pose = socket_info(object, socket, true);
             auto local = pose;
@@ -518,6 +525,7 @@ Object imported_mesh(const Json& entry, std::string source) {
     }
     if (entry.contains("keyframes")) object.keys = read_track(entry.at("keyframes"));
     if (entry.contains("rig")) object.rig = read_rig(entry.at("rig"), object.mesh->vertices.size());
+    read_morphs(object, entry);
     return object;
 }
 
@@ -578,6 +586,8 @@ void apply_sculpt_edit(Object& object, std::shared_ptr<const Mesh> edited, bool 
     }
     object.mesh = std::move(edited);
 }
+
+#include "session_morph_io.inl"
 
 const Json pom_steps{{"type","integer"},{"minimum",1},{"maximum",128}};
 const Json pom_fields{{"depth",numeric(0,.25f)},{"min_steps",pom_steps},{"max_steps",pom_steps}};
@@ -699,6 +709,8 @@ Json describe(const Object& object, bool include_mesh = false) {
             for (const auto& key : *object.keys) out["keyframes"].push_back(describe_key(key));
         } else out["keyframes"] = object.keys->size();
     }
+    if (!object.morphs.empty()) out["morphs"] = describe_morphs(object, include_mesh);
+    if (!object.morph_edit.empty()) out["morph_edit"] = object.morph_edit;
     if (object.rig) out["rig"] = include_mesh ? describe_rig(*object.rig, true) :
         Json{{"bones", object.rig->bones.size()}, {"bound", bool(object.rig->skin)}};
     if (object.modifiers) {
@@ -787,6 +799,9 @@ Json describe(const Scene& scene, bool document = false) {
     if (!scene.connections.empty()) result["connections"]=scene.connections;
     if (document && (!scene.connections.empty() || std::ranges::any_of(scene.objects,
         [](const auto& o){return o.instance_of!=0 || o.lod_of!=0;}))) result["version"]=9;
+    if (document && std::ranges::any_of(scene.objects, [](const auto& o) {
+            return !o.morphs.empty() || (o.rig && (o.rig->bones.size() > 128 || o.rig->max_influences == 8));
+        })) result["version"] = 10;
     return result;
 }
 
@@ -823,7 +838,7 @@ void for_each_texture_path(Json& document, Visitor visit) {
 
 Scene load_scene(const Json& data, std::uint64_t& next_id) {
     if ((data.at("version") != 1 && data.at("version") != 2 && data.at("version") != 3 && data.at("version") != 4 &&
-         data.at("version") != 5 && data.at("version") != 6 && data.at("version") != 7 && data.at("version") != 8 && data.at("version") != 9) ||
+         data.at("version") != 5 && data.at("version") != 6 && data.at("version") != 7 && data.at("version") != 8 && data.at("version") != 9 && data.at("version") != 10) ||
         data.at("units") != "metre")
         throw Error("UnsupportedProject", "Unsupported project version or unit system");
     Scene next;
@@ -942,11 +957,12 @@ Scene load_scene(const Json& data, std::uint64_t& next_id) {
             if (object.design) throw Error("InvalidProject", "Bake a design before attaching an armature");
             object.rig = read_rig(entry.at("rig"), object.mesh->vertices.size());
         }
+        read_morphs(object, entry);
         if (entry.contains("modifiers")) {
             if (object.design) throw Error("InvalidProject", "Bake the design before adding mesh modifiers");
             object.modifiers = read_modifier_stack(entry.at("modifiers"));
-            refresh_modifiers(object);
         }
+        refresh_modifiers(object);
         if (!object.instance_of) {
             update_pose_mesh(object);
             refresh_wear(object);
@@ -993,7 +1009,7 @@ void push_history(std::vector<Scene>& history, const Scene& scene) {
 
 bool same_drawables(const Scene& first, const Scene& second) {
     return std::ranges::equal(first.objects, second.objects, [](const Object& a, const Object& b) {
-        return a.decal == b.decal && a.visible == b.visible && a.mesh == b.mesh && a.modifier_mesh == b.modifier_mesh && a.position == b.position &&
+        return a.decal == b.decal && a.visible == b.visible && a.mesh == b.mesh && a.morph_mesh == b.morph_mesh && a.modifier_mesh == b.modifier_mesh && a.position == b.position &&
             a.rotation == b.rotation && a.scale == b.scale &&
             a.array_step == b.array_step &&
             a.array_count == b.array_count && a.extra_materials == b.extra_materials && a.material.color == b.material.color &&
@@ -1011,7 +1027,7 @@ bool same_document(const Scene& first, const Scene& second) {
                 a.dimensions == b.dimensions && a.sculpt_levels == b.sculpt_levels &&
                 a.sculpt_level == b.sculpt_level && a.material.name == b.material.name && a.material.texture_files == b.material.texture_files &&
                 a.material.paint == b.material.paint && a.body == b.body && a.keys == b.keys && a.rig == b.rig &&
-                a.modifiers == b.modifiers;
+                a.morphs == b.morphs && a.morph_edit == b.morph_edit && a.modifiers == b.modifiers;
         });
 }
 
@@ -1098,6 +1114,9 @@ void prepare_render_document(Scene& document) {
         object.modifier_rig.reset();
         if (object.deformed_mesh) {
             object.mesh = std::move(object.deformed_mesh);
+            object.morphs.clear();
+            object.morph_mesh.reset();
+            object.morph_edit.clear();
             object.modifiers.reset();
             object.modifier_mesh.reset();
             object.sculpt_levels.clear();
@@ -1126,6 +1145,7 @@ Session::Session(std::filesystem::path resources, bool control_mcp_operations)
     register_physics();
     register_animation();
     register_rig();
+    register_character();
     register_plugins();
 }
 
@@ -1190,14 +1210,18 @@ void Session::commit(Scene next) {
     for (auto& object : next.objects) {
         if (object.instance_of) continue;
         const auto old = std::ranges::find(scene_.objects, object.id, &Object::id);
+        if (!object.morphs.empty() && old != scene_.objects.end() && old->mesh != object.mesh &&
+            !same_topology(*old->mesh, *object.mesh))
+            throw Error("MorphTopology", "Remove morph targets before changing indexed topology");
         if (object.rig && object.rig->skin && old != scene_.objects.end() && old->rig && old->mesh != object.mesh &&
             old->rig->skin == object.rig->skin && (old->mesh->vertices.size() != object.mesh->vertices.size() ||
                                               old->mesh->indices != object.mesh->indices)) {
             auto rig = std::make_shared<Rig>(*object.rig);
-            rig->skin = std::make_shared<std::vector<SkinWeights>>(transfer_skin(*old->mesh, *object.mesh, *rig->skin));
+            rig->skin = std::make_shared<std::vector<SkinWeights>>(transfer_skin(*old->mesh, *object.mesh, *rig->skin, {rig->max_influences}));
             object.rig = std::move(rig);
         }
         if (old == scene_.objects.end() || old->mesh != object.mesh || old->modifiers != object.modifiers ||
+            old->morphs != object.morphs || old->morph_edit != object.morph_edit ||
             (object.modifiers && old->rig != object.rig))
             refresh_modifiers(object, old == scene_.objects.end() ? nullptr : &*old);
         if (object.rotation == vec3(0) && object.scale == vec3(1)) {
@@ -1206,7 +1230,7 @@ void Session::commit(Scene next) {
             continue;
         }
         if (!object.pose_mesh || old == scene_.objects.end() || old->mesh != object.mesh ||
-            old->modifier_mesh != object.modifier_mesh ||
+            old->morph_mesh != object.morph_mesh || old->modifier_mesh != object.modifier_mesh ||
             old->rotation != object.rotation || old->scale != object.scale)
             update_pose_mesh(object);
         refresh_wear(object);
@@ -1826,12 +1850,12 @@ void Session::register_tools() {
         [](Scene& next, const Json& params) {
             auto& object = find_object(next, params);
             if (object.design) throw Error("InvalidOperation", "Bake a design to a mesh before sculpting");
-            auto mesh = std::make_shared<Mesh>(*object.mesh);
+            auto mesh = std::make_shared<Mesh>(*sculpt_source(object));
             if (!sculpt_inflate(*mesh, vector(params.at("center")),
                                 number(params.at("radius"), 0.001f, 10000),
                                 number(params.at("amount"), -1000, 1000)))
                 throw Error("EmptyBrushStroke", "No vertices inside the brush");
-            apply_sculpt_edit(object, std::move(mesh));
+            sculpt_target(object, std::move(mesh));
             object.source = "mesh";
             return describe(object);
         });
@@ -2626,7 +2650,7 @@ void Session::register_engineering() {
              {"axes", {{"type", "array"}, {"items", vec_schema(-1, 1)}, {"minItems", 3}, {"maxItems", 3}}}},
             {"centre", "size"})}};
         add(ifc ? "architecture.export_ifc" : "scene.export_file",
-            ifc ? "Export geometry and BIM elements as IFC4." : "Export meshes to BLEND, GLB, static FBX with red curvature, OBJ, STL or PLY.",
+            ifc ? "Export geometry and BIM elements as IFC4." : "Export meshes and morphs to BLEND, glTF, GLB, or static FBX with red curvature, OBJ, STL or PLY.",
             std::move(export_fields), {"path"},
             [this, ifc](const Json& params, const cymcp::CallContext& context) {
                 const auto path = std::filesystem::absolute(path_of(params.at("path")));
@@ -2646,10 +2670,11 @@ void Session::register_engineering() {
                     update_pose_mesh(obj);
                     refresh_wear(obj);
                 }
-                const bool transforms = !ifc && (extension == ".glb" || extension == ".blend");
+                const bool gltf = extension == ".glb" || extension == ".gltf";
+                const bool transforms = !ifc && (gltf || extension == ".blend");
                 const bool animated = transforms && params.value("animation", true);
                 std::unique_ptr<cymcp::PrivateFile> paint_assets;
-                if (extension == ".glb" || (!ifc && extension == ".blend" &&
+                if (gltf || (!ifc && extension == ".blend" &&
                     std::ranges::any_of(scene.objects, [selected](const Object& object) {
                         if (selected && selected != object.id) return false;
                         const auto painted = [](const Material& mat) {
@@ -2659,7 +2684,7 @@ void Session::register_engineering() {
                     })))
                     paint_assets = std::make_unique<cymcp::PrivateFile>("paint-export", "");
                 auto objects = export_meshes(scene, selected, paint_assets ? paint_assets->path().parent_path() :
-                    std::filesystem::path{}, context.cancellation, animated, transforms, params.value("include_hidden", ifc), extension == ".fbx", extension == ".glb");
+                    std::filesystem::path{}, context.cancellation, animated, transforms, params.value("include_hidden", ifc), extension == ".fbx", gltf);
                 if (ifc) {
                     for (auto& entry : objects) {
                         auto& positions = entry.at("positions");
@@ -3030,13 +3055,14 @@ void Session::register_modeling() {
             for (const auto& dab : params.at("dabs"))
                 dabs.push_back({vector(dab.at("center")), dab.value("pressure", 1.0f),
                                 dab.contains("motion") ? vector(dab.at("motion")) : glm::vec3{}});
-            auto mesh = std::make_shared<Mesh>(*object.mesh);
             const auto brush = params.at("brush").get<std::string>();
+            auto mesh = std::make_shared<Mesh>(brush == "mask" ? *object.mesh : *sculpt_source(object));
             if (!sculpt_stroke(*mesh, dabs, brush,
                               params.at("radius").get<float>(), params.at("strength").get<float>(),
                               params.value("symmetry", 0u)))
                 throw Error("EmptyBrushStroke", "No editable vertices under the brush");
-            apply_sculpt_edit(object, std::move(mesh), brush != "mask");
+            if (brush == "mask") apply_sculpt_edit(object, std::move(mesh), false);
+            else sculpt_target(object, std::move(mesh));
             object.source = "mesh";
             return describe(object);
          });
@@ -3161,6 +3187,7 @@ void Session::register_modeling() {
 #include "session_physics.inl"
 #include "session_animation.inl"
 #include "session_rig.inl"
+#include "session_character.inl"
 #include "session_modifiers.inl"
 #include "session_retopology.inl"
 

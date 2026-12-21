@@ -3,7 +3,7 @@
 const Json bone_id_schema{{"type", "integer"}, {"minimum", 1}, {"maximum", 65535}};
 const Json bone_parent_schema{{"type", "integer"}, {"minimum", 0}, {"maximum", 65535}};
 const Json bone_name_schema{{"type", "string"}, {"minLength", 1}, {"maxLength", 63}};
-const Json skin_row_schema{{"type", "array"}, {"maxItems", 8}, {"items", {{"type", "number"}}}};
+const Json skin_row_schema{{"type", "array"}, {"maxItems", 16}, {"items", {{"type", "number"}}}};
 
 std::shared_ptr<const std::vector<TransformKey>> read_track(const Json& values) {
     if (!values.is_array() || values.size() > animation_limit)
@@ -32,22 +32,31 @@ Bone& find_bone(Rig& rig, BoneId id) {
 
 void validate_bones(const Rig& rig) {
     if (rig.bones.empty() || rig.bones.size() > max_bones)
-        throw Error("RigBones", "An armature must contain between 1 and 128 bones");
+        throw Error("RigBones", "An armature must contain between 1 and 512 bones");
+    std::map<BoneId, std::size_t> slots;
+    std::map<std::string_view, BoneId> names;
     for (const auto& bone : rig.bones) {
         cymcp::validate(bone.name, bone_name_schema);
         if (bone.name.size() > 63 || bone.name.find('\0') != std::string::npos) throw Error("BoneName", "Invalid bone name");
         if (glm::length(bone.tail - bone.head) < .0001f)
             throw Error("BoneLength", "The head and tail of a bone must be different");
-        if (std::ranges::count(rig.bones, bone.id, &Bone::id) != 1 ||
-            std::ranges::count(rig.bones, bone.name, &Bone::name) != 1)
+        if (!slots.emplace(bone.id, slots.size()).second || !names.emplace(bone.name, bone.id).second)
             throw Error("BoneName", "Each bone needs a unique ID and name");
-        auto ancestor = bone.parent;
-        for (std::size_t depth = 0; ancestor; ++depth) {
-            if (depth >= rig.bones.size() || ancestor == bone.id)
-                throw Error("BoneCycle", "A bone cannot be an ancestor of itself");
-            ancestor = find_bone(rig, ancestor).parent;
-        }
     }
+    // Visit each chain once, even for long facial hierarchies with shared ancestors.
+    std::vector<unsigned char> state(rig.bones.size());
+    const auto visit = [&](const auto& self, std::size_t i) -> void {
+        if (state[i] == 2) return;
+        if (state[i] == 1) throw Error("BoneCycle", "A bone cannot be an ancestor of itself");
+        state[i] = 1;
+        if (const auto parent = rig.bones[i].parent) {
+            const auto it = slots.find(parent);
+            if (it == slots.end()) throw Error("BoneNotFound", "The parent bone does not exist");
+            self(self, it->second);
+        }
+        state[i] = 2;
+    };
+    for (std::size_t i = 0; i < state.size(); ++i) visit(visit, i);
 }
 
 Json describe_skin_row(const SkinWeights& row) {
@@ -60,8 +69,8 @@ Json describe_skin_row(const SkinWeights& row) {
 }
 
 SkinWeights read_skin_row(const Json& row, const Rig& rig) {
-    if (!row.is_array() || row.size() > 8 || row.size() % 2)
-        throw Error("SkinWeights", "Provide up to four pairs of bone ID and weight");
+    if (!row.is_array() || row.size() > 16 || row.size() % 2)
+        throw Error("SkinWeights", "Provide up to eight pairs of bone ID and weight");
     SkinWeights output{};
     if (row.empty()) return output;
     float sum = 0;
@@ -89,6 +98,7 @@ Json describe_bone(const Bone& bone) {
 
 Json describe_rig(const Rig& rig, bool skin) {
     Json result{{"bones", Json::array()}, {"bound", bool(rig.skin)}};
+    if (rig.max_influences == 8) result["max_influences"] = 8;
     for (const auto& bone : rig.bones) {
         auto value = describe_bone(bone);
         if (bone.keys) {
@@ -125,13 +135,20 @@ std::shared_ptr<const Rig> read_rig(const Json& data, std::size_t vertices) {
         rig->bones.push_back(std::move(bone));
     }
     validate_bones(*rig);
+    if (data.contains("max_influences")) {
+        cymcp::validate(data.at("max_influences"), Json{{"enum", {4, 8}}});
+        rig->max_influences = data.at("max_influences").get<unsigned>();
+    }
     if (data.contains("weights")) {
         const auto& weights = data.at("weights");
         if (!weights.is_array() || weights.size() != vertices)
             throw Error("SkinWeights", "The weight count must match the rest mesh");
         auto skin = std::make_shared<std::vector<SkinWeights>>();
         skin->reserve(vertices);
-        for (const auto& row : weights) skin->push_back(read_skin_row(row, *rig));
+        for (const auto& row : weights) {
+            skin->push_back(read_skin_row(row, *rig));
+            if (row.size() > 8) rig->max_influences = 8;
+        }
         rig->skin = std::move(skin);
     }
     return rig;

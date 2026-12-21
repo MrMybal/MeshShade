@@ -33,7 +33,7 @@ std::optional<std::string> choose_file(HWND owner, FileAction action, const char
             filter = {L"3D models", L"*.blend;*.glb;*.gltf;*.obj;*.stl;*.ply;*.fbx"};
             break;
         case FileAction::export_mesh:
-            filter = {L"3D models", L"*.obj;*.blend;*.glb;*.fbx;*.stl;*.ply"};
+            filter = {L"3D models", L"*.obj;*.blend;*.glb;*.gltf;*.fbx;*.stl;*.ply"};
             extension = L"obj";
             break;
         case FileAction::import_step:

@@ -20,7 +20,8 @@ public:
     explicit MeshSurface(std::shared_ptr<const Mesh> mesh);
     const std::shared_ptr<const Mesh>& mesh() const { return mesh_; }
     std::optional<SurfacePoint> ray(glm::vec3 origin, glm::vec3 direction) const;
-    std::optional<SurfacePoint> nearest(glm::vec3 point, float max_distance) const;
+    std::optional<SurfacePoint> nearest(glm::vec3 point, float max_distance,
+                                        glm::vec3 normal = {}, float min_dot = -1.f) const;
 
 private:
     struct Node {

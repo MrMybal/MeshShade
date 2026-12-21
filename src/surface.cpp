@@ -189,7 +189,7 @@ std::optional<SurfacePoint> MeshSurface::ray(vec3 origin, vec3 direction) const 
     return hit;
 }
 
-std::optional<SurfacePoint> MeshSurface::nearest(vec3 point, float max_distance) const {
+std::optional<SurfacePoint> MeshSurface::nearest(vec3 point, float max_distance, vec3 normal, float min_dot) const {
     if (nodes_.empty()) return {};
     float best = max_distance * max_distance;
     std::optional<SurfacePoint> hit;
@@ -209,7 +209,7 @@ std::optional<SurfacePoint> MeshSurface::nearest(vec3 point, float max_distance)
                 const auto vertex = interpolate(tri, barycentric);
                 const auto offset = vertex.position - point;
                 const auto squared = glm::dot(offset, offset);
-                if (squared <= best) {
+                if (squared <= best && (min_dot <= -1.f || glm::dot(normal, vertex.normal) >= min_dot)) {
                     if (squared == best && hit && triangle >= hit->triangle) continue;
                     best = squared;
                     hit = SurfacePoint{vertex, triangle, std::sqrt(squared), barycentric};

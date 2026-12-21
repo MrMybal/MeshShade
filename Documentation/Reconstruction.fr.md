@@ -72,9 +72,70 @@ with Client("meshshade-cli") as app:
 
 Pour finir un maillage déjà inspecté, utiliser `app.project_low(high, "work/arche", faces=30000, resolution=1024, reference="detourage.png", seed=42)`. Sans le paramètre `reference`, cette fonction s’arrête après la reprojection. Lire le champ `ok` avant d’utiliser `output`. La comparaison accepte un angle de vue en radians, par exemple `app.compare_reference(high, "arche.png", "work/arche", view={"yaw": 0.1, "pitch": 0.12})`. Le cadrage automatique conserve la direction de la caméra en l’absence de ces options.
 
+## Vêtement ou accessoire TRELLIS.2 pour CyCharStudio
+
+1. **Référence et volume.** Détourer une veste, une coiffure ou une paire de lunettes dans **References**. Régler la longueur réelle du grand axe et décoder avec TRELLIS.2. Conserver la surface haute et le fichier `dual.npz`.
+2. **Retopologie, UV et cuisson.** Sur la copie de travail, corriger les parties flottantes, garder les ouvertures et placer la pièce sur le corps neutre. Utiliser **Selected high to UV mesh + bake**. Vérifier la couverture, les normales, le dépliage et la carte des rayons manqués. Conserver la pièce basse avec ses cartes.
+3. **Corps canonique.** Dans **Quality → Canonical topology**, sélectionner le corps neutre, cliquer sur **Use selected neutral**, sélectionner l’archétype et lancer **Verify selection**. Le contrôle exige les mêmes sommets, les mêmes indices de polygones dans le même ordre et les mêmes UV0 et UV1 par indice. Il signale les coutures séparées, les normales opposées et les faces dégénérées ou retournées. La correspondance miroir provient du neutre autour de X = 0 par défaut. Les faces sont comparées en inversant leur orientation, indépendamment de la diagonale des quads. Une expression peut donc être asymétrique. Régler `plane` et `tolerance` en mètres. Utiliser `mirror_axis="Y"` pour un personnage orienté vers +X. Utiliser `symmetry=False` pour une référence volontairement asymétrique.
+4. **RBF et skinning.** Les trois maillages doivent partager le même repère local de repos, en mètres, Z vers le haut. Intégrer le placement dans les sommets avant le calcul. Les transformations d’objet et la pose animée sont ignorées. Partir d’un neutre déjà lié. Recaler son armature sur l’archétype, ajuster la pièce basse puis lui transférer les poids du corps cible. Les opérations remplacent les données de l’objet destinataire et sont annulables.
+5. **Échange.** Contrôler une flexion des épaules et des coudes avant de livrer. Exporter le vêtement lié avec `scene.export_file` au format GLB ou glTF 2.0 intégré. L’échange utilise Blender. Les canaux `JOINTS_1` et `WEIGHTS_1` complètent la première série si nécessaire. Pour CyCharStudio, joindre le corps cible avec le même squelette et, au besoin, le fichier de deltas.
+
+Exemple à exécuter dans une session SDK `app` ouverte sur le projet préparé. Les variables `base`, `cible` et `veste` sont les identifiants des trois objets. Les deux premières étapes peuvent utiliser `app.decode(...)` puis `app.project_low(...)`. L’identifiant de la pièce basse figure dans `projection["steps"][2]["result"]["id"]` après vérification de `projection["ok"]`.
+
+```python
+controle = app.verify_canonical(base, cible)
+if not controle["valid"]:
+    raise ValueError(controle)
+
+app.refit_armature(base, cible, controls=128)
+app.rbf_fit_asset(base, cible, veste, controls=128, push_outside_margin=0.003)
+app.transfer_skin(cible, veste, max_influences=8, smoothing_iterations=2,
+                  smoothing_strength=0.35, min_normal_dot=0.1, max_distance=0.08)
+app.invoke("scene.export_file", id=veste, path="veste.glb")
+app.invoke("scene.save", path="personnage.meshshade")
+```
+
+Le champ Wendland C2 accepte de 1 à 512 contrôles, avec 96 par défaut. `radius=0` choisit automatiquement le rayon de support. `regularization` vaut 1e-7 par défaut. La marge facultative repousse les sommets contre les triangles orientés vers l’extérieur. Vérifier aussi les intersections entre faces, notamment sur une pièce basse à grands triangles. Le transfert recherche le triangle admissible le plus proche puis interpole, conserve les quatre ou huit influences dominantes et normalise après chaque passe. Si un sommet n’a aucun triangle admissible, vérifier le repère et les filtres. Pour annuler ensemble déformation et liaison en cas d’échec, passer `transfer_skin=True` et les options de transfert à `rbf_fit_asset` et omettre l’appel séparé à `transfer_skin`.
+
+### Identité, style et correctifs FACS
+
+Dans **Sculpt** ou **Organic → Morph targets**, nommer une cible puis choisir **Create or edit solo**. Chaque coup de brosse extrait le delta de cette forme à poids 1 par rapport au neutre. **Finish sculpt** rétablit le mélange des poids courants. Garder la connectivité fixe. Pour une forme déjà sculptée sur une copie de même topologie, utiliser directement le SDK.
+
+```python
+app.morph_extract_delta(base, cible, "Style_A", category="Style")
+app.morph_apply(base, "Style_A", weight=0.5)
+forme = app.invoke("mesh.read", id=base, evaluated=True)
+app.morph_export_cydna(base, "identite.cydnapack", name="Style_A", part="Body", forward="+Y")
+app.morph_export_cydna(base, "identite.json", name="Style_A")
+```
+
+`mesh.read` sans option retourne le neutre. Le mélange précède les modificateurs et le skinning. Désactiver les modificateurs avant l’export des cibles. Le glTF conserve les noms, les poids courants et les deltas de position et de normale. Les courbes d’animation de poids ne sont pas importées. Les projets qui utilisent des morphs, plus de 128 os ou le mode huit influences sont enregistrés en version 10. Les anciens formats 1 à 9 restent lisibles.
+
+Le fichier `.cydnapack` est une banque de morphs binaire CyDNA v1. Le chargeur `cydna::loadArchetypePackFile` lit le neutre triangulé, les UV0 et les tableaux creux de `SparseMorphDelta`. Les identifiants dérivent du nom UTF-8. Choisir la catégorie à la création ou à l’extraction parmi `Style`, `BodyIdentity`, `FaceIdentity`, `AnatomicalSlider` (par défaut), `Asymmetry`, `FacsExpression` et `FacsCorrective`. Conserver l’ordre des cibles PCA. Le pack contient les formes à pleine amplitude. Les poids courants restent dans le projet, le glTF et le JSON.
+
+Une banque décrit une seule partie, `Body` par défaut. Les autres choix sont `Head`, `EyeLeft`, `EyeRight`, `Mouth`, `Eyelashes` et `Eyebrows`. La tuile CyDNA correspondante est affectée à tous les sommets. Livrer l’armature et le skinning via le GLB. Le paramètre `forward` indique l’avant du neutre MeshShade. Avec `+X` par défaut, le point (x, y, z) devient (100x, −100y, 100z) en centimètres. Avec `+Y`, il devient (100y, 100x, 100z). L’export inverse l’ordre des coins pour respecter le changement de repère et garde les normales sans facteur d’échelle.
+
+Le JSON d’échange en coordonnées MeshShade utilise `schema="meshshade.cydna.morphs.v1"`, `vertex_count`, `units="metre"`, `up="Z"` et `targets`. Chaque cible contient `name`, `category`, `weight`, `count` et `deltas`. Une ligne est de la forme `[index, [dx,dy,dz], [dnx,dny,dnz]]`, avec indices à partir de zéro, uniques, croissants et relatifs au neutre. Les indices absents ont un delta nul. Additionner les deltas pondérés au neutre puis normaliser les normales. Omettre `name` à l’export pour inclure toutes les cibles. Vérifier le nombre et l’ordre des sommets avant lecture.
+
+Les appels JSONL du CLI et les appels MCP partagent le registre de la session. Garder le même processus pour conserver les identifiants de scène. `id` désigne l’objet modifié ou inspecté.
+
+| Opération | Autres paramètres principaux |
+|---|---|
+| `mesh.verify_canonical` | `reference`, `symmetry`, `tolerance`, `mirror_axis`, `plane` |
+| `rig.refit_armature` | `base_body` |
+| `mesh.rbf_fit_asset` | `base_body`, `target_body`, `push_outside_margin`, `transfer_skin` |
+| `rig.transfer_skin` | `source`, `max_influences`, `smoothing_iterations`, `smoothing_strength`, `min_normal_dot`, `max_distance` |
+| `mesh.morph.extract_delta` | `target`, `name`, `category`, `weight` |
+| `mesh.morph.edit` | `name` pour isoler la cible, absent pour terminer |
+| `mesh.morph.apply` | `name`, `weight` absolu |
+| `mesh.morph.remove` | `name` |
+| `mesh.morph.export_cydna` | `path`, `name` facultatif, `part` et `forward` pour le pack |
+
 ## Vérification
 
-Les tests CTest s’exécutent hors ligne. Pour exercer le pilote AL03, la transmission entre processus, le lot FA16 et la reprojection sur les données locales, exécuter `python -B tests/reconstruction_integration.py CHEMIN_CLI DOSSIER_ALIEN_TRELLIS DOSSIER_TRAVAIL --bake`. Ajouter `--generate` uniquement sur un hôte équipé de TRELLIS et du détourage. Le test ne lance pas Shaderixel et n’installe aucun modèle.
+Les tests CTest s’exécutent hors ligne. Le test `meshshade_character` passe par le SDK, le CLI et MCP. Pour tester les échanges glTF, définir `MESHSHADE_BLENDER` avant la configuration CMake. Pour comparer le pack avec le codec et l’évaluateur CPU de CyDNA, renseigner `MESHSHADE_CYDNA_SOURCE_DIR` et ajouter les installations CySkalyr et CySokl à `CMAKE_PREFIX_PATH`.
+
+Pour exercer le pilote AL03, la transmission entre processus, le lot FA16 et la reprojection sur les données locales, exécuter `python -B tests/reconstruction_integration.py CHEMIN_CLI DOSSIER_ALIEN_TRELLIS DOSSIER_TRAVAIL --bake`. Ajouter `--generate` uniquement sur un hôte équipé de TRELLIS et du détourage. Le test ne lance pas Shaderixel et n’installe aucun modèle.
 
 Avec `--bake --generate --passage`, le test de l’arche FA13 mesure un passage centré de 3,80 m sur 2,25 m dans le repère du décodeur. Si des triangles le traversent, le scénario protège la crête et décale chaque appui de 0,63 m vers l’extérieur. Il vérifie le passage avant la cuisson et après réouverture de la version à 8 000 triangles. Cette modification augmente la largeur totale. Les dimensions et les déplacements appartiennent au scénario de test et ne s’appliquent pas aux autres pièces.
 

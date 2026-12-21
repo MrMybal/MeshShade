@@ -13,8 +13,38 @@
             {"wavelength",organic_scale},{"plane_m",organic_plane},{"seed",reconstruction_seed},{"reduce_on_collision",quality_reduce}};
     }
 
+    std::array<char,129> morph_name{};
+    int morph_category = 3;
+    void morph_controls(const Object& obj, auto& run) {
+        if (ImGui::CollapsingHeader("Morph targets")) {
+            ImGui::InputText("Target name", morph_name.data(), morph_name.size());
+            ImGui::Combo("CyDNA category", &morph_category,
+                "Style\0Body identity\0Face identity\0Anatomical slider\0Asymmetry\0FACS expression\0FACS corrective\0");
+            ImGui::BeginDisabled(!morph_name[0]);
+            if (ImGui::Button("Create or edit solo"))
+                run("mesh.morph.edit", {{"id",obj.id},{"name",morph_name.data()},
+                    {"category",std::string(morph_categories[morph_category])}});
+            ImGui::EndDisabled();
+            if (!obj.morph_edit.empty()) {
+                ImGui::SameLine();
+                if (ImGui::Button("Finish sculpt")) run("mesh.morph.edit", {{"id",obj.id}});
+            }
+            for (const auto& morph : obj.morphs) {
+                ImGui::PushID(morph.name.c_str());
+                if (ImGui::SmallButton("Edit")) run("mesh.morph.edit", {{"id",obj.id},{"name",morph.name}});
+                ImGui::SameLine();
+                auto value = morph.weight;
+                if (ImGui::SliderFloat(morph.name.c_str(), &value, 0, 1))
+                    invoke("mesh.morph.apply", {{"id",obj.id},{"name",morph.name},{"weight",value}}, "Blend updated");
+                ImGui::PopID();
+            }
+        }
+        if (!obj.morph_edit.empty()) ImGui::TextWrapped("Editing %s at full weight.", obj.morph_edit.c_str());
+    }
+
     void organic_panel(const Object& obj,auto& run) {
-        ImGui::TextWrapped("Local metres. Use Regions for protection masks and clearance. Apply keeps the original as a hidden source.");
+        morph_controls(obj, run);
+        if (obj.morph_edit.empty()) ImGui::TextWrapped("Local metres. Use Regions for protection masks and clearance. Apply keeps the original as a hidden source.");
         ImGui::Combo("Sculpt",&organic_mode,"Inflate volume\0Solidify region\0Flatten base\0Carve\0Surface relax\0Rebuild patch\0Erode\0Fracture\0Squash\0Organic variation\0Asymmetry\0");
         ImGui::DragFloat3("Minimum",region_min,.01f);
         ImGui::DragFloat3("Maximum",region_max,.01f);
@@ -44,7 +74,7 @@
         };
         if (ImGui::Button("Preview edit")) {p["mode"]=organic_names[organic_mode];edit("mesh.organic",false);}
         ImGui::SameLine();
-        if (ImGui::Button("Apply to copy")) {p["mode"]=organic_names[organic_mode];edit("mesh.organic",true);}
+        if (ImGui::Button(obj.morph_edit.empty() ? "Apply to copy" : "Apply to morph")) {p["mode"]=organic_names[organic_mode];edit("mesh.organic",true);}
         ImGui::SameLine();
         if (ImGui::Button("Create 4 variants")) {
             p["modes"]={"organic","erode","fracture","asymmetric"};

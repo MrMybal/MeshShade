@@ -649,6 +649,7 @@ struct Editor {
     int rig_ik_links = 2;
     ObjectPose rig_draft_pose;
     std::array<char, 64> rig_name{};
+    bool rig_eight_influences{};
     float rig_roll{}, rig_falloff = 3.f, rig_radius = .30f, rig_strength = .25f;
     bool rig_auto_key{true}, rig_show_bones{true}, rig_erase{}, rig_stroking{}, rig_ik_pick{}, rig_ik_open{};
     std::vector<BrushDab> rig_dabs;
@@ -1096,7 +1097,7 @@ struct Editor {
         const auto command = file_command(active_file);
         ImGui::TextUnformatted(command.title);
         if (active_file == FileAction::import_mesh) label("BLEND, GLB, glTF, OBJ, STL, PLY, FBX");
-        if (active_file == FileAction::export_mesh) label("BLEND, GLB, FBX, OBJ, STL, PLY");
+        if (active_file == FileAction::export_mesh) label("BLEND, GLB, glTF, FBX, OBJ, STL, PLY");
         ImGui::SetNextItemWidth(
 #ifdef _WIN32
             -102.f
@@ -1524,7 +1525,7 @@ struct Editor {
                 const auto world = view.eye + ray * (glm::dot(grab_anchor - view.eye, grab_plane) / divisor);
                 stroke.front().motion = object_to_local(*found, world - grab_anchor);
                 if (glm::length(stroke.front().motion) > 1e-4f) {
-                    auto mesh = std::make_shared<Mesh>(*found->mesh);
+                    auto mesh = std::make_shared<Mesh>(*morphed_mesh(*found));
                     sculpt_stroke(*mesh, stroke, "grab", brush_radius, stroke_strength, symmetry);
                     move_preview = MovePreview{found->id, object_pose(*found), std::move(mesh)};
                     stroke_overlay.resize(2, io.MousePos);

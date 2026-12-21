@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "meshshade/rig.hpp"
+#include "meshshade/surface.hpp"
 
 #include <glm/gtc/matrix_transform.hpp>
 #include <glm/gtc/matrix_inverse.hpp>
@@ -113,6 +114,7 @@ IkSolution solve_ik(Rig rig, BoneId tip, vec3 target, int frame, int links, int 
 }
 
 std::vector<SkinWeights> bind_skin(const Mesh& mesh, const Rig& rig, float falloff) {
+    if (rig.max_influences != 4 && rig.max_influences != 8) throw std::invalid_argument("Expected 4 or 8 influences");
     std::vector<SkinWeights> result(mesh.vertices.size());
     if (rig.bones.empty()) return result;
     float length = 0;
@@ -120,14 +122,15 @@ std::vector<SkinWeights> bind_skin(const Mesh& mesh, const Rig& rig, float fallo
     const float smoothing = std::max(1e-8f, std::pow(length * .05f / static_cast<float>(rig.bones.size()), 2.f));
     for (std::size_t vertex = 0; vertex < mesh.vertices.size(); ++vertex) {
         auto& weights = result[vertex];
-        std::array<float, 4> distances;
-        distances.fill(std::numeric_limits<float>::infinity());
+        std::array<float, 8> storage;
+        std::span<float> distances(storage.data(), rig.max_influences);
+        std::ranges::fill(distances, std::numeric_limits<float>::infinity());
         for (const auto& bone : rig.bones) {
             const float distance = segment_distance(mesh.vertices[vertex].position, bone);
             const auto farther = std::ranges::upper_bound(distances, distance);
             if (farther == distances.end()) continue;
             const auto slot = static_cast<std::size_t>(farther - distances.begin());
-            for (std::size_t i = 3; i > slot; --i) {
+            for (std::size_t i = distances.size() - 1; i > slot; --i) {
                 distances[i] = distances[i - 1];
                 weights[i] = weights[i - 1];
             }
@@ -140,52 +143,83 @@ std::vector<SkinWeights> bind_skin(const Mesh& mesh, const Rig& rig, float fallo
             if (weights[i].weight < 1e-6f) weights[i] = {};
             sum += weights[i].weight;
         }
-        for (auto& weight : weights) weight.weight /= sum;
+        for (std::size_t i = 0; i < distances.size(); ++i) weights[i].weight /= sum;
     }
     return result;
 }
 
-std::vector<SkinWeights> transfer_skin(const Mesh& before, const Mesh& after, std::span<const SkinWeights> skin) {
-    // Median-split indices allow remeshing and subdivision to retain the authored weights of the nearest rest vertex.
-    std::vector<std::uint32_t> order(before.vertices.size());
-    std::iota(order.begin(), order.end(), 0u);
-    const auto position = [&](std::uint32_t index) { return before.vertices[index].position; };
-    const auto build = [&](const auto& self, std::size_t begin, std::size_t end, int axis) -> void {
-        if (end - begin < 2) return;
-        const auto middle = begin + (end - begin) / 2;
-        std::nth_element(order.begin() + begin, order.begin() + middle, order.begin() + end,
-            [&](auto a, auto b) {
-                const auto first = position(a)[axis], second = position(b)[axis];
-                return first < second || (first == second && a < b);
-            });
-        self(self, begin, middle, (axis + 1) % 3);
-        self(self, middle + 1, end, (axis + 1) % 3);
+std::vector<SkinWeights> transfer_skin(const Mesh& before, const Mesh& after, std::span<const SkinWeights> skin,
+                                       const SkinTransferOptions& options) {
+    if (skin.size() != before.vertices.size() || before.indices.empty() ||
+        (options.max_influences != 4 && options.max_influences != 8) ||
+        !(options.max_distance >= 0) || !(std::abs(options.min_normal_dot) <= 1) ||
+        !(options.smoothing_strength >= 0 && options.smoothing_strength <= 1))
+        throw std::invalid_argument("Invalid skin transfer source or options");
+
+    // The tree is queried synchronously and never outlives the source mesh.
+    const MeshSurface surface(std::shared_ptr<const Mesh>(&before, [](const Mesh*) {}));
+    std::vector<SkinWeights> result(after.vertices.size());
+    std::vector<Influence> combined;
+    combined.reserve(24);
+    const auto accumulate = [&](const SkinWeights& row, float scale) {
+        if (scale <= 0) return;
+        for (auto [bone, weight] : row) {
+            if (!bone || weight <= 0) continue;
+            const auto prior = std::ranges::find(combined, bone, &Influence::bone);
+            if (prior == combined.end()) combined.push_back({bone, scale * weight});
+            else prior->weight += scale * weight;
+        }
     };
-    build(build, 0, order.size(), 0);
-    std::vector<SkinWeights> result;
-    result.reserve(after.vertices.size());
-    for (const auto& vertex : after.vertices) {
-        std::uint32_t nearest = 0;
-        float best = std::numeric_limits<float>::infinity();
-        const auto search = [&](const auto& self, std::size_t begin, std::size_t end, int axis) -> void {
-            if (begin == end || best == 0) return;
-            const auto middle = begin + (end - begin) / 2;
-            const auto index = order[middle];
-            const auto delta = vertex.position - position(index);
-            const auto distance = glm::dot(delta, delta);
-            if (distance < best) { best = distance; nearest = index; }
-            const float split = delta[axis];
-            const auto next = (axis + 1) % 3;
-            if (split < 0) {
-                self(self, begin, middle, next);
-                if (split * split < best) self(self, middle + 1, end, next);
-            } else {
-                self(self, middle + 1, end, next);
-                if (split * split < best) self(self, begin, middle, next);
-            }
-        };
-        search(search, 0, order.size(), 0);
-        result.push_back(skin[nearest]);
+    const auto normalize = [&] {
+        SkinWeights row{};
+        const auto count = std::min<std::size_t>(options.max_influences, combined.size());
+        std::partial_sort(combined.begin(), combined.begin() + count, combined.end(), [](Influence a, Influence b) {
+            return a.weight == b.weight ? a.bone < b.bone : a.weight > b.weight;
+        });
+        double total = 0;
+        for (std::size_t i = 0; i < count; ++i) total += combined[i].weight;
+        float sum = 0;
+        for (std::size_t i = 0; i < count && sum < 1.f; ++i) {
+            const float weight = i + 1 == count ? 1.f - sum :
+                std::min(1.f - sum, static_cast<float>(combined[i].weight / total));
+            row[i] = {combined[i].bone, weight};
+            sum += weight;
+        }
+        combined.clear();
+        return row; // Preserve explicitly unbound regions of partially painted meshes.
+    };
+    for (std::size_t i = 0; i < after.vertices.size(); ++i) {
+        const auto& vertex = after.vertices[i];
+        const auto hit = surface.nearest(vertex.position, options.max_distance, vertex.normal, options.min_normal_dot);
+        if (!hit) throw std::invalid_argument("No eligible source triangle for vertex " + std::to_string(i));
+        for (int k = 0; k < 3; ++k)
+            accumulate(skin[before.indices[3 * hit->triangle + k]], hit->weights[k]);
+        result[i] = normalize();
+    }
+    if (!options.smoothing_iterations || !options.smoothing_strength) return result;
+    std::vector<std::vector<std::uint32_t>> neighbors(result.size());
+    for (const auto& face : mesh_faces(after)) {
+        for (int i = 0; i < face.size; ++i) {
+            const auto a = face.vertices[i], b = face.vertices[(i + 1) % face.size];
+            if (a == b) continue;
+            neighbors[a].push_back(b);
+            neighbors[b].push_back(a);
+        }
+    }
+    for (auto& ring : neighbors) {
+        std::ranges::sort(ring);
+        ring.erase(std::unique(ring.begin(), ring.end()), ring.end());
+    }
+    auto next = result;
+    for (unsigned pass = 0; pass < options.smoothing_iterations; ++pass) {
+        for (std::size_t i = 0; i < result.size(); ++i) {
+            if (neighbors[i].empty()) continue;
+            accumulate(result[i], 1.f - options.smoothing_strength);
+            const auto scale = options.smoothing_strength / static_cast<float>(neighbors[i].size());
+            for (auto j : neighbors[i]) accumulate(result[j], scale);
+            next[i] = normalize();
+        }
+        result.swap(next);
     }
     return result;
 }
@@ -209,10 +243,12 @@ std::shared_ptr<const Mesh> deform_skin(const Mesh& mesh, const Rig& rig, int fr
     auto output = std::make_shared<Mesh>(mesh);
     for (std::size_t i = 0; i < output->vertices.size(); ++i) {
         const auto& source = mesh.vertices[i];
-        if (std::ranges::none_of((*rig.skin)[i], [](const Influence& item) { return item.weight > 0; })) continue;
+        const auto& row = (*rig.skin)[i];
+        const std::span<const Influence> active(row.data(), rig.max_influences == 8 ? 8 : 4);
+        if (std::ranges::none_of(active, [](const Influence& item) { return item.weight > 0; })) continue;
         const glm::vec4 point(source.position, 1);
         vec3 position(0), normal(0);
-        for (const auto& influence : (*rig.skin)[i]) {
+        for (const auto& influence : active) {
             if (influence.weight <= 0) continue;
             const auto& entry = palette[slots.at(influence.bone)];
             position += vec3(entry.transform * point) * influence.weight;
@@ -229,11 +265,12 @@ float skin_weight(const SkinWeights& vertex, BoneId bone) {
     return found == vertex.end() ? 0.f : found->weight;
 }
 
-void set_skin_weight(SkinWeights& vertex, BoneId bone, float target, BoneId fallback) {
+void set_skin_weight(SkinWeights& vertex, BoneId bone, float target, BoneId fallback, unsigned max_influences) {
     auto selected = std::ranges::find(vertex, bone, &Influence::bone);
     if (selected == vertex.end()) {
         if (target == 0) return;
-        selected = std::ranges::min_element(vertex, {}, &Influence::weight);
+        selected = std::ranges::min_element(vertex.begin(), vertex.begin() + (max_influences == 8 ? 8 : 4),
+                                            {}, &Influence::weight);
     }
     float remainder = 0;
     for (auto it = vertex.begin(); it != vertex.end(); ++it)
@@ -249,7 +286,7 @@ void set_skin_weight(SkinWeights& vertex, BoneId bone, float target, BoneId fall
 }
 
 bool paint_skin(const Mesh& mesh, std::vector<SkinWeights>& skin, BoneId bone, BoneId fallback,
-                std::span<const BrushDab> dabs, float radius, float strength) {
+                std::span<const BrushDab> dabs, float radius, float strength, unsigned max_influences) {
     // A dab sequence is accumulated per vertex, yielding one consistent normalized edit.
     const float radius2 = radius * radius;
     bool changed = false;
@@ -265,7 +302,7 @@ bool paint_skin(const Mesh& mesh, std::vector<SkinWeights>& skin, BoneId bone, B
         const auto target = std::clamp(before + strength * amount, 0.f, 1.f);
         if (before == target) continue;
         if (target < before && !fallback) continue;
-        set_skin_weight(skin[i], bone, target, fallback);
+        set_skin_weight(skin[i], bone, target, fallback, max_influences);
         changed = true;
     }
     return changed;

@@ -2,10 +2,10 @@
 // Geometry is owned by a scene object. Instances keep their own pose and
 // material stack, and snapshot the source's evaluated mesh by shared pointer.
 void share_geometry(Object& target, const Object& source) {
-    if (source.instance_of || source.id == target.id || source.decal || source.rig ||
+    if (source.instance_of || source.id == target.id || source.decal || source.rig || !source.morphs.empty() ||
         source.design || !source.sculpt_levels.empty())
         throw Error("InstanceSource","Use a static mesh or primitive as the source");
-    if (target.rig || target.decal || target.design || target.modifiers || !target.sculpt_levels.empty())
+    if (target.rig || !target.morphs.empty() || target.decal || target.design || target.modifiers || !target.sculpt_levels.empty())
         throw Error("LinkedGeometry","Detach before changing the geometry of an instance");
     target.source="mesh";
     target.instance_of=source.id;

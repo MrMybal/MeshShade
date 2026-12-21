@@ -109,6 +109,34 @@ class Client:
         return self._request(request)
 
 
+    def transfer_skin(self, source, target, **options):
+        """Project the source binding to the target in shared local rest space."""
+        return self.invoke("rig.transfer_skin", id=target, source=source, **options)
+
+    def refit_armature(self, base_body, target_body, **options):
+        return self.invoke("rig.refit_armature", id=target_body, base_body=base_body, **options)
+
+    def rbf_fit_asset(self, base_body, target_body, asset, **options):
+        """Fit asset in place. Pass transfer_skin=True to bind in the same transaction."""
+        return self.invoke("mesh.rbf_fit_asset", id=asset, base_body=base_body, target_body=target_body, **options)
+
+    def morph_extract_delta(self, neutral, target, name, **options):
+        return self.invoke("mesh.morph.extract_delta", id=neutral, target=target, name=name, **options)
+
+    def morph_edit(self, obj, name=None, **options):
+        """Isolate a target for Sculpt/Organic, or resume the blend when name is omitted."""
+        return self.invoke("mesh.morph.edit", id=obj, **options, **({"name": name} if name is not None else {}))
+
+    def morph_apply(self, obj, name, weight=1.0):
+        return self.invoke("mesh.morph.apply", id=obj, name=name, weight=weight)
+
+    def morph_export_cydna(self, obj, path, *, name=None, **options):
+        return self.invoke("mesh.morph.export_cydna", id=obj, path=str(Path(path).resolve()), **options,
+                           **({"name": name} if name is not None else {}))
+
+    def verify_canonical(self, reference, obj, **options):
+        return self.invoke("mesh.verify_canonical", id=obj, reference=reference, **options)
+
     def reconstruction(self, steps):
         """Run explicit {op, args} steps, stopping on validation failures."""
         return self.invoke("ai.workflow.run", steps=steps)
