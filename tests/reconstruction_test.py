@@ -8,12 +8,13 @@ import struct
 import subprocess
 import sys
 import tempfile
+from unittest import mock
 
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]/"scripts"))
 import reconstruction as jobs
 import reconstruction_components as rc
 from meshshade_exchange import write_glb
-from meshshade_sdk import Client, MeshShadeError
+from meshshade_sdk import Client, MeshShadeError, assembly_names
 
 
 def reject(fn,*args,**kwargs):
@@ -61,6 +62,186 @@ def glb(directory):
     doc["images"][0]["bufferView"]=-1
     write_glb(path,doc,image+bytes(232))
     assert jobs.validate_glb(path)["error_count"]==4
+
+
+def exchange(directory):
+    def model(name,materials,samplers=()):
+        """One triangle list per material. materials holds (uvs, extra texture binding fields)."""
+        image=b"\x89PNG\r\n\x1a\n"+struct.pack(">I4sII",13,b"IHDR",2048,2048)
+        data,views,accessors,slots,prims=bytearray(image),[dict(buffer=0,byteOffset=0,byteLength=len(image))],[],[],[]
+        for i,(uvs,binding) in enumerate(materials):
+            tex=dict(index=0,**binding)
+            slots.append(dict(name=f"M{i}",pbrMetallicRoughness=dict(baseColorTexture=tex,metallicRoughnessTexture=tex),
+                              normalTexture=tex,occlusionTexture=tex))
+            if uvs is None:
+                continue
+            attributes={}
+            for key,width in (("POSITION",3),("NORMAL",3),("TANGENT",4),("TEXCOORD_0",2),("TEXCOORD_1",2)):
+                values=[x for uv in uvs for x in uv] if width==2 else [0.]*width*len(uvs)
+                attributes[key]=len(accessors)
+                accessors.append(dict(count=len(uvs),type=f"VEC{width}",componentType=5126,bufferView=len(views)))
+                views.append(dict(buffer=0,byteOffset=len(data),byteLength=4*len(values)))
+                data+=struct.pack(f"<{len(values)}f",*values)
+            prims.append(dict(material=i,attributes=attributes))
+        path=directory/(name+".glb")
+        write_glb(path,dict(asset=dict(version="2.0"),buffers=[dict(byteLength=len(data))],bufferViews=views,accessors=accessors,
+                  images=[dict(mimeType="image/png",bufferView=0)],textures=[dict(source=0,**({"sampler":0} if samplers else {}))],
+                  samplers=list(samplers),materials=slots,meshes=[dict(primitives=prims)]),bytes(data))
+        return path
+    def run(path,**kw):
+        result=jobs.execute("shaderixel.exchange",dict(input=str(path),workspace=str(directory/"exchange"),**kw))
+        folder=Path(result["directory"])
+        assert json.loads((folder/"channels.json").read_bytes())["preflight"]==result["preflight"]
+        return result["preflight"],json.loads(Path(result["output"]).read_bytes()),folder
+    def refused(path,*words):
+        try:
+            run(path)
+        except ValueError as error:
+            text=str(error)
+            assert all(word in text for word in words),text
+            state=json.loads((directory/"exchange/.meshshade-ai/status.json").read_bytes())
+            assert not (Path(state["directory"])/"paint3d.json").exists()
+            figures=json.loads((Path(state["directory"])/"channels.json").read_bytes())["preflight"]
+            assert figures["route"]=="none"
+            return figures
+        raise AssertionError("Recipe written for "+path.name)
+    inside=[(0,0),(1,0),(0,1)]
+    crossing=[(.5,.5),(1.5,.5),(.5,.75)]
+    beyond=[(2.25,.5),(2.75,.5),(2.25,.75)]
+    moved=dict(extensions=dict(KHR_texture_transform=dict(scale=[2,2])))
+    store=os.environ.get("LOCALAPPDATA")
+    os.environ["LOCALAPPDATA"]=str(directory/"local")
+    app=directory/"local/Programs/Shaderixel"
+    try:
+        check,recipe,folder=run(model("single",[(inside,{})]))
+        assert check["route"]=="direct" and not check["refused"] and check["shaderixel"] is None
+        plain=dict(id="asset_"+folder.name,source=str(folder/"asset.glb"),resolution=4096,preserveUvs=True,
+                   maps=dict(embedded=True),project=True)
+        assert (folder/"paint3d.json").read_text("utf-8")==json.dumps([plain],indent=2)
+        # preserveUvs lets a single material repeat.
+        assert run(model("repeated",[(crossing,{})]))[0]["route"]=="direct"
+        pair=model("pair",[(inside,{}),(inside+crossing+beyond,{})])
+        check,recipe,folder=run(pair)
+        job=recipe[0]
+        assert check["route"]=="reproject" and "maps" not in job and job["autoUv"] and not job["preserveUvs"]
+        assert job["reproject"]["sourceMesh"]==job["source"] and job["reproject"]["embedded"]
+        slot=check["materials"][1]
+        assert [slot[k] for k in ("name","triangles","crossing_triangles","outside_triangles")]==["M1",3,1,2]
+        assert slot["uv_min"]==[0,0] and slot["uv_max"]==[2.75,1] and slot["wrap"]==["REPEAT","REPEAT"]
+        assert (check["triangles"],check["crossing_triangles"],check["outside_triangles"])==(4,1,2)
+        mask=directory/"mask.png"
+        mask.write_bytes(b"mask")
+        assert Path(run(pair,mask=str(mask),semantics={"r":"rust"})[1][0]["reproject"]["masks"]).read_bytes()==b"mask"
+        check=run(model("moved",[(inside,moved)]))[0]
+        assert check["route"]=="reproject" and check["materials"][0]["uv_max"]==[2,2]
+        assert check["materials"][0]["transforms"]==[dict(scale=[2,2],offset=[0,0],rotation=0)]
+        # An unused material still counts for the direct import.
+        assert run(model("unused",[(inside,{}),(None,{})]))[0]["route"]=="reproject"
+        clamped=model("clamped",[(crossing,{})],[dict(wrapS=33071)])
+        check=run(clamped)[0]
+        assert check["materials"][0]["wrap"]==["CLAMP_TO_EDGE","REPEAT"] and "CLAMP_TO_EDGE" in check["notes"][0]
+        rotated=dict(extensions=dict(KHR_texture_transform=dict(rotation=1.5)))
+        refused(model("rotated",[(inside,rotated)]),"M0","rotates")
+        refused(model("second",[(inside,dict(texCoord=1))]),"M0","TEXCOORD_0")
+        refused(model("nan",[([(0,0),(float("nan"),0),(0,1)],{})]),"M0","non-finite")
+        # Installed builds without repeated UVs, then with them.
+        app.mkdir(parents=True)
+        (app/"Shaderixel.exe").write_bytes(b"MZ shaderixel.paint3d_reproject")
+        figures=refused(model("old",[(inside,{}),(crossing+beyond,{})]),"M1 (1 of 2 triangles cross a tile, 2 leave 0-1)",
+                        "material.bake_high_to_low")
+        assert figures["shaderixel"]==dict(path=str(app),repeated_uvs=False)
+        refused(pair,"M1")  # not the recipe cached before that build was installed
+        # A whole tile away is a UDIM cell for that build.
+        assert run(model("tiles",[(inside,{}),(beyond,{})]))[0]["route"]=="reproject"
+        assert run(model("bounded",[(inside,{}),(inside[::-1],{})]))[0]["route"]=="reproject"
+        (app/"Shaderixel.exe").write_bytes(b"MZ shaderixel.paint3d_check_source")
+        assert run(model("old",[(inside,{}),(crossing+beyond,{})]))[0]["route"]=="reproject"
+    finally:
+        os.environ.pop("LOCALAPPDATA")
+        if store is not None:
+            os.environ["LOCALAPPDATA"]=store
+
+
+def unreal_package(directory):
+    # LOD files share the folder with the other sources.
+    labels={1:"Crate",2:"crate LOD1",3:"CRATE",4:"sm_SM_Pipe",5:"SM_",6:"\u00c9t\u00e9 / n\u00b04"}
+    assert assembly_names(labels,{},{1:2,2:0,3:1,4:0,5:0,6:0})=={1:"SM_Crate",2:"SM_crate_LOD1_2",3:"SM_CRATE_2",
+        4:"SM_Pipe",5:"SM_Mesh_5",6:"SM_Ete_n_4"}
+    assert assembly_names({1:"Crate",2:"Lid"},{2:"SM_crate"},{1:0,2:0})=={2:"SM_crate",1:"SM_Crate_2"}
+    for names in ({1:"SM_X",2:"SM_X_LOD1"},{1:"SM_X",2:"SM_x"},{1:"X"},{1:"SM_SM_X"},{1:"SM_X/Y"},{3:"SM_X"}):
+        reject(assembly_names,{1:"A",2:"B"},names,{1:1,2:0})
+
+    class Node(dict):
+        def __init__(self,kind=""):
+            self.kind,self.inputs=kind,{}
+        set_editor_property=dict.__setitem__
+        def add_instance(self,_):
+            self["count"]=self.get("count",0)+1
+        def get_instance_count(self):
+            return self["count"]
+        def __getattr__(self,_):
+            return lambda *a: None
+    class StaticMesh(Node): pass
+    class Texture2D(Node): pass
+    u=mock.MagicMock(StaticMesh=StaticMesh,Texture2D=Texture2D)
+    nodes,parents,instances,imported=[],[],[],{}
+    class Task:
+        def get_objects(self):
+            made=(StaticMesh if self.filename.endswith(".fbx") else Texture2D)()
+            imported[self.destination_name]=made
+            return [made]
+    def expression(parent,cls,*_):
+        nodes.append(Node(cls))
+        return nodes[-1]
+    def connect(source,channel,target,pin):
+        target.inputs[pin]=source
+        return True
+    def create(name,*_):
+        node=Node(name)
+        (parents if name.startswith("M_") else instances).append(node)
+        return node
+    u.AssetImportTask=Task
+    u.CustomInput=Node
+    u.AssetToolsHelpers.get_asset_tools.return_value.create_asset=create
+    u.EditorAssetLibrary.does_directory_exist.return_value=False
+    u.StaticMeshEditorSubsystem.import_lod=lambda mesh,level,path: level
+    u.MaterialUsage=type("Usage",(),dict(MATUSAGE_INSTANCED_STATIC_MESHES=1))
+    edit=u.MaterialEditingLibrary
+    edit.create_material_expression=expression
+    edit.connect_material_expressions=connect
+    edit.get_material_expression_input_names=lambda _: ["UVs","DDX(UVs)","DDY(UVs)"]
+    edit.set_material_instance_scalar_parameter_value=lambda mi,name,value: mi.__setitem__(name,value)
+    component=Node()
+    u.get_engine_subsystem.return_value.add_new_subobject.return_value=(1,"")
+    u.SubobjectDataBlueprintFunctionLibrary.get_object_for_blueprint.return_value=component
+    root=directory/"package"
+    root.mkdir()
+    maps={k:f"T_{i:064x}.png" for i,k in enumerate(("base_color","normal","orm","height"))}
+    for name in ("SM_Slab.fbx",*maps.values()):
+        (root/name).write_bytes(b"x")
+    slot=dict(color=[1,1,1],roughness=1,metallic=1,directx=True,mr_only=False,**maps)
+    slots=[dict(slot,parallax=dict(depth=depth,min_steps=6,max_steps=20)) for depth in (.02,0)]
+    place=dict(location=[0,0,0],rotation=[0,0,0],scale=[1,1,1])
+    (root/"assembly.json").write_text(json.dumps(dict(format="MeshShade.Assembly.1",unit="m",component="ISM",
+        sources=[dict(id=1,name="SM_Slab",lods=[])],groups=[dict(source=1,materials=slots,placements=[place])])))
+    with mock.patch.dict(sys.modules,unreal=u):
+        sys.modules.pop("unreal_assembly",None)
+        import unreal_assembly
+        unreal_assembly.build(root,"/Game/Test")
+    assert "SM_Slab" in imported and len(parents)==len(instances)-1==2  # and one Blueprint
+    height=next(tex for name,tex in imported.items() if name.startswith("T_Height_"))
+    assert height["srgb"] is False and height["compression_settings"] is u.TextureCompressionSettings.TC_GRAYSCALE
+    trace,=[n for n in nodes if n.kind is u.MaterialExpressionCustom]
+    assert [pin["input_name"] for pin in trace["inputs"]]==list(trace.inputs)==["UV0","EyeTS","Height","DX","DY","Depth","MinSteps","MaxSteps"]
+    samples=[n for n in nodes if n.kind is u.MaterialExpressionTextureSampleParameter2D]
+    assert len(samples)==6
+    for sample in samples[:3]:
+        assert list(sample.inputs.values())==[trace,trace.inputs["DX"],trace.inputs["DY"]]
+        assert sample["mip_value_mode"] is u.TextureMipValueMode.TMVM_DERIVATIVE
+    assert not any(sample.inputs for sample in samples[3:])  # zero depth: plain material
+    values=[n for n in instances if n.kind.startswith("MI_")]
+    assert [values[0]["parallax_"+k] for k in ("depth","min_steps","max_steps")]==[.02,6,20]
+    assert "parallax_depth" not in values[1]
 
 
 def checkpoint(directory):
@@ -197,6 +378,8 @@ if __name__=="__main__":
         os.environ["MESHSHADE_AI_HOME"]=str(directory/"isolated")
         profiles()
         glb(directory)
+        exchange(directory)
+        unreal_package(directory)
         checkpoint(directory)
         native(sys.argv[1],directory)
         quality(sys.argv[1],directory)

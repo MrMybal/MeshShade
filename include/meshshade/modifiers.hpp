@@ -24,6 +24,8 @@ struct ModifierKind {
 
 std::span<const ModifierKind> modifier_kinds();
 cymcp::Json modifier_parameters(std::string_view type, const cymcp::Json& parameters);
-std::shared_ptr<const Mesh> evaluate_modifiers(std::shared_ptr<const Mesh> base, std::span<const Modifier> stack);
+// Optional origins map each result vertex to its rest position (xyz), with w = 1 on reflected copies and .5 on the mirror plane.
+std::shared_ptr<const Mesh> evaluate_modifiers(std::shared_ptr<const Mesh> base, std::span<const Modifier> stack,
+                                               std::vector<glm::vec4>* origins = nullptr);
 
 } // namespace meshshade

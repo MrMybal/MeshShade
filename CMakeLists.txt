@@ -44,20 +44,25 @@ set(CYMCP_BUILD_EXAMPLES OFF)
 set(CYMCP_BUILD_TESTS OFF)
 add_subdirectory("${cymcpsdk_SOURCE_DIR}" "${CMAKE_BINARY_DIR}/deps/cymcpsdk" EXCLUDE_FROM_ALL)
 
-add_library(meshshade_sdk STATIC src/animation.cpp src/bim.cpp src/bevel.cpp src/geometry.cpp src/graph.cpp src/graph_operators.cpp src/modifiers.cpp
-    src/character_fit.cpp src/cydna_export.cpp src/morph.cpp src/paint.cpp src/physics.cpp src/plugins.cpp src/retopology.cpp src/rig.cpp src/session.cpp src/shaderixel_bake.cpp src/surface.cpp
+add_library(meshshade_sdk STATIC src/animation.cpp src/bim.cpp src/bevel.cpp src/automation.cpp src/boolean.cpp src/contacts.cpp src/native_exchange.cpp src/uv_unwrap.cpp src/revolve.cpp
+    src/geometry.cpp src/graph.cpp src/graph_operators.cpp src/modifiers.cpp
+    src/character_fit.cpp src/cydna_export.cpp src/morph.cpp src/paint.cpp src/physics.cpp src/plugins.cpp src/retopology.cpp src/rig.cpp src/session.cpp src/shaderixel_bake.cpp src/surface.cpp src/surface_report.cpp
     src/textures.cpp src/production.cpp src/topology.cpp src/workflow.cpp src/sweep.cpp src/edge_wear.cpp src/workers.cpp)
 find_package(Threads REQUIRED)
 add_library(meshshade_shaderixel_baker STATIC third_party/shaderixel/mesh/MeshBake.cpp)
 target_compile_features(meshshade_shaderixel_baker PRIVATE cxx_std_20)
 target_include_directories(meshshade_shaderixel_baker SYSTEM PUBLIC third_party/shaderixel)
 target_link_libraries(meshshade_shaderixel_baker PRIVATE Threads::Threads)
+add_library(meshshade_xatlas STATIC third_party/xatlas/xatlas.cpp)
+target_include_directories(meshshade_xatlas SYSTEM PUBLIC third_party/xatlas)
+target_compile_features(meshshade_xatlas PRIVATE cxx_std_17)
+target_link_libraries(meshshade_xatlas PRIVATE Threads::Threads)
 add_library(MeshShade::SDK ALIAS meshshade_sdk)
 target_compile_features(meshshade_sdk PUBLIC cxx_std_20)
 target_include_directories(meshshade_sdk PUBLIC include)
 target_include_directories(meshshade_sdk SYSTEM PUBLIC "${glm_SOURCE_DIR}")
 target_include_directories(meshshade_sdk SYSTEM PRIVATE "${stb_SOURCE_DIR}")
-target_link_libraries(meshshade_sdk PUBLIC CyMCP::Core PRIVATE CyMCP::Platform meshshade_shaderixel_baker)
+target_link_libraries(meshshade_sdk PUBLIC CyMCP::Core PRIVATE CyMCP::Platform meshshade_shaderixel_baker meshshade_xatlas)
 if(MESHSHADE_AI)
     if(NOT MESHSHADE_HTTP)
         message(FATAL_ERROR "MESHSHADE_AI requires MESHSHADE_HTTP")
@@ -102,7 +107,8 @@ set(meshshade_resources
     "${PROJECT_SOURCE_DIR}/scripts/unreal_instances.py"
     "${PROJECT_SOURCE_DIR}/scripts/unreal_assembly.py"
     "${PROJECT_SOURCE_DIR}/scripts/unreal_decals.py"
-    "${PROJECT_SOURCE_DIR}/scripts/blender_mesh.py"
+    "${PROJECT_SOURCE_DIR}/scripts/blender_materials.py"
+    "${PROJECT_SOURCE_DIR}/scripts/blender_surface.py"
     "${PROJECT_SOURCE_DIR}/scripts/blender_tools.py"
     "${PROJECT_SOURCE_DIR}/scripts/meshshade_exchange.py"
     "${PROJECT_SOURCE_DIR}/scripts/blender_physics.py"
@@ -175,6 +181,7 @@ install(FILES "${cymcpsdk_SOURCE_DIR}/third_party/picosha2/LICENSE"
     DESTINATION share/MeshShade/licenses RENAME PicoSHA2.txt)
 install(FILES "${glm_SOURCE_DIR}/copying.txt" DESTINATION share/MeshShade/licenses RENAME GLM.txt)
 install(FILES "${stb_SOURCE_DIR}/LICENSE" DESTINATION share/MeshShade/licenses RENAME stb.txt)
+install(FILES third_party/xatlas/LICENSE DESTINATION share/MeshShade/licenses RENAME xatlas.txt)
 if(MESHSHADE_HTTP)
     install(FILES "${cymcpsdk_SOURCE_DIR}/third_party/httplib/LICENSE"
         DESTINATION share/MeshShade/licenses RENAME cpp-httplib.txt)
@@ -212,14 +219,39 @@ if(BUILD_TESTING)
             set_tests_properties(meshshade_character_exchange PROPERTIES
                 ENVIRONMENT "MESHSHADE_BLENDER=$ENV{MESHSHADE_BLENDER}")
         endif()
+        add_test(NAME meshshade_ai_tools
+            COMMAND "${Python3_EXECUTABLE}" -B "${PROJECT_SOURCE_DIR}/tests/ai_tools.py"
+                "$<TARGET_FILE:meshshade-cli>")
+        # Renders only when the build includes the desktop renderer.
+        add_test(NAME meshshade_assembly_checks
+            COMMAND "${Python3_EXECUTABLE}" -B "${PROJECT_SOURCE_DIR}/tests/assembly_checks.py"
+                $<TARGET_FILE:meshshade-cli>)
+        add_test(NAME meshshade_ai_images
+            COMMAND "${Python3_EXECUTABLE}" -B "${PROJECT_SOURCE_DIR}/tests/ai_images.py"
+                "$<TARGET_FILE:meshshade-cli>")
+        add_test(NAME meshshade_mesh_regressions
+            COMMAND "${Python3_EXECUTABLE}" -B "${PROJECT_SOURCE_DIR}/tests/mesh_regressions.py"
+                "$<TARGET_FILE:meshshade-cli>")
+        set_tests_properties(meshshade_mesh_regressions PROPERTIES SKIP_RETURN_CODE 77)
         add_test(NAME meshshade_production_tools
             COMMAND "${Python3_EXECUTABLE}" -B "${PROJECT_SOURCE_DIR}/tests/production_tools_test.py"
                 "$<TARGET_FILE:meshshade-cli>")
         add_test(NAME meshshade_reconstruction
             COMMAND "${Python3_EXECUTABLE}" -B "${PROJECT_SOURCE_DIR}/tests/reconstruction_test.py"
                 "$<TARGET_FILE:meshshade-cli>")
+        add_test(NAME meshshade_exchange_regressions
+            COMMAND "${Python3_EXECUTABLE}" -B "${PROJECT_SOURCE_DIR}/tests/exchange_regressions.py"
+                "$<TARGET_FILE:meshshade-cli>")
+        # Without Blender or Pillow.
+        set_tests_properties(meshshade_exchange_regressions PROPERTIES SKIP_REGULAR_EXPRESSION "skipped:")
         add_test(NAME meshshade_automation
             COMMAND "${Python3_EXECUTABLE}" "${PROJECT_SOURCE_DIR}/tests/automation.py"
                 "$<TARGET_FILE:meshshade-cli>")
+        if(MESHSHADE_DESKTOP AND MESHSHADE_HTTP)
+            add_test(NAME meshshade_desktop_regressions
+                COMMAND "${Python3_EXECUTABLE}" -B "${PROJECT_SOURCE_DIR}/tests/desktop_regressions.py"
+                    "$<TARGET_FILE:meshshade>")
+            set_tests_properties(meshshade_desktop_regressions PROPERTIES RUN_SERIAL TRUE TIMEOUT 300 SKIP_RETURN_CODE 77)
+        endif()
     endif()
 endif()

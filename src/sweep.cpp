@@ -21,13 +21,27 @@ vec3 unit(vec3 d) {
     if (n < 1e-6f) throw std::invalid_argument("Separate path points and avoid reversing direction");
     return d/n;
 }
+// A single convex loop cannot cross itself. This spares the pairwise test on tubes and round lofts.
+bool convex(const Ring& p) {
+    const auto n=p.size();
+    unsigned reversals=0;
+    for (std::size_t i=0;i<n;++i) {
+        const auto a=p[i],b=p[(i+1)%n],c=p[(i+2)%n];
+        if (!(turn(a,b,c)*turn(p[0],p[1],p[2])>0)) return false;
+        // Every turn has one sign, so a second lap would reverse along x again.
+        const auto forward=[](vec2 u,vec2 v){return u.x<v.x || (u.x==v.x && u.y<v.y);};
+        reversals+=forward(a,b)!=forward(b,c);
+    }
+    return reversals==2;
+}
 void validate_ring(const Ring& p, bool& clockwise, bool first) {
     float area = 0;
+    const bool simple = convex(p);
     for (std::size_t i=0; i<p.size(); ++i) {
         auto a=p[i], b=p[(i+1)%p.size()];
         if (glm::length(a-b)<1.e-6f) throw std::invalid_argument("Remove repeated profile corners");
         area += turn(p[0],a,b);
-        for (auto j=i+2; j<p.size(); ++j) {
+        for (auto j=i+2; !simple && j<p.size(); ++j) {
             if (!i && j+1==p.size()) continue;
             auto c=p[j], d=p[(j+1)%p.size()];
             if (glm::any(glm::greaterThan(glm::min(a,b),glm::max(c,d))) ||
@@ -100,7 +114,14 @@ Mesh make_sweep(std::span<const vec3> path, std::vector<Ring> sections, vec3 up,
     std::vector<float> lengths(n+1);
     for (std::size_t i=0; i<path.size(); ++i) {
         vec3 axis=i?unit(path[i]-path[i-1]):last;
-        if (i && i+1<path.size()) axis=unit(axis+unit(path[i+1]-path[i]));
+        vec3 bend(0);
+        float half_cosine=1;
+        if (i && i+1<path.size()) {
+            const auto before=axis, after=unit(path[i+1]-path[i]);
+            axis=unit(before+after);
+            half_cosine=glm::dot(axis,before);
+            if (half_cosine<.99999f) bend=unit(after-before);
+        }
         // Parallel transport by the shortest rotation between successive tangents.
         const auto spin=glm::cross(last,axis);
         const float den=1.f+glm::dot(last,axis);
@@ -110,12 +131,23 @@ Mesh make_sweep(std::span<const vec3> path, std::vector<Ring> sections, vec3 up,
         const float t=runs[i]/runs.back(), angle=glm::radians(twist)*t;
         const vec3 x=right*std::cos(angle)+glm::cross(axis,right)*std::sin(angle), y=glm::cross(axis,x);
         const auto& p=sections[sections.size()==1?0:i];
+        // The ring lies on the bisecting plane, where a section keeps its width only if stretched towards the bend.
+        // Sharp turns are capped, and the inner corners never meet along a short segment.
+        float widen=0;
+        if (bend!=vec3(0)) {
+            float reach=0;
+            for (auto v:p) reach=std::max(reach,glm::dot(x*v.x+y*v.y,bend));
+            const float room=.5f*std::min(glm::distance(path[i],path[i-1]),glm::distance(path[i+1],path[i]));
+            const float sine=std::sqrt(std::max(1e-12f,1-half_cosine*half_cosine));
+            widen=std::clamp(room/std::max(1e-12f,reach*sine),1.f,std::min(2.f,1/half_cosine))-1;
+        }
         for (unsigned j=0;j<n;++j) lengths[j+1]=lengths[j]+glm::distance(p[j],p[(j+1)%n]);
         const auto base=static_cast<std::uint32_t>(mesh.vertices.size());
         for (unsigned j=0;j<n;++j) {
             for (auto k:{j,j+1}) {
                 const auto v=p[k%n];
-                mesh.vertices.push_back({path[i]+x*v.x+y*v.y,{}, {lengths[k]/lengths.back(),t}});
+                const auto offset=x*v.x+y*v.y;
+                mesh.vertices.push_back({path[i]+offset+bend*(glm::dot(offset,bend)*widen),{}, {lengths[k]/lengths.back(),t}});
             }
             if (i) {
                 const auto a=base+2*j, b=a-2*n;

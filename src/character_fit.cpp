@@ -1,12 +1,14 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "meshshade/character_fit.hpp"
 #include "meshshade/surface.hpp"
+#include "weld.hpp"
 
 #include <glm/geometric.hpp>
 #include <glm/gtc/matrix_inverse.hpp>
 #include <algorithm>
 #include <cmath>
 #include <stdexcept>
+#include <unordered_map>
 
 namespace meshshade {
 namespace {
@@ -136,19 +138,89 @@ public:
     }
 };
 
+// The normal of a single triangle misjudges the side of a point nearest to an edge or a corner.
+// Angle-weighted normals there decide it for every closed surface, however acute.
+class OutwardField {
+    struct Edge { vec3 normal{}; unsigned faces{}; };
+    const Mesh& body;
+    std::vector<std::uint32_t> points;
+    std::vector<vec3> corners;
+    std::unordered_map<std::uint64_t, Edge> edges;
+
+    std::array<std::uint32_t, 3> triangle(std::size_t i) const {
+        return {points[body.indices[3 * i]], points[body.indices[3 * i + 1]], points[body.indices[3 * i + 2]]};
+    }
+    vec3 face(const std::array<std::uint32_t, 3>& ids) const {
+        const auto a = body.vertices[ids[0]].position;
+        const auto normal = glm::cross(body.vertices[ids[1]].position - a, body.vertices[ids[2]].position - a);
+        const auto length = glm::length(normal);
+        return length < 1e-14f ? vec3(0) : normal / length;
+    }
+    static std::uint64_t key(std::uint32_t a, std::uint32_t b) {
+        return (static_cast<std::uint64_t>(std::min(a, b)) << 32) | std::max(a, b);
+    }
+
+public:
+    explicit OutwardField(const Mesh& mesh) : body(mesh), points(coincident_vertices(mesh)), corners(points.size(), vec3(0)) {
+        edges.reserve(body.indices.size() / 2);
+        for (std::size_t i = 0; i < body.indices.size() / 3; ++i) {
+            const auto ids = triangle(i);
+            const auto normal = face(ids);
+            if (normal == vec3(0)) continue;
+            for (int k = 0; k < 3; ++k) {
+                const auto p = body.vertices[ids[k]].position;
+                const auto u = body.vertices[ids[(k + 1) % 3]].position - p, v = body.vertices[ids[(k + 2) % 3]].position - p;
+                corners[ids[k]] += normal * std::atan2(glm::length(glm::cross(u, v)), glm::dot(u, v));
+                auto& edge = edges[key(ids[k], ids[(k + 1) % 3])];
+                edge.normal += normal;
+                ++edge.faces;
+            }
+        }
+    }
+
+    // border reports a hit on the rim of an open body, where no side is defined.
+    vec3 at(const SurfacePoint& hit, bool& border) const {
+        const auto ids = triangle(hit.triangle);
+        int used = 0, corner = 0, missing = 0;
+        for (int k = 0; k < 3; ++k) {
+            if (hit.weights[k] > 1e-5f) { ++used; corner = k; }
+            else missing = k;
+        }
+        border = false;
+        auto normal = face(ids);
+        if (used == 2) {
+            const auto edge = edges.find(key(ids[(missing + 1) % 3], ids[(missing + 2) % 3]));
+            if (edge != edges.end()) {
+                normal = edge->second.normal;
+                border = edge->second.faces == 1;
+            }
+        } else if (used == 1) {
+            normal = corners[ids[corner]];
+            for (int k = 1; k < 3; ++k) {
+                const auto edge = edges.find(key(ids[corner], ids[(corner + k) % 3]));
+                border |= edge != edges.end() && edge->second.faces == 1;
+            }
+        }
+        if (glm::length(normal) < 1e-6f) normal = face(ids);
+        if (normal == vec3(0)) throw std::invalid_argument("Degenerate target triangle");
+        return glm::normalize(normal);
+    }
+};
+
 void push_outside(const Mesh& body, Mesh& asset, float margin) {
     const MeshSurface surface(std::shared_ptr<const Mesh>(&body, [](const Mesh*) {}));
+    const OutwardField field(body);
     for (auto& vertex : asset.vertices) {
         for (int pass = 0; ; ++pass) {
             const auto hit = surface.nearest(vertex.position, std::numeric_limits<float>::infinity());
             if (!hit) throw std::invalid_argument("Missing target surface");
-            const auto* ids = body.indices.data() + 3 * hit->triangle;
-            const auto a = body.vertices[ids[0]].position;
-            const auto face = glm::cross(body.vertices[ids[1]].position - a, body.vertices[ids[2]].position - a);
-            if (glm::length(face) < 1e-14f) throw std::invalid_argument("Degenerate target triangle");
-            const auto outward = glm::normalize(face);
+            bool border;
+            auto outward = field.at(*hit, border);
             const auto d = vertex.position - hit->vertex.position;
-            if (glm::dot(d, outward) >= 0 && hit->distance >= margin) break;
+            const bool outside = glm::dot(d, outward) >= 0;
+            if ((outside || border) && hit->distance >= margin) break;
+            // Past an edge, the shortest way out of the margin continues along the offset itself.
+            if (outside && hit->distance > margin * 1e-3f) outward = d / glm::length(d);
             if (pass == 16) throw std::invalid_argument("Unresolved clearance, check target winding or reduce margin");
             vertex.position = hit->vertex.position + outward * (margin + std::max(1e-6f, margin * 1e-4f));
         }

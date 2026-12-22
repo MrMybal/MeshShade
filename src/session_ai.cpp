@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "meshshade/session.hpp"
+#include "meshshade/workers.hpp"
 
 #include <cymcp/ai.hpp>
 #include <cymcp/http.hpp>
@@ -101,7 +102,7 @@ std::string complete_shared_model(const std::filesystem::path& entry, const Json
         options.executable = configured;
     else {
         try {
-            options.executable = cymcp::find_executable("llama-completion");
+            options.executable = find_program("llama-completion");
         } catch (const Error& missing) {
             if (missing.code != "ExecutableMissing") throw;
         }

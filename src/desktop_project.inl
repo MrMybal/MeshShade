@@ -5,9 +5,16 @@
         const auto install_root = resources.parent_path().parent_path();
         examples_dir = install_root / "examples";
         documentation_file = install_root / "Documentation" / "Documentation.html";
-        welcome = application && initial.empty();
-        saved_stamp = session.document_stamp();
+        follow_document();
+        // A client may have opened a project or started working while the window was created.
+        const bool untouched = initial.empty() && project_path.empty() && !modified();
+        welcome = application && untouched;
+        if (!application && untouched) project_name = "Study scene";
         if (!smoke) profile_file = editor_profile_path(updates);
+        std::filesystem::path recovery_folder;
+        if (const auto* folder = std::getenv("MESHSHADE_RECOVERY_DIR")) recovery_folder = path_of(folder);
+        else if (!profile_file.empty()) recovery_folder = profile_file.parent_path() / "Recovery";
+        recovery.start(std::move(recovery_folder));
         if (!profile_file.empty()) {
             try {
                 if (std::filesystem::exists(profile_file)) {
@@ -19,7 +26,8 @@
                     for (const auto& recent : profile.value("recent", Json::array())) {
                         if (recent.is_string()) {
                             auto path = profile_project(recent, updates.portable_root());
-                            if (!path.empty()) recent_projects.push_back(std::move(path));
+                            if (!path.empty() && std::ranges::find(recent_projects, path) == recent_projects.end())
+                                recent_projects.push_back(std::move(path));
                         }
                         if (recent_projects.size() == 8) break;
                     }
@@ -28,10 +36,6 @@
                 recent_projects.clear();
             }
         }
-        if (!initial.empty()) {
-            project_path = std::filesystem::absolute(initial).lexically_normal();
-            project_name = cymcp::path_utf8(project_path.stem());
-        } else if (!application) project_name = "Study scene";
         refresh_document_title();
     }
 
@@ -89,7 +93,40 @@
         }
     }
 
-    bool modified() const { return session.document_stamp() != saved_stamp; }
+    bool modified() const { return session.document_stamp() != session.document_file().saved_stamp; }
+
+    // Any client can open, save or replace the document. The window always names the real one.
+    void follow_document() {
+        const auto file = session.document_file();
+        if (file.generation == document_generation) return;
+        document_generation = file.generation;
+        const bool replaced = std::exchange(document_id, file.document) != file.document;
+        project_path = file.path.lexically_normal();
+        if (project_path.empty()) {
+            if (replaced) {
+                project_name = "Untitled scene";
+                suggested_project.clear();
+            }
+        } else {
+            project_name = cymcp::path_utf8(project_path.stem());
+            suggested_project.clear();
+            std::erase(recent_projects, project_path);
+            recent_projects.insert(recent_projects.begin(), project_path);
+            if (recent_projects.size() > 8) recent_projects.resize(8);
+            store_profile();
+        }
+        if (replaced) {
+            welcome = false;
+            moving.reset();
+            reset_paint_stroke();
+            paint_queue.clear();
+        }
+    }
+
+    std::string suggested_file(std::string_view fallback) const {
+        if (!project_path.empty()) return cymcp::path_utf8(project_path);
+        return suggested_project.empty() ? std::string(fallback) : suggested_project;
+    }
 
     void refresh_document_title() {
         title_dirty = modified();
@@ -102,11 +139,24 @@
     void begin_project_io(FileAction action, const std::filesystem::path& path) {
         job_project = std::filesystem::absolute(path).lexically_normal();
         const auto command = file_command(action);
-        start_task(command.tool, {{"path", cymcp::path_utf8(job_project)}}, command.title);
+        Json args{{"path", cymcp::path_utf8(job_project)}};
+        // Only the changes the user agreed to lose may be replaced.
+        if (action == FileAction::open && discard_stamp == session.document_stamp()) args["discard_changes"] = true;
+        discard_stamp.reset();
+        start_task(command.tool, std::move(args), command.title);
     }
 
     void save_project(bool choose_path) {
-        if (file_job.valid() || welcome) return;
+        if (welcome) return;
+        if (file_job.valid()) {
+            if (job_tool == "scene.open") message = "Another project is opening";
+            else if (choose_path) message = "Save as is available when " + job_title + " completes";
+            else {
+                queued_save = true;
+                message = "The project will be saved when " + job_title + " completes";
+            }
+            return;
+        }
         if (choose_path || project_path.empty()) next_file = FileAction::save;
         else begin_project_io(FileAction::save, project_path);
     }
@@ -119,15 +169,17 @@
             break;
         case ProjectAction::fresh:
         case ProjectAction::demo:
-            if (!invoke("scene.new", {{"reset_history", true}}, "New project")) return;
-            project_path.clear();
-            project_name = "Untitled scene";
-            saved_stamp = session.document_stamp();
+            if (!invoke("scene.new", {{"reset_history", true}, {"discard_changes", discard_stamp == session.document_stamp()}},
+                        "New project")) return;
+            discard_stamp.reset();
+            follow_document();
             welcome = false;
             if (request.action == ProjectAction::demo && invoke("scene.demo", {}, "Study scene loaded"))
                 project_name = "Study scene";
             break;
-        case ProjectAction::close: glfwSetWindowShouldClose(window, GLFW_TRUE); break;
+        case ProjectAction::close:
+            glfwSetWindowShouldClose(window, GLFW_TRUE);
+            break;
         }
     }
 
@@ -136,6 +188,9 @@
             if (action == ProjectAction::close) close_requested = true;
             return;
         }
+        // The question would otherwise wait unseen in a minimised window.
+        if (action == ProjectAction::close && (deferred_project || modified()) && glfwGetWindowAttrib(window, GLFW_ICONIFIED))
+            glfwRestoreWindow(window);
         if (deferred_project) return;
         if (modified()) {
             deferred_project = ProjectRequest{action, std::move(path)};
@@ -145,17 +200,19 @@
         apply_project_request({action, std::move(path)});
     }
 
-    void finish_project_io(const Json& result) {
-        const auto path = std::move(job_project);
-        if (path.empty()) return;
-        project_path = path;
-        project_name = cymcp::path_utf8(project_path.stem());
-        saved_stamp = result.at("document_stamp").get<std::uint64_t>();
+    void finish_project_io() {
+        if (!restoring.empty()) {
+            // A restored copy belongs to no file until the user chooses one.
+            session.set_document_file({}, std::nullopt);
+            recovery.adopt(restoring);
+            restoring.clear();
+            follow_document();
+            project_name = restored_name + " (recovered)";
+            suggested_project = restored_project;
+            message = "Recovered project. Save it to keep it.";
+        } else follow_document();
+        job_project.clear();
         welcome = false;
-        std::erase(recent_projects, project_path);
-        recent_projects.insert(recent_projects.begin(), project_path);
-        if (recent_projects.size() > 8) recent_projects.resize(8);
-        store_profile();
         if (save_then_continue && deferred_project) {
             save_then_continue = false;
             const auto request = std::move(*deferred_project);
@@ -168,6 +225,7 @@
         if (confirm_project) {
             ImGui::OpenPopup("Unsaved project");
             confirm_project = false;
+            confirmed_stamp = session.document_stamp();
         }
         ImGui::SetNextWindowSize({410, 0}, ImGuiCond_Appearing);
         if (!ImGui::BeginPopupModal("Unsaved project", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) return;
@@ -183,6 +241,7 @@
         if (cyui::ghostButton("Discard changes", {135, 33}) && deferred_project) {
             const auto request = std::move(*deferred_project);
             deferred_project.reset();
+            discard_stamp = confirmed_stamp;
             apply_project_request(request);
             ImGui::CloseCurrentPopup();
         }
@@ -191,6 +250,58 @@
             deferred_project.reset();
             ImGui::CloseCurrentPopup();
         }
+        ImGui::EndPopup();
+    }
+
+    void restore(std::size_t index) {
+        const auto& offer = recovery.offers.at(index);
+        restoring = offer.id;
+        restored_name = offer.name;
+        restored_project = offer.project;
+        job_project = recovery.document(offer);
+        start_task("scene.open", {{"path", cymcp::path_utf8(job_project)}}, "Project recovery");
+    }
+
+    void recovery_prompt() {
+        if (!recovery_shown && !recovery.offers.empty()) {
+            ImGui::OpenPopup("Recover unsaved work");
+            recovery_shown = true;
+        }
+        ImGui::SetNextWindowSize({520, 0}, ImGuiCond_Appearing);
+        if (!ImGui::BeginPopupModal("Recover unsaved work", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) return;
+        section_title("MeshShade closed before these changes were saved");
+        ImGui::TextWrapped("Restoring opens a copy. Your project files are unchanged until you save.");
+        ImGui::Spacing();
+        const bool busy = file_job.valid() || modified();
+        for (std::size_t i = 0; i < recovery.offers.size(); ++i) {
+            const auto& offer = recovery.offers[i];
+            ImGui::PushID(offer.id.c_str());
+            ImGui::TextUnformatted(offer.name.c_str());
+            const auto saved = static_cast<std::time_t>(offer.saved_at);
+            std::array<char, 64> when{};
+            if (const auto* local = std::localtime(&saved)) std::strftime(when.data(), when.size(), "%Y-%m-%d %H:%M", local);
+            label((std::string(when.data()) + (offer.project.empty() ? "" : " · " + offer.project)).c_str());
+            ImGui::BeginDisabled(busy);
+            const bool accept = cyui::primaryButton("Restore", {90, 31}) ||
+                (i == 0 && !busy && ImGui::IsKeyPressed(ImGuiKey_Enter, false));
+            ImGui::EndDisabled();
+            ImGui::SameLine();
+            const bool discard = cyui::ghostButton("Discard copy", {120, 31});
+            ImGui::PopID();
+            if (accept) {
+                restore(i);
+                ImGui::CloseCurrentPopup();
+                break;
+            }
+            if (discard) {
+                recovery.discard(i);
+                break;
+            }
+        }
+        if (modified()) label("Save the current project before restoring another one.");
+        ImGui::Spacing();
+        if (recovery.offers.empty() || cyui::ghostButton("Later", {76, 31}) || ImGui::IsKeyPressed(ImGuiKey_Escape))
+            ImGui::CloseCurrentPopup();
         ImGui::EndPopup();
     }
 

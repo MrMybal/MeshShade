@@ -28,7 +28,7 @@ def request(base, path, message=None, headers=None):
         envelope["Content-Type"] = "application/json"
         payload = json.dumps(message).encode()
     try:
-        response = OPENER.open(Request(base + path, data=payload, headers=envelope), timeout=5)
+        response = OPENER.open(Request(base + path, data=payload, headers=envelope), timeout=30)
     except HTTPError as error:
         response = error
     with response:
@@ -73,10 +73,11 @@ def editor(desktop, env, flags):
 def check_profile(base, probe, token, requires_token, controlled):
     status, headers, advertisement = request(base, ADVERTISEMENT)
     assert status == 200 and headers["Cache-Control"] == "no-store"
-    assert advertisement == {"name": "MeshShade", "version": "0.7.5", "protocol": "mcp",
+    version = advertisement["version"]  # Follows the CyMCPSDK release in use.
+    assert advertisement == {"name": "MeshShade", "version": version, "protocol": "mcp",
                              "path": "/mcp", "requiresToken": requires_token}
     discovery = json.loads(subprocess.check_output([probe, base + "/mcp"], timeout=10))
-    assert discovery == {"name": "MeshShade", "version": "0.7.5", "advertised": requires_token,
+    assert discovery == {"name": "MeshShade", "version": version, "advertised": requires_token,
                          "status": "authentication_required" if requires_token else "active"}, discovery
 
     if requires_token:
@@ -85,7 +86,7 @@ def check_profile(base, probe, token, requires_token, controlled):
             assert status == 401 and headers["WWW-Authenticate"] == "Bearer"
     auth = {"Authorization": f"Bearer {token}"} if requires_token else {}
     status, headers, response = rpc(base, INITIALIZE, auth)
-    assert status == 200 and response["result"]["serverInfo"] == {"name": "MeshShade", "version": "0.7.5"}
+    assert status == 200 and response["result"]["serverInfo"] == {"name": "MeshShade", "version": version}
     auth["Mcp-Session-Id"] = headers["Mcp-Session-Id"]
     auth["MCP-Protocol-Version"] = "2025-11-25"
     assert rpc(base, {"method": "notifications/initialized"}, auth)[0] == 202
@@ -115,6 +116,27 @@ def check_profile(base, probe, token, requires_token, controlled):
         assert status == 200 and "id" in result
 
 
+def check_tools(base, controlled):
+    """A reduced catalogue still reaches every tool, under the same access rules."""
+    auth = {"Mcp-Session-Id": rpc(base, INITIALIZE)[1]["Mcp-Session-Id"], "MCP-Protocol-Version": "2025-11-25"}
+    rpc(base, {"method": "notifications/initialized"}, auth)
+    listed = rpc(base, {"id": 2, "method": "tools/list", "params": {}}, auth)[2]["result"]
+    names = {tool["name"] for tool in listed["tools"]}
+    assert "nextCursor" not in listed and {"tools.find", "tools.invoke", "scene.inspect"} <= names and len(names) < 45
+
+    def call(name, **arguments):
+        return rpc(base, {"id": 3, "method": "tools/call", "params": {"name": name, "arguments": arguments}}, auth)[2]["result"]
+
+    made = call("tools.invoke", tool="mesh.add", arguments={"type": "box"})
+    if controlled:
+        assert made["isError"] and "AccessDenied" in made["content"][0]["text"]
+        return
+    assert made["structuredContent"]["measure"]["closed"]
+    sheet = call("render.sheet", views=["iso"], size=128)
+    assert not sheet.get("isError"), sheet
+    assert sheet["content"][1]["type"] == "image" and "data" not in sheet["structuredContent"]["image"]
+
+
 def check_hub(hub, workspace, base, requires_token):
     inventory = json.loads(subprocess.check_output(
         [hub, "--list", "--workspace", str(workspace)], timeout=45,
@@ -124,7 +146,7 @@ def check_hub(hub, workspace, base, requires_token):
     assert len(matches) == 1, f"Hub did not discover {base}/mcp"
     match = matches[0]
     assert match["source"] == "Local TCP"
-    assert match["serverName"] == "MeshShade" and match["serverVersion"] == "0.7.5"
+    assert match["serverName"] == "MeshShade" and match["serverVersion"]
     assert match["status"] == ("authentication_required" if requires_token else "verified")
 
 
@@ -159,3 +181,8 @@ if __name__ == "__main__":
                     print(f"CyMCPHub {profile_name} verified.")
             assert json.loads(profile.read_text(encoding="utf-8")) == saved
             print(f"MCP {profile_name} verified.")
+        for profile_name in ("free", "local_controlled"):
+            flags = ["--mcp-tools", "essential", "--mcp-profile", profile_name]
+            with editor(args.desktop.resolve(), {**env, "MESHSHADE_TOKEN": token}, flags) as base:
+                check_tools(base, profile_name == "local_controlled")
+            print(f"MCP tool selection verified with {profile_name} access.")

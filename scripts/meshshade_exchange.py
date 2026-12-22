@@ -176,12 +176,29 @@ def embedded_gltf(source, target):
     target.write_text(json.dumps(doc, allow_nan=False, separators=(",", ":")), encoding="utf-8")
 
 
-def prepare_import(source, folder, assets):
+def select_animation(doc, clip, warnings):
+    clips = doc.get("animations", [])
+    names = [item.get("name", f"Animation {i}") for i, item in enumerate(clips)]
+    if clip is not None and clip not in names:
+        raise ValueError(f"No clip named {clip}. Available: {', '.join(names) or 'none'}")
+    if len(clips) > 1:
+        chosen = names.index(clip) if clip is not None else 0
+        doc["animations"] = [clips[chosen]]
+        ignored = [name for i, name in enumerate(names) if i != chosen]
+        warnings.add("Animation clips not imported (choose one with clip): " + ", ".join(ignored))
+
+
+def prepare_import(source, folder, assets, clip=None, convert=None):
     """Use unique slot keys, even for unnamed or identically named materials.
     Blender handles geometry and animation. Preserve image bytes independently of
     its Principled shader graph, colour management and packed file lifetimes.
+
+    clip selects one animation, the first by default. convert turns the bytes of
+    another image format into PNG.
     """
     doc, binary = read_gltf(source)
+    warnings = set()
+    select_animation(doc, clip, warnings)
     expose_morphs(doc)
     root = source.resolve().parent
     buffers = []
@@ -195,7 +212,7 @@ def prepare_import(source, folder, assets):
         if len(data) < buf["byteLength"]:
             raise ValueError("Truncated glTF buffer")
         buffers.append(data)
-    images, entries, warnings = {}, {}, set()
+    images, entries = {}, {}
 
     def store_image(i):
         if i not in images:
@@ -208,6 +225,12 @@ def prepare_import(source, folder, assets):
                 data = buffers[view["buffer"]][start:start + size]
                 if start < 0 or len(data) != size:
                     raise ValueError("Truncated glTF image")
+            try:
+                image_type(data)
+            except ValueError:
+                if convert is None:
+                    raise
+                data = convert(data)
             path = assets / (hashlib.sha256(data).hexdigest() + image_type(data)[0])
             if not path.exists():
                 with tempfile.NamedTemporaryFile(dir=assets, delete=False) as tmp:
@@ -240,19 +263,27 @@ def prepare_import(source, folder, assets):
             ref = (pbr if channel in ("base_color", "orm") else mat).get(field)
             if ref is None:
                 continue
-            texture = doc["textures"][ref["index"]]
-            if "source" not in texture:
-                raise ValueError(f"{field} requires a PNG/JPEG fallback")
-            maps[channel] = store_image(texture["source"])
-            info = {k: ref[k] for k in ("texCoord", "scale", "strength") if k in ref}
             transform = ref.get("extensions", {}).get("KHR_texture_transform")
+            uv = (transform or {}).get("texCoord", ref.get("texCoord", 0))
+            if uv > 3:
+                warnings.add(f"{label} / {field}: skipped, it needs UV{uv} and only UV0 to UV3 are supported")
+                continue
+            texture = doc["textures"][ref["index"]]
+            image = texture.get("source", texture.get("extensions", {}).get("EXT_texture_webp", {}).get("source"))
+            if image is None:
+                warnings.add(f"{label} / {field}: skipped, its image format is not supported")
+                continue
+            try:
+                maps[channel] = store_image(image)
+            except (OSError, ValueError, RuntimeError, KeyError, IndexError) as error:
+                warnings.add(f"{label} / {field}: skipped, its image cannot be read ({error})")
+                continue
+            info = {k: ref[k] for k in ("texCoord", "scale", "strength") if k in ref}
             if transform is not None:
                 info["extensions"] = {"KHR_texture_transform": transform}
                 warnings.add(f"{label} / {field}: texture transform preserved for GLB exchange only")
-            if (transform or {}).get("texCoord", info.get("texCoord", 0)) == 1:
-                warnings.add(f"{label} / {field}: UV1 preserved for exchange, viewport samples UV0")
-            if (transform or {}).get("texCoord", info.get("texCoord", 0)) > 1:
-                raise ValueError("This material requires more than two UV sets")
+            if uv:
+                warnings.add(f"{label} / {field}: UV{uv} preserved for exchange, viewport samples UV0")
             if "sampler" in texture:
                 info["sampler"] = doc["samplers"][texture["sampler"]]
             meta["bindings"][channel] = info
@@ -271,6 +302,9 @@ def prepare_import(source, folder, assets):
         doc["materials"][i] = {"name": key}
     for key in ("images", "textures", "samplers"):
         doc.pop(key, None)
+    for key in ("extensionsUsed", "extensionsRequired"):
+        if key in doc:
+            doc[key] = [name for name in doc[key] if name not in ("EXT_texture_webp", "KHR_texture_basisu")]
     if binary:
         target = folder / "geometry.glb"
         write_glb(target, doc, binary)
@@ -338,7 +372,9 @@ def finish_glb(path, materials, morphs=None):
             pbr["baseColorFactor"][3] *= source["decal_opacity"]
         if "orm" in maps and not maps.get("mr_only"):
             maps.setdefault("occlusion", maps["orm"])
-        if "emissive" in maps and (baked or not meta):
+        # An emissive map is black without a factor. Keep the factor of an imported binding only.
+        if "emissive" in maps and (baked or ("emissive" not in meta.get("bindings", {}) and
+                                             not any(mat.get("emissiveFactor", ())))):
             mat["emissiveFactor"] = [1, 1, 1]
             strength = source.get("emissive_strength", 1)
             if strength != 1:

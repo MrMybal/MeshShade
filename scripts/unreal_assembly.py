@@ -10,6 +10,25 @@ import re
 import unreal as u
 
 
+# Same trace as shaders/parallax.slang. White is the surface, black is Depth UV units below it.
+# V points down here and up in MeshShade, and so does the bitangent: the offset keeps its sign.
+RELIEF = """
+if (Depth <= 0 || EyeTS.z <= 0) return UV0;
+int steps = clamp((int)ceil(lerp(MaxSteps, MinSteps, saturate(EyeTS.z))), 1, 128);
+float2 stepUV = EyeTS.xy * (Depth / (steps * max(0.12, EyeTS.z)));
+float2 uv = UV0;
+float gap = 1 - Texture2DSampleGrad(Height, HeightSampler, uv, DX, DY).r;
+[loop] for (int i = 1; i <= steps && gap > 0; ++i) {
+    float2 next = uv - stepUV;
+    float below = 1 - Texture2DSampleGrad(Height, HeightSampler, next, DX, DY).r - (float)i / steps;
+    if (below <= 0) return lerp(uv, next, saturate(gap / max(gap - below, 1e-6)));
+    uv = next;
+    gap = below;
+}
+return uv;
+"""
+
+
 def transform(p):
     x, y, z = p["location"]
     roll, pitch, yaw = p["rotation"]
@@ -86,7 +105,7 @@ def build(package, destination):
         if not re.fullmatch(r"T_[0-9a-f]{64}\.png", name):
             raise ValueError("Invalid texture filename")
         usage = "Color" if role in ("base_color", "emissive") else "ORM" if role == "orm" else (
-            "DX" if spec["directx"] else "GL")
+            "Height" if role == "height" else "DX" if spec["directx"] else "GL")
         key = (name, usage)
         if key not in textures:
             tex = import_one("T_" + usage + "_" + name[2:18], local(name[:-4], ".png"),
@@ -96,6 +115,9 @@ def build(package, destination):
                 tex.set_editor_property("flip_green_channel", not spec["directx"])
             elif role == "orm":
                 tex.set_editor_property("compression_settings", u.TextureCompressionSettings.TC_MASKS)
+            elif role == "height":
+                # Uncompressed: block compression would turn smooth slopes into steps.
+                tex.set_editor_property("compression_settings", u.TextureCompressionSettings.TC_GRAYSCALE)
             else:
                 tex.set_editor_property("compression_settings", u.TextureCompressionSettings.TC_DEFAULT)
             tex.set_editor_property("srgb", usage == "Color")
@@ -107,7 +129,10 @@ def build(package, destination):
         key = json.dumps(spec, sort_keys=True)
         if key in instances:
             return instances[key]
-        images = {k: image(spec, k) for k in ("base_color", "orm", "normal", "emissive") if k in spec}
+        # Zero depth means disabled: no relief graph and no height texture.
+        relief = spec.get("parallax", {}) if "height" in spec else {}
+        images = {k: image(spec, k) for k in ("base_color", "orm", "normal", "emissive", "height")
+                  if k in spec and (k != "height" or relief.get("depth", 0) > 0)}
         signature = tuple(images) + (spec["mr_only"],)
         if signature not in parents:
             parent = tools.create_asset("M_Surface_" + str(len(parents)), destination, u.Material, u.MaterialFactoryNew())
@@ -119,13 +144,60 @@ def build(package, destination):
                 if not edit.connect_material_property(expr, channel, prop):
                     raise RuntimeError("Material connection failed")
 
+            def wire(source, target, pin, channel=""):
+                if not edit.connect_material_expressions(source, channel, target, pin):
+                    raise RuntimeError("Material connection failed: " + pin)
+
+            offset = []
+            if "height" in images:
+                coord = node(u.MaterialExpressionTextureCoordinate, -2000, -200)
+                eye = node(u.MaterialExpressionTransform, -1700, 200)
+                eye.set_editor_property("transform_source_type",
+                                        u.MaterialVectorCoordTransformSource.TRANSFORMSOURCE_WORLD)
+                eye.set_editor_property("transform_type", u.MaterialVectorCoordTransform.TRANSFORM_TANGENT)
+                wire(node(u.MaterialExpressionCameraVectorWS, -2000, 200), eye, "")
+                height = node(u.MaterialExpressionTextureObjectParameter, -1700, 400)
+                height.set_editor_property("parameter_name", "height")
+                height.set_editor_property("texture", images["height"])
+                height.set_editor_property("sampler_type", u.MaterialSamplerType.SAMPLERTYPE_LINEAR_GRAYSCALE)
+                # Taken before the offset, whose own derivatives jump at every relief edge.
+                gradients = [node(cls, -1700, y) for cls, y in ((u.MaterialExpressionDDX, -100),
+                                                                (u.MaterialExpressionDDY, 50))]
+                for gradient in gradients:
+                    wire(coord, gradient, "")
+                inputs = dict(UV0=coord, EyeTS=eye, Height=height, DX=gradients[0], DY=gradients[1])
+                for j, (pin, param) in enumerate((("Depth", "depth"), ("MinSteps", "min_steps"), ("MaxSteps", "max_steps"))):
+                    inputs[pin] = node(u.MaterialExpressionScalarParameter, -1700, 700 + 120*j)
+                    inputs[pin].set_editor_property("parameter_name", "parallax_" + param)
+                    inputs[pin].set_editor_property("default_value", float(relief[param]))
+                pins = []
+                for pin in inputs:
+                    pins.append(u.CustomInput())
+                    pins[-1].set_editor_property("input_name", pin)
+                trace = node(u.MaterialExpressionCustom, -1300, 200)
+                trace.set_editor_property("description", "Parallax occlusion")
+                trace.set_editor_property("output_type", u.CustomMaterialOutputType.CMOT_FLOAT2)
+                trace.set_editor_property("inputs", pins)
+                trace.set_editor_property("code", RELIEF)
+                for pin, source in inputs.items():
+                    wire(source, trace, pin)
+                offset = [trace, *gradients]
             samplers = {}
             for j, (role, tex) in enumerate(images.items()):
+                if role == "height":
+                    continue
                 sample = node(u.MaterialExpressionTextureSampleParameter2D, -900, j*300)
                 sample.set_editor_property("parameter_name", role)
                 sample.set_editor_property("texture", tex)
                 sample.set_editor_property("sampler_type", dict(normal=u.MaterialSamplerType.SAMPLERTYPE_NORMAL,
                     orm=u.MaterialSamplerType.SAMPLERTYPE_MASKS).get(role, u.MaterialSamplerType.SAMPLERTYPE_COLOR))
+                if offset:
+                    sample.set_editor_property("mip_value_mode", u.TextureMipValueMode.TMVM_DERIVATIVE)
+                    pins = [str(pin) for pin in edit.get_material_expression_input_names(sample)]
+                    if len(pins) < 3:
+                        raise RuntimeError("Texture sample without derivative pins")
+                    for source, pin in zip(offset, pins):
+                        wire(source, sample, pin)
                 samplers[role] = sample
             for j, (param, role, channel, prop) in enumerate((
                     ("color", "base_color", "RGB", props.MP_BASE_COLOR),
@@ -160,6 +232,9 @@ def build(package, destination):
         edit.set_material_instance_vector_parameter_value(mi, "color", u.LinearColor(*spec["color"], 1))
         for param in ("roughness", "metallic"):
             edit.set_material_instance_scalar_parameter_value(mi, param, spec[param])
+        if "height" in images:
+            for param in ("depth", "min_steps", "max_steps"):
+                edit.set_material_instance_scalar_parameter_value(mi, "parallax_" + param, relief[param])
         for role, tex in images.items():
             edit.set_material_instance_texture_parameter_value(mi, role, tex)
         edit.update_material_instance(mi)

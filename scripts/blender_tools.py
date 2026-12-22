@@ -8,15 +8,31 @@ import math
 import os
 import re
 from pathlib import Path
+import shutil
 import sys
 import tempfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from meshshade_exchange import prepare_import, finish_glb, embedded_gltf
+from blender_materials import SUFFIXES, MaterialReader, TextureExport, decode_png
+import blender_surface as surface_data
 
 import bpy
 import bmesh
 from mathutils import Matrix, Quaternion, Vector
+import numpy as np
+
+GEOMETRY = {"MESH", "CURVE", "SURFACE", "FONT", "META"}
+OBJECT_LIMIT = 512
+FRAME_LIMIT, SAMPLE_LIMIT = 2400, 48_000
+warnings = []
+# Shape key weights of the imported objects, while their meshes show the basis.
+source_weights = {}
+
+
+def warn(message):
+    if message not in warnings:
+        warnings.append(message)
 
 
 def clear_scene():
@@ -30,135 +46,180 @@ def select(obj):
     bpy.context.view_layer.objects.active = obj
 
 
-def mesh_object(entry, weld=False, use_polygons=False, glb_slots=None):
-    mesh = bpy.data.meshes.new(entry.get("name", "MeshShade Mesh"))
-    indices = entry["indices"]
-    if use_polygons and entry.get("face_sizes"):
-        faces, first = [], 0
-        for size in entry["face_sizes"]:
-            face = indices[first:first + 3]
-            if size == 4:
-                face.append(indices[first + 5])
-            faces.append(face)
-            first += 6 if size == 4 else 3
-    else:
-        faces = [indices[i:i + 3] for i in range(0, len(indices), 3)]
-    mesh.from_pydata(entry["positions"], [], faces)
-    mesh.update()
-    if "normals" in entry and not weld:
-        mesh.polygons.foreach_set("use_smooth", [True] * len(mesh.polygons))
-        mesh.normals_split_custom_set_from_vertices(entry["normals"])
-        mesh.update()
-    obj = bpy.data.objects.new(entry.get("name", "Mesh"), mesh)
-    bpy.context.collection.objects.link(obj)
+def create_material(material, name, glb_slots=None, textures=None):
+    if glb_slots is not None:
+        surface = bpy.data.materials.new(f"MSlot_{len(glb_slots):08d}")
+        glb_slots[surface.name] = material
+        return surface
+    surface = bpy.data.materials.new(material.get("name") or name)
+    surface.diffuse_color = (*material["color"], 1)
+    surface.roughness = material["roughness"]
+    surface.metallic = material["metallic"]
+    surface.use_nodes = True
+    nodes, links = surface.node_tree.nodes, surface.node_tree.links
+    principled = nodes.get("Principled BSDF")
+    principled.inputs["Base Color"].default_value = surface.diffuse_color
+    principled.inputs["Roughness"].default_value = surface.roughness
+    principled.inputs["Metallic"].default_value = surface.metallic
+    maps = {} if textures is False else material.get("maps") or {}
+    if material.get("missing_textures"):
+        warn(f"{name}: the textures of {surface.name} are missing, only its colour is exported")
+    prefix = textures.prefix(material.get("name") or name) if textures and maps else None
+
+    def texture(channel, color_space="Non-Color", file=None):
+        node = nodes.new("ShaderNodeTexImage")
+        if textures and file is None:
+            file = textures.copy(maps[channel], prefix, SUFFIXES[channel])
+        node.image = bpy.data.images.load(str(file or maps[channel]), check_existing=True)
+        node.image.colorspace_settings.name = color_space
+        if not textures:
+            node.image.pack()
+        return node.outputs["Color"]
+
+    if "base_color" in maps:
+        base_color = texture("base_color", "sRGB")
+        links.new(base_color, principled.inputs["Base Color"])
+        if "decal_opacity" in material:
+            alpha = base_color.node.outputs["Alpha"]
+            if material["decal_opacity"] != 1:
+                factor = nodes.new("ShaderNodeMath")
+                factor.operation = "MULTIPLY"
+                links.new(alpha, factor.inputs[0])
+                factor.inputs[1].default_value = material["decal_opacity"]
+                alpha = factor.outputs[0]
+            links.new(alpha, principled.inputs["Alpha"])
+            if hasattr(surface, "surface_render_method"):
+                surface.surface_render_method = "BLENDED"
+            else:
+                surface.blend_method = "BLEND"
+            surface.use_backface_culling = False
+    if "emissive" in maps:
+        links.new(texture("emissive", "sRGB"), principled.inputs["Emission Color"])
+        principled.inputs["Emission Strength"].default_value = material.get("emissive_strength", 1)
+    if "orm" in maps and textures:
+        for name, value in textures.split_orm(maps["orm"], prefix, not maps.get("mr_only")).items():
+            if isinstance(value, float):
+                principled.inputs[name].default_value = value
+            else:
+                links.new(texture(name, file=value), principled.inputs[name])
+    elif "orm" in maps:
+        channels = nodes.new("ShaderNodeSeparateColor")
+        links.new(texture("orm"), channels.inputs["Color"])
+        links.new(channels.outputs["Green"], principled.inputs["Roughness"])
+        links.new(channels.outputs["Blue"], principled.inputs["Metallic"])
+        # Blender's glTF exporter reads occlusion from this named group input.
+        group = bpy.data.node_groups.get("glTF Material Output")
+        if group is None:
+            group = bpy.data.node_groups.new("glTF Material Output", "ShaderNodeTree")
+            group.interface.new_socket(name="Occlusion", in_out="INPUT", socket_type="NodeSocketFloat")
+        output = nodes.new("ShaderNodeGroup")
+        output.node_tree = group
+        links.new(channels.outputs["Red"], output.inputs["Occlusion"])
+    if "normal" in maps:
+        normal = nodes.new("ShaderNodeNormalMap")
+        color = texture("normal")
+        if maps.get("directx_normal", False):
+            separate = nodes.new("ShaderNodeSeparateColor")
+            combine = nodes.new("ShaderNodeCombineColor")
+            inverse = nodes.new("ShaderNodeMath")
+            inverse.operation = "SUBTRACT"
+            inverse.inputs[0].default_value = 1
+            links.new(color, separate.inputs["Color"])
+            links.new(separate.outputs["Green"], inverse.inputs[1])
+            links.new(inverse.outputs[0], combine.inputs["Green"])
+            for channel in ("Red", "Blue"):
+                links.new(separate.outputs[channel], combine.inputs[channel])
+            color = combine.outputs[0]
+        links.new(color, normal.inputs["Color"])
+        links.new(normal.outputs["Normal"], principled.inputs["Normal"])
+    return surface
+
+
+def entry_materials(entry):
+    return [entry["material"], *entry.get("extra_materials", ())] if "material" in entry else []
+
+
+def place(obj, entry):
     obj.location = entry.get("position", (0, 0, 0))
     if "rotation_quaternion" in entry:
         obj.rotation_mode = "QUATERNION"
         obj.rotation_quaternion = entry["rotation_quaternion"]
         obj.scale = entry.get("scale", (1, 1, 1))
-    if "uv" in entry:
-        layer = mesh.uv_layers.new(name="UVMap")
-        for loop in mesh.loops:
-            layer.uv[loop.index].vector = entry["uv"][loop.vertex_index]
-    if "uv1" in entry:
-        layer = mesh.uv_layers.new(name="UVMap.001")
-        for loop in mesh.loops:
-            layer.uv[loop.index].vector = entry["uv1"][loop.vertex_index]
-        mesh.uv_layers.active_index = 0
+
+
+def polygon_arrays(entry, use_polygons):
+    """Corners and first corner of each polygon. A quad is stored as two triangles: abc acd."""
+    indices = np.asarray(entry["indices"], dtype=np.int32)
+    if not use_polygons or entry.get("face_sizes") is None:
+        return indices, np.arange(0, len(indices), 3)
+    sizes = np.asarray(entry["face_sizes"], dtype=np.int64)
+    widths = np.where(sizes == 4, 6, 3)
+    start = np.cumsum(sizes) - sizes
+    corner = np.arange(sizes.sum()) - np.repeat(start, sizes)
+    source = np.repeat(np.cumsum(widths) - widths, sizes) + corner + 2 * (corner == 3)
+    return indices[source], start
+
+
+def mesh_object(entry, weld=False, use_polygons=False, glb_slots=None, textures=None, shading=False,
+                keep_winding=False):
+    """Create an object. With shading, hard edges come from the normals so they survive an edit."""
+    name = entry.get("name", "MeshShade Mesh")
+    mesh = bpy.data.meshes.new(name)
+    source, start = polygon_arrays(entry, use_polygons)
+    corners = source
+    positions = np.asarray(entry["positions"], dtype=np.float32)
+    if weld and keep_winding:
+        # Split vertices have equal positions: join them without BMesh, unless a triangle collapses.
+        kept, group = surface_data.first_unique([positions + np.float32(0)])
+        following = np.roll(group[source], -1)
+        end = np.r_[start[1:], len(source)] - 1
+        following[end] = group[source[start]]
+        if (following != group[source]).all():
+            positions, corners, weld = positions[kept], group[source].astype(np.int32), False
+    mesh.vertices.add(len(positions))
+    mesh.vertices.foreach_set("co", positions.ravel())
+    mesh.loops.add(len(corners))
+    mesh.loops.foreach_set("vertex_index", corners)
+    mesh.polygons.add(len(start))
+    mesh.polygons.foreach_set("loop_start", start.astype(np.int32))
+    mesh.shade_flat()
+    mesh.update(calc_edges=True)
+    if "normals" in entry and shading:
+        surface_data.record_shading(mesh, np.asarray(entry["normals"], dtype=np.float32)[source])
+    elif "normals" in entry and not weld:
+        mesh.shade_smooth()
+        mesh.normals_split_custom_set_from_vertices(np.asarray(entry["normals"], dtype=np.float32))
+        mesh.update()
+    obj = bpy.data.objects.new(entry.get("name", "Mesh"), mesh)
+    bpy.context.collection.objects.link(obj)
+    place(obj, entry)
+    for key, title in (("uv", "UVMap"), ("uv1", "UVMap.001"), ("uv2", "UVMap.002"), ("uv3", "UVMap.003")):
+        if key in entry:
+            layer = mesh.uv_layers.new(name=title)
+            layer.uv.foreach_set("vector", np.asarray(entry[key], dtype=np.float32)[source].ravel())
+            mesh.uv_layers.active_index = 0
     if "colors" in entry:
         colors = mesh.color_attributes.new(name="Color", type="FLOAT_COLOR", domain="CORNER")
-        colors.data.foreach_set("color", [c for loop in mesh.loops for c in entry["colors"][loop.vertex_index]])
+        colors.data.foreach_set("color", np.asarray(entry["colors"], dtype=np.float32)[source].ravel())
         mesh.color_attributes.active_color = colors
     elif "vertex_wear" in entry:
         colors = mesh.color_attributes.new(name="EdgeWear", type="FLOAT_COLOR", domain="POINT")
-        colors.data.foreach_set("color", [c for value in entry["vertex_wear"] for c in (value, 0., 0., 1.)])
+        rgba = np.zeros((len(positions), 4), dtype=np.float32)
+        rgba[:, 0], rgba[:, 3] = entry["vertex_wear"], 1
+        colors.data.foreach_set("color", rgba.ravel())
         mesh.color_attributes.active_color = colors
-    materials = [entry["material"], *entry.get("extra_materials", ())] if "material" in entry else []
+    materials = entry_materials(entry)
     for material in materials:
-        if glb_slots is not None:
-            surface = bpy.data.materials.new(f"MSlot_{len(glb_slots):08d}")
-            glb_slots[surface.name] = material
-            mesh.materials.append(surface)
-            continue
-        surface = bpy.data.materials.new(material.get("name") or entry.get("name", "MeshShade Material"))
-        surface.diffuse_color = (*material["color"], 1)
-        surface.roughness = material["roughness"]
-        surface.metallic = material["metallic"]
-        surface.use_nodes = True
-        nodes, links = surface.node_tree.nodes, surface.node_tree.links
-        principled = nodes.get("Principled BSDF")
-        principled.inputs["Base Color"].default_value = surface.diffuse_color
-        principled.inputs["Roughness"].default_value = surface.roughness
-        principled.inputs["Metallic"].default_value = surface.metallic
-        maps = material.get("maps") or {}
-
-        def texture(channel, color_space="Non-Color"):
-            node = nodes.new("ShaderNodeTexImage")
-            node.image = bpy.data.images.load(maps[channel], check_existing=True)
-            node.image.colorspace_settings.name = color_space
-            node.image.pack()
-            return node.outputs["Color"]
-
-        if "base_color" in maps:
-            base_color = texture("base_color", "sRGB")
-            links.new(base_color, principled.inputs["Base Color"])
-            if "decal_opacity" in material:
-                alpha = base_color.node.outputs["Alpha"]
-                if material["decal_opacity"] != 1:
-                    factor = nodes.new("ShaderNodeMath")
-                    factor.operation = "MULTIPLY"
-                    links.new(alpha, factor.inputs[0])
-                    factor.inputs[1].default_value = material["decal_opacity"]
-                    alpha = factor.outputs[0]
-                links.new(alpha, principled.inputs["Alpha"])
-                if hasattr(surface, "surface_render_method"):
-                    surface.surface_render_method = "BLENDED"
-                else:
-                    surface.blend_method = "BLEND"
-                surface.use_backface_culling = False
-        if "emissive" in maps:
-            links.new(texture("emissive", "sRGB"), principled.inputs["Emission Color"])
-            principled.inputs["Emission Strength"].default_value = material.get("emissive_strength", 1)
-        if "orm" in maps:
-            channels = nodes.new("ShaderNodeSeparateColor")
-            links.new(texture("orm"), channels.inputs["Color"])
-            links.new(channels.outputs["Green"], principled.inputs["Roughness"])
-            links.new(channels.outputs["Blue"], principled.inputs["Metallic"])
-            # Blender's glTF exporter reads occlusion from this named group input.
-            group = bpy.data.node_groups.get("glTF Material Output")
-            if group is None:
-                group = bpy.data.node_groups.new("glTF Material Output", "ShaderNodeTree")
-                group.interface.new_socket(name="Occlusion", in_out="INPUT", socket_type="NodeSocketFloat")
-            output = nodes.new("ShaderNodeGroup")
-            output.node_tree = group
-            links.new(channels.outputs["Red"], output.inputs["Occlusion"])
-        if "normal" in maps:
-            normal = nodes.new("ShaderNodeNormalMap")
-            color = texture("normal")
-            if maps.get("directx_normal", False):
-                separate = nodes.new("ShaderNodeSeparateColor")
-                combine = nodes.new("ShaderNodeCombineColor")
-                inverse = nodes.new("ShaderNodeMath")
-                inverse.operation = "SUBTRACT"
-                inverse.inputs[0].default_value = 1
-                links.new(color, separate.inputs["Color"])
-                links.new(separate.outputs["Green"], inverse.inputs[1])
-                links.new(inverse.outputs[0], combine.inputs["Green"])
-                for channel in ("Red", "Blue"):
-                    links.new(separate.outputs[channel], combine.inputs[channel])
-                color = combine.outputs[0]
-            links.new(color, normal.inputs["Color"])
-            links.new(normal.outputs["Normal"], principled.inputs["Normal"])
-        mesh.materials.append(surface)
+        mesh.materials.append(create_material(material, name, glb_slots, textures))
     if "face_materials" in entry:
-        slots = entry["face_materials"]
-        if not use_polygons and entry.get("face_sizes"):
-            slots = [slot for slot, size in zip(slots, entry["face_sizes"]) for _ in range(size - 2)]
+        slots = np.asarray(entry["face_materials"], dtype=np.int32)
+        if not use_polygons and entry.get("face_sizes") is not None:
+            slots = np.repeat(slots, np.asarray(entry["face_sizes"]) - 2)
         if len(slots) != len(mesh.polygons):
             raise ValueError("Material assignments do not match polygons")
         # Blender edits need real slots for BMesh and evaluated modifiers to retain the indices.
         if not materials:
-            for i in range(max(slots) + 1):
+            for i in range(slots.max() + 1):
                 mesh.materials.append(bpy.data.materials.new(f"Slot {i}"))
         mesh.polygons.foreach_set("material_index", slots)
         mesh.update()
@@ -167,35 +228,100 @@ def mesh_object(entry, weld=False, use_polygons=False, glb_slots=None):
         try:
             bm.from_mesh(mesh)
             bmesh.ops.remove_doubles(bm, verts=list(bm.verts), dist=1e-6)
-            bmesh.ops.recalc_face_normals(bm, faces=list(bm.faces))
+            if not keep_winding:
+                bmesh.ops.recalc_face_normals(bm, faces=list(bm.faces))
             bm.to_mesh(mesh)
         finally:
             bm.free()
     return obj
 
 
-def polygon_loops(mesh):
-    if not any(poly.loop_total == 4 for poly in mesh.polygons):
-        yield from ((tuple(triangle.loops), triangle.material_index) for triangle in mesh.loop_triangles)
-        return
-    by_polygon = {}
-    for triangle in mesh.loop_triangles:
-        by_polygon.setdefault(triangle.polygon_index, []).append(tuple(triangle.loops))
-    for polygon in mesh.polygons:
-        if polygon.loop_total == 4:
-            loops = tuple(polygon.loop_indices)
-            a, b = by_polygon[polygon.index]
-            if loops[0] not in set(a).intersection(b):
-                loops = loops[1:] + loops[:1]
-            yield loops, polygon.material_index
-        else:
-            for loops in by_polygon[polygon.index]:
-                yield loops, polygon.material_index
+def linked_object(entry, source, original, glb_slots, textures):
+    """Another placement of the same mesh data. Different materials belong to the object."""
+    obj = bpy.data.objects.new(entry.get("name", "Mesh"), source.data)
+    bpy.context.collection.objects.link(obj)
+    place(obj, entry)
+    materials = entry_materials(entry)
+    if materials != entry_materials(original):
+        for slot, material in zip(obj.material_slots, materials):
+            slot.link = "OBJECT"
+            slot.material = create_material(material, entry.get("name", "Mesh"), glb_slots, textures)
+    return obj
 
 
-def extract(source, use_uv=True, original=False, transform=None, keep_normals=True):
-    evaluated = None if original else source.evaluated_get(bpy.context.evaluated_depsgraph_get())
+def polygon_corners(mesh):
+    """Corners of each exported face (a triangle or a quad), their count, and the material slots."""
+    triangles = surface_data.read(mesh.loop_triangles, "loops", 3, np.int32)
+    slots = surface_data.read(mesh.loop_triangles, "material_index", dtype=np.int32)
+    total = surface_data.read(mesh.polygons, "loop_total", dtype=np.int32)
+    polygon = surface_data.read(mesh.loop_triangles, "polygon_index", dtype=np.int32)
+    quads = total[polygon] == 4
+    if not quads.any():
+        return triangles.ravel(), np.full(len(triangles), 3), slots
+    first = np.flatnonzero(quads)[::2]
+    corners = surface_data.read(mesh.polygons, "loop_start", dtype=np.int32)[polygon[first]][:, None] + np.arange(4)
+    # Start from the diagonal Blender chose.
+    shared = (triangles[first] == corners[:, :1]).any(axis=1) & (triangles[first + 1] == corners[:, :1]).any(axis=1)
+    corners[~shared] = np.roll(corners[~shared], -1, axis=1)
+    keep = np.ones(len(triangles), dtype=bool)
+    keep[first + 1] = False
+    sizes = np.where(quads, 4, 3)[keep]
+    start = np.cumsum(sizes) - sizes
+    result = np.empty(sizes.sum(), dtype=np.int32)
+    single = sizes == 3
+    result[(start[single][:, None] + np.arange(3))] = triangles[~quads]
+    result[(start[~single][:, None] + np.arange(4))] = corners
+    return result, sizes, slots[keep]
+
+
+def shape_keys(source, mesh, loops, linear, unit):
+    """Read shape keys as offsets from the basis. The mesh must show the basis."""
+    keys = source.data.shape_keys
+    normal_matrix = np.array(linear.inverted_safe().transposed())
+    linear = np.array(linear)
+    vertices = surface_data.read(mesh.loops, "vertex_index", dtype=np.int32)[loops]
+    shapes = {}
+
+    def shape(key):
+        if key.name not in shapes:
+            normals = np.array(key.normals_split_get(), dtype=np.float32).reshape(-1, 3)[loops]
+            shapes[key.name] = surface_data.read(key.data, "co", 3)[vertices], normals
+        return shapes[key.name]
+
+    result, names = [], set()
+    for key in keys.key_blocks:
+        if key == keys.reference_key:
+            continue
+        points, normals = shape(key)
+        base, base_normals = shape(key.relative_key)
+        points = (points - base) @ linear.T * unit
+        normals = (surface_data.unit(normals @ normal_matrix.T) - surface_data.unit(base_normals @ normal_matrix.T))
+        points[np.abs(points) < 1e-7] = 0
+        normals[np.abs(normals) < 1e-4] = 0
+        rows = np.flatnonzero(points.any(axis=1) | normals.any(axis=1))
+        name, index = key.name[:120], 1
+        while name in names:
+            index += 1
+            name = f"{key.name[:120]} {index}"
+        names.add(name)
+        result.append({"name": name, "category": "AnatomicalSlider", "weight": source_weights[source.name_full][key.name],
+                       "deltas": [[i, p, n] for i, p, n in zip(rows.tolist(), points[rows].tolist(), normals[rows].tolist())]})
+    return result
+
+
+def extract(source, use_uv=True, original=False, transform=None, materials=None, edge_limit=None, normals=None,
+            evaluated=None):
+    """Describe a mesh for MeshShade.
+
+    edge_limit: the mesh was edited, so shade it again from the recorded hard edges.
+    normals: one normal per source vertex, for an edit that keeps the geometry.
+    evaluated: an instance from the dependency graph.
+    """
+    if evaluated is None and not original:
+        evaluated = source.evaluated_get(bpy.context.evaluated_depsgraph_get())
     mesh = source.data if original else evaluated.to_mesh()
+    if mesh is None:
+        return None
     try:
         mesh.calc_loop_triangles()
         if not mesh.loop_triangles:
@@ -206,69 +332,58 @@ def extract(source, use_uv=True, original=False, transform=None, keep_normals=Tr
         linear = matrix.to_3x3()
         unit = bpy.context.scene.unit_settings.scale_length
         reverse = linear.determinant() < 0
-        uv = mesh.uv_layers[0] if use_uv and mesh.uv_layers else None
-        uv1 = mesh.uv_layers[1] if use_uv and len(mesh.uv_layers) > 1 else None
-        colors = mesh.color_attributes.active_color
-        secondary, rgba = [], []
         entry = {"name": source.name, "position": tuple(matrix.translation * unit)}
-        sizes, indices = [], []
-        # Import split normals along with UVs. Keep source indices for rig weights.
-        custom = keep_normals and mesh.has_custom_normals and hasattr(mesh, "corner_normals")
-        if custom:
-            normal_matrix = linear.inverted_safe().transposed()
-            normals = []
-        split = uv or custom or colors is not None
-        if split:
-            positions, coordinates, mapped, source_indices = [], [], {}, []
+        loops, sizes, slots = polygon_corners(mesh)
+        if reverse:
+            start = np.cumsum(sizes) - sizes
+            last = np.repeat(start + sizes, sizes) - (np.arange(len(loops)) - np.repeat(start, sizes))
+            last[start] = start
+            loops = loops[last]
+        vertices = surface_data.read(mesh.loops, "vertex_index", dtype=np.int32)[loops]
+        channels = {}
+        if use_uv:
+            for key, layer in zip(("uv", "uv1", "uv2", "uv3"), mesh.uv_layers):
+                channels[key] = surface_data.read(layer.uv, "vector", 2)[loops]
+        colors = mesh.color_attributes.active_color
+        if colors is not None:
+            values = surface_data.read(colors.data, "color", 4)
+            channels["colors"] = np.clip(values[loops if colors.domain == "CORNER" else vertices], 0, 1)
+        authored = edge_limit is None and normals is None and mesh.has_custom_normals
+        if normals is not None:
+            shading = normals[vertices]
+        elif edge_limit is not None:
+            shading = surface_data.fan_normals(mesh, lambda m, corners, a, b:
+                surface_data.hard_edges(m, corners, a, b, edge_limit))[loops]
+        elif authored:
+            shading = surface_data.read(mesh.corner_normals, "vector", 3)[loops]
+        elif mesh.normals_domain != "POINT" or channels:
+            shading = surface_data.fan_normals(mesh, surface_data.flagged_edges)[loops]
         else:
-            positions = [tuple((linear @ vert.co) * unit) for vert in mesh.vertices]
-            source_indices = list(range(len(positions)))
-        slots = []
-        for polygon, slot in polygon_loops(mesh):
-            if len(mesh.materials) > 1:
-                slots.append(slot)
-            loops = (polygon[0], *reversed(polygon[1:])) if reverse else polygon
-            face = []
-            for index in loops:
-                vertex = mesh.loops[index].vertex_index
-                if split:
-                    texcoord = tuple(uv.uv[index].vector) if uv else None
-                    normal = tuple((normal_matrix @ mesh.corner_normals[index].vector).normalized()) if custom else None
-                    second = tuple(uv1.uv[index].vector) if uv1 else None
-                    color = None
-                    if colors is not None:
-                        color = tuple(max(0., min(1., c)) for c in
-                                      colors.data[index if colors.domain == "CORNER" else vertex].color)
-                    key = (vertex, texcoord, normal, second, color)
-                    if key not in mapped:
-                        mapped[key] = len(positions)
-                        positions.append(tuple((linear @ mesh.vertices[vertex].co) * unit))
-                        if uv:
-                            coordinates.append(texcoord)
-                        if custom:
-                            normals.append(normal)
-                        if second is not None:
-                            secondary.append(second)
-                        if color is not None:
-                            rgba.append(color)
-                        source_indices.append(vertex)
-                    face.append(mapped[key])
-                else:
-                    face.append(vertex)
-            sizes.append(len(face))
-            indices.extend(face[:3])
-            if len(face) == 4:
-                indices.extend((face[0], face[2], face[3]))
-        if custom:
-            entry["normals"] = normals
-        if uv:
-            entry["uv"] = coordinates
-        if secondary:
-            entry["uv1"] = secondary
-        if rgba:
-            entry["colors"] = rgba
-        if 4 in sizes:
+            shading = None
+        if shading is not None:
+            normal_matrix = np.array(linear.inverted_safe().transposed())
+            channels["normals"] = surface_data.unit(shading @ normal_matrix.T).astype(np.float32)
+        if channels:
+            for key in channels:
+                channels[key] = channels[key] + np.float32(0)  # Negative zeros compare equal.
+            corner, indices = surface_data.first_unique([vertices, *channels.values()])
+            for key, values in channels.items():
+                entry[key] = values[corner]
+            source_indices = vertices[corner]
+        else:
+            source_indices, indices = np.arange(len(mesh.vertices)), vertices
+            corner = None
+        points = surface_data.read(mesh.vertices, "co", 3)[source_indices].astype(np.float64)
+        positions = (points @ np.array(linear).T * unit).astype(np.float32)
+        quads = sizes == 4
+        if quads.any():
+            start = np.cumsum(sizes) - sizes
+            width = np.where(quads, 6, 3)
+            position = np.arange(width.sum()) - np.repeat(np.cumsum(width) - width, width)
+            indices = indices[np.repeat(start, width) + np.array((0, 1, 2, 0, 2, 3))[position]]
             entry["face_sizes"] = sizes
+        if "normals" in entry and not authored and not surface_data.needs_normals(positions, indices, entry["normals"]):
+            del entry["normals"]
         entry.update(positions=positions, indices=indices)
         if len(positions) > 0xFFFFFFFF:
             raise ValueError(f"Mesh exceeds the document limit after splitting UV seams: {source.name}")
@@ -277,73 +392,98 @@ def extract(source, use_uv=True, original=False, transform=None, keep_normals=Tr
             # Restore the author's index order before remapping weights and morphs.
             order = mesh.attributes.get("_MS_VERTEX") if source.data.get("MeshShadeVertexOrder") else None
             if order is not None:
-                original_ids = [int(order.data[v].value) for v in source_indices]
-                columns = [k for k in ("positions", "normals", "uv", "uv1", "colors") if k in entry]
+                original_ids = surface_data.read(order.data, "value")[source_indices].astype(np.int64).tolist()
+                columns = [k for k in ("positions", "normals", "uv", "uv1", "uv2", "uv3", "colors") if k in entry]
+                rows = {k: entry[k].tolist() for k in columns}
                 permutation, remap = [], [0] * len(source_indices)
                 previous = None
                 for i in sorted(range(len(source_indices)), key=original_ids.__getitem__):
-                    key = (original_ids[i], *(entry[k][i] for k in columns))
+                    key = (original_ids[i], *(rows[k][i] for k in columns))
                     if key != previous:
                         permutation.append(i)
                         previous = key
                     remap[i] = len(permutation) - 1
                 for k in columns:
-                    entry[k] = [entry[k][i] for i in permutation]
-                source_indices = [source_indices[i] for i in permutation]
-                entry["indices"] = [remap[i] for i in indices]
+                    entry[k] = entry[k][permutation]
+                source_indices = source_indices[permutation]
+                entry["indices"] = np.array(remap)[indices]
             names, weights, categories = json.loads(source.data["MeshShadeMorphs"])
             if "MeshShadeWeights" in source:
                 weights = json.loads(source["MeshShadeWeights"])
             if len(names) != len(weights):
                 raise ValueError("Inconsistent morph weights on glTF node")
             entry["morphs"] = []
-            normal_matrix = linear.inverted_safe().transposed()
+            normal_matrix = np.array(linear.inverted_safe().transposed())
+            rest = surface_data.read(mesh.vertex_normals, "vector", 3)[source_indices]
             # Deltas share the normalization factor of the transformed rest normal.
-            lengths = [max(1e-10, (normal_matrix @ v.normal).length) for v in mesh.vertices]
+            lengths = np.maximum(1e-10, np.linalg.norm(rest @ normal_matrix.T, axis=1))[:, None]
 
-            def offset(layer, index):
+            def offsets(name, matrix):
+                layer = mesh.attributes.get(name)
                 if layer is None:
-                    return Vector((0, 0, 0))
-                x, y, z = layer.data[index].vector
-                return Vector((x, -z, y))
+                    return np.zeros((len(source_indices), 3))
+                values = surface_data.read(layer.data, "vector", 3)[source_indices].astype(np.float64)
+                return np.column_stack((values[:, 0], -values[:, 2], values[:, 1])) @ matrix.T
 
             for k, (name, weight) in enumerate(zip(names, weights)):
-                dp = mesh.attributes.get(f"_MS_POSITION_{k}")
-                dn = mesh.attributes.get(f"_MS_NORMAL_{k}")
-                rows = []
-                for i, vertex in enumerate(source_indices):
-                    position = (linear @ offset(dp, vertex)) * unit
-                    normal = (normal_matrix @ offset(dn, vertex)) / lengths[vertex]
-                    if position.length_squared or normal.length_squared:
-                        rows.append([i, tuple(position), tuple(normal)])
-                entry["morphs"].append({"name": name, "category": categories[k], "weight": weight, "deltas": rows})
+                shift = offsets(f"_MS_POSITION_{k}", np.array(linear)) * unit
+                turn = offsets(f"_MS_NORMAL_{k}", normal_matrix) / lengths
+                rows = np.flatnonzero(shift.any(axis=1) | turn.any(axis=1))
+                entry["morphs"].append({"name": name, "category": categories[k], "weight": weight, "deltas": [
+                    [i, p, n] for i, p, n in zip(rows.tolist(), shift[rows].tolist(), turn[rows].tolist())]})
+        elif source.name_full in source_weights:
+            if corner is None:
+                # Any corner of a vertex has its normal.
+                corner = np.zeros(len(source_indices), dtype=np.int64)
+                corner[vertices] = np.arange(len(vertices))
+            entry["morphs"] = shape_keys(source, mesh, loops[corner], linear, unit)
         if original:
             entry["_source_indices"] = source_indices
         if mesh.materials:
-            materials = [{"name": mat.name, "color": tuple(mat.diffuse_color[:3]),
-                          "roughness": mat.roughness, "metallic": mat.metallic} if mat else
-                         {"color": (0.8, 0.8, 0.8), "roughness": 0.5, "metallic": 0}
-                         for mat in mesh.materials]
-            entry["material"] = materials[0]
-            if slots:
-                entry["extra_materials"] = materials[1:]
-                entry["face_materials"] = slots
+            table = evaluated.material_slots if evaluated is not None and len(evaluated.material_slots) else mesh.materials
+            table = [slot.material if hasattr(slot, "material") else slot for slot in table]
+            described = [materials.read(mat) if materials else
+                         {"name": mat.name, "color": (.8, .8, .8), "roughness": .5, "metallic": 0} if mat else
+                         {"color": (.8, .8, .8), "roughness": .5, "metallic": 0} for mat in table]
+            entry["material"] = described[0]
+            if len(described) > 1:
+                entry["extra_materials"] = described[1:]
+                entry["face_materials"] = np.minimum(slots, len(described) - 1)
         return entry
     finally:
         if evaluated is not None:
             evaluated.to_mesh_clear()
 
 
-def pose_values(matrix, units):
+MIRROR = Matrix.Diagonal((-1, 1, 1, 1))
+
+
+def pose_values(matrix, units, label):
     position, rotation, scale = matrix.decompose()
     if min(scale) < .001 or max(scale) > 1000:
-        raise ValueError("Negative, collapsed or oversized scale in an animated transform")
+        warn(f"{label}: negative, collapsed or oversized animated scale limited to .001-1000")
+        scale = Vector(min(1000, max(.001, abs(v))) for v in scale)
     return {"position": tuple(position * units), "rotation": tuple(math.degrees(v) for v in rotation.to_euler("XYZ")),
             "scale": tuple(scale)}
 
 
-def motion_ranges(target):
-    data = target.animation_data
+def influences(target):
+    """The object, its parents and the targets of its constraints."""
+    found, pending = [], [target]
+    while pending:
+        obj = pending.pop()
+        if obj is None or obj in found:
+            continue
+        found.append(obj)
+        pending.append(obj.parent)
+        bones = obj.pose.bones if obj.type == "ARMATURE" and obj.pose else ()
+        for owner in (obj, *bones):
+            pending.extend(getattr(constraint, "target", None) for constraint in owner.constraints if not constraint.mute)
+    return found
+
+
+def own_ranges(obj):
+    data = obj.animation_data
     if not data:
         return []
     ranges = [tuple(data.action.frame_range)] if data.action else []
@@ -353,15 +493,64 @@ def motion_ranges(target):
     return ranges
 
 
-def import_armature(obj, skeleton, units):
+def motion_ranges(target):
+    return [times for obj in influences(target) for times in own_ranges(obj)]
+
+
+def used_actions(objects):
+    actions = set()
+    for obj in objects:
+        blocks = [obj, obj.data.shape_keys if obj.type == "MESH" else None]
+        for data in (block.animation_data for block in blocks if block is not None):
+            if data:
+                actions.add(data.action)
+                actions.update(strip.action for track in data.nla_tracks if not track.mute for strip in track.strips)
+    return actions - {None}
+
+
+def clip_name(action, objects):
+    """FBX names its actions object|clip|layer, and Blender repeats the object in the clip."""
+    parts = action.name.split("|")
+    if parts[0] not in objects:
+        return action.name
+    while len(parts) > 1 and parts[0] in objects:
+        parts.pop(0)
+    return parts[0]
+
+
+def select_clip(scene, wanted):
+    """Assign the requested clip, and list those that stay out of the single MeshShade timeline."""
+    objects = {obj.name: obj for obj in scene.objects}
+    clips = {}
+    for action in bpy.data.actions:
+        clips.setdefault(clip_name(action, objects), []).append(action)
+    if wanted is not None:
+        if wanted not in clips:
+            raise ValueError(f"No clip named {wanted}. Available: {', '.join(sorted(clips)) or 'none'}")
+        for action in clips[wanted]:
+            owner = objects.get(action.name.split("|")[0]) if "|" in action.name else None
+            owners = [owner] if owner else [o for o in scene.objects if o.type == "ARMATURE"] or [
+                o for o in scene.objects if own_ranges(o)]
+            for obj in owners:
+                data = obj.animation_data or obj.animation_data_create()
+                for track in data.nla_tracks:
+                    track.mute = True
+                data.action = action
+                if data.action_slot is None and data.action_suitable_slots:
+                    data.action_slot = data.action_suitable_slots[0]
+    used = {clip_name(action, objects) for action in used_actions(scene.objects)}
+    ignored = sorted(set(clips) - used)
+    if ignored:
+        warn("Animation clips not imported (choose one with clip): " + ", ".join(ignored))
+
+
+def import_armature(obj, skeleton, units, materials):
     relative = skeleton.matrix_world.inverted_safe() @ obj.matrix_world
     # Preserve the rest surface and loop UVs so sampled poses and weights use the same vertex indices.
-    entry = extract(obj, original=True, transform=relative)
+    entry = extract(obj, original=True, transform=relative, materials=materials)
     if not entry:
         return None
     bones = list(skeleton.data.bones)
-    if not bones or len(bones) > 512:
-        raise ValueError("An imported armature must contain between 1 and 512 bones")
     identifiers = {bone.name: index + 1 for index, bone in enumerate(bones)}
     rig = {"bones": []}
     for bone in bones:
@@ -377,16 +566,16 @@ def import_armature(obj, skeleton, units):
     if groups:
         weights = []
         for index in source_indices:
-            influences = sorted(((item.weight, groups[item.group]) for item in obj.data.vertices[index].groups
-                                 if item.group in groups and item.weight > 0), reverse=True)[:8]
-            total = sum(weight for weight, _ in influences)
-            weights.append([value for weight, bone in influences for value in (bone, weight / total)])
+            strongest = sorted(((item.weight, groups[item.group]) for item in obj.data.vertices[int(index)].groups
+                                if item.group in groups and item.weight > 0), reverse=True)[:8]
+            total = sum(weight for weight, _ in strongest)
+            weights.append([value for weight, bone in strongest for value in (bone, weight / total)])
         rig["weights"] = weights
     entry["rig"] = rig
     return entry
 
 
-def sample_import_motion(scene, targets, frames, units, offset):
+def sample_import_motion(scene, targets, frames, units, offset, mirrored):
     def append(track, value, frame):
         track.append(dict(value, frame=frame + offset, interpolation="linear"))
 
@@ -402,14 +591,15 @@ def sample_import_motion(scene, targets, frames, units, offset):
         depsgraph = bpy.context.evaluated_depsgraph_get()
         for target, (placement, tracks) in collected.items():
             evaluated = target.evaluated_get(depsgraph)
-            append(placement, pose_values(evaluated.matrix_world, units), frame)
+            matrix = evaluated.matrix_world @ MIRROR if target in mirrored else evaluated.matrix_world
+            append(placement, pose_values(matrix, units, target.name), frame)
             for name, track in tracks.items():
                 joint = evaluated.pose.bones[name]
                 rest = joint.bone.matrix_local
                 relative = joint.matrix
                 if joint.parent:
                     relative = joint.parent.bone.matrix_local @ joint.parent.matrix.inverted_safe() @ relative
-                append(track, pose_values(rest.inverted_safe() @ relative, units), frame)
+                append(track, pose_values(rest.inverted_safe() @ relative, units, f"{target.name}, bone {name}"), frame)
     return {target: (placement[0], placement if motion(placement) else [],
                      {name: (track[0], track if motion(track) else []) for name, track in tracks.items()})
             for target, (placement, tracks) in collected.items()}
@@ -475,8 +665,11 @@ def import_scene(request):
     kind = path.suffix.lower()
     if kind in (".glb", ".gltf"):
         with tempfile.TemporaryDirectory() as work:
-            target, slots, report = prepare_import(path, Path(work), Path(request["image_directory"]))
-            result = read_scene(dict(request, path=str(target)))
+            target, slots, report = prepare_import(path, Path(work), Path(request["image_directory"]),
+                                                   clip=request.get("clip"), convert=decode_png)
+            for message in report["warnings"]:
+                warn(message)
+            result = read_scene(dict(request, path=str(target), clip=None))
             for entry in result["objects"]:
                 def restore(value):
                     key = value.get("name", "").split(".")[0]
@@ -488,16 +681,83 @@ def import_scene(request):
                 if "extra_materials" in entry:
                     entry["extra_materials"] = [restore(m) for m in entry["extra_materials"]]
             result["exchange"] = report
-            return result
-    result = read_scene(request)
-    if kind == ".fbx":
-        read_assembly(path, result, bpy.context.scene.objects)
+    else:
+        result = read_scene(request)
+        if kind == ".fbx":
+            read_assembly(path, result, bpy.context.scene.objects)
+    if warnings:
+        result["warnings"] = result.setdefault("exchange", {})["warnings"] = sorted(
+            {*warnings, *result.get("exchange", {}).get("warnings", ())})
+    elif result.get("exchange", {}).get("warnings"):
+        result["warnings"] = result["exchange"]["warnings"]
     return result
+
+
+def smooth_by_angle(mesh):
+    """Shade a format without smoothing data. Small angles belong to curved surfaces."""
+    mesh.shade_smooth()
+    mesh.set_sharp_from_angle(angle=math.radians(30))
+
+
+def show_basis(objects):
+    """Reset the shape keys that can be imported, so that their meshes are read at rest."""
+    for obj in objects:
+        keys = obj.data.shape_keys if obj.type == "MESH" else None
+        if keys is None or len(keys.key_blocks) < 2:
+            continue
+        if not keys.use_relative:
+            warn(f"{obj.name}: absolute shape keys are not supported, the current shape is imported")
+            continue
+        evaluated = obj.evaluated_get(bpy.context.evaluated_depsgraph_get())
+        mesh = evaluated.to_mesh()
+        same = len(mesh.vertices) == len(obj.data.vertices) and len(mesh.loops) == len(obj.data.loops)
+        evaluated.to_mesh_clear()
+        if not same:
+            warn(f"{obj.name}: shape keys are applied, a modifier changes the topology")
+            continue
+        if keys.animation_data and (keys.animation_data.action or keys.animation_data.drivers or keys.animation_data.nla_tracks):
+            warn(f"{obj.name}: the animation of shape keys is not imported, only their current weight")
+        source_weights[obj.name_full] = {key.name: 0. if key.mute else key.value for key in keys.key_blocks}
+        keys.animation_data_clear()
+        for key in keys.key_blocks:
+            key.value = 0
+        obj.show_only_shape_key = False
+
+
+def read_instances(limit, materials):
+    """Meshes placed by collection instances and geometry nodes."""
+    entries, ignored = [], 0
+    for instance in bpy.context.evaluated_depsgraph_get().object_instances:
+        obj = instance.object
+        if not instance.is_instance or obj.type not in GEOMETRY:
+            continue
+        if len(entries) >= limit:
+            ignored += 1
+            continue
+        parent = instance.parent.name if instance.parent else "Instance"
+        entry = read_object(obj.original, materials, evaluated=obj, transform=instance.matrix_world.copy())
+        if entry:
+            entry["name"] = f"{parent} {obj.name}"
+            entries.append(entry)
+        if instance.parent and motion_ranges(instance.parent.original):
+            warn(f"{parent}: the animation of an instance is not imported")
+    if ignored:
+        warn(f"{ignored} instances exceed the limit of {OBJECT_LIMIT} objects")
+    return entries
+
+
+def read_object(obj, materials, reader=extract, **options):
+    try:
+        return reader(obj, materials=materials, **options)
+    except (ValueError, RuntimeError, ArithmeticError) as error:
+        warn(f"{obj.name} was skipped: {error}")
+        return None
 
 
 def read_scene(request):
     path = str(Path(request["path"]).absolute())
     kind = Path(path).suffix.lower()
+    gltf = kind in (".glb", ".gltf")
     if kind == ".blend":
         bpy.ops.wm.open_mainfile(filepath=path, load_ui=False, use_scripts=False)
     else:
@@ -508,18 +768,36 @@ def read_scene(request):
         if kind not in readers:
             raise ValueError("Unsupported format. Choose BLEND, GLB, glTF, OBJ, STL, PLY or FBX")
         opts = {"colors_type": "LINEAR"} if kind == ".fbx" else {}
+        if gltf and "disable_bone_shape" in readers[kind].get_rna_type().properties:
+            opts["disable_bone_shape"] = True
         if "FINISHED" not in readers[kind](filepath=path, **opts):
             raise ValueError("Blender could not import the file")
     scene = bpy.context.scene
-    actors = [obj for obj in scene.objects if obj.type == "MESH" and not (kind == ".fbx" and obj.get("MeshShadeUCX"))]
-    if not request.get("animation", True):
-        return {"objects": [entry for obj in actors if (entry := extract(obj))]}
-    driven = [(obj, skeleton) for obj in actors if (skeleton := obj.find_armature())]
+    widgets = {bone.custom_shape for obj in scene.objects if obj.type == "ARMATURE" and obj.pose
+               for bone in obj.pose.bones if bone.custom_shape}
+    actors = [obj for obj in scene.objects if obj.type in GEOMETRY and obj not in widgets and
+              not (kind == ".fbx" and obj.get("MeshShadeUCX"))]
+    if kind in (".obj", ".stl", ".ply"):
+        for obj in actors:
+            if obj.type == "MESH" and not obj.data.has_custom_normals and (
+                    kind != ".obj" or not surface_data.read(obj.data.polygons, "use_smooth", dtype=bool).any()):
+                smooth_by_angle(obj.data)
+    materials = None if gltf else MaterialReader(request["image_directory"], warn)
+    animation = request.get("animation", True)
+    if animation:
+        select_clip(scene, request.get("clip"))
+    driven = [(obj, skeleton) for obj in actors if obj.type == "MESH" and (skeleton := obj.find_armature())] if animation else []
+    for obj, skeleton in list(driven):
+        problem = ("the armature is mirrored" if skeleton.matrix_world.determinant() < 0 else
+                   f"the armature has {len(skeleton.data.bones)} bones, the limit is 512" if len(skeleton.data.bones) > 512 else
+                   "the armature has no bones" if not skeleton.data.bones else None)
+        if problem:
+            warn(f"{obj.name} was imported without its rig: {problem}")
+            driven.remove((obj, skeleton))
     skeletal_meshes = {obj for obj, _ in driven}
-    animated_objects = [obj for obj in actors if obj not in skeletal_meshes and motion_ranges(obj)]
+    static = {obj for obj in actors if animation and obj.find_armature()} - skeletal_meshes
+    animated_objects = [obj for obj in actors if animation and obj not in skeletal_meshes | static and motion_ranges(obj)]
     targets = {skeleton for _, skeleton in driven} | set(animated_objects)
-    if not targets:
-        return {"objects": [entry for obj in actors if (entry := extract(obj))]}
     ranges = [times for target in targets for times in motion_ranges(target)]
     first = math.floor(min(begin for begin, _ in ranges)) if ranges else scene.frame_current
     last = math.ceil(max(end for _, end in ranges)) if ranges else first
@@ -527,37 +805,50 @@ def read_scene(request):
         # The scene preview range may include held frames outside the first and last keyed channels.
         first, last = min(first, scene.frame_start), max(last, scene.frame_end)
     offset = max(0, 1 - first)
-    count = sum(1 + (len(target.data.bones) if target.type == "ARMATURE" else 0) for target in targets)
-    if last + offset > 2400 or (last - first + 1) * count > 48_000:
-        raise ValueError("The imported animation has too many frames or animated tracks")
+    if ranges:
+        count = sum(1 + (len(target.data.bones) if target.type == "ARMATURE" else 0) for target in targets)
+        end = min(last, FRAME_LIMIT - offset, first + SAMPLE_LIMIT // count - 1)
+        if end < first:
+            warn(f"The animation starts after frame {FRAME_LIMIT} and was not imported")
+            ranges, last = [], first
+        elif end < last:
+            warn(f"The animation was cut at frame {end} of {last}")
+            last = end
+    if targets:
+        scene.frame_set(first)
+    show_basis(actors)
     units = scene.unit_settings.scale_length
-    scene.frame_set(first)
+    depsgraph = bpy.context.evaluated_depsgraph_get()
+    mirrored = {obj for obj in animated_objects if obj.evaluated_get(depsgraph).matrix_world.determinant() < 0}
     entries = []
     for obj, skeleton in driven:
-        entry = import_armature(obj, skeleton, units)
+        entry = read_object(obj, materials, lambda source, materials: import_armature(source, skeleton, units, materials))
         if entry:
             entries.append((entry, skeleton))
     for obj in actors:
         if obj not in skeletal_meshes:
-            entry = extract(obj, transform=Matrix.Identity(4) if obj in targets else None)
+            rest = (MIRROR if obj in mirrored else Matrix.Identity(4)) if obj in targets else None
+            entry = read_object(obj, materials, transform=rest)
             if entry:
                 entries.append((entry, obj))
-    samples = sample_import_motion(scene, targets, range(first, last + 1), units, offset)
-    for entry, target in entries:
-        if target not in samples:
-            continue
-        placement, keys, tracks = samples[target]
-        entry["placement"] = placement
-        if keys:
-            entry["keyframes"] = keys
-        for bone in entry.get("rig", {}).get("bones", ()):
-            pose, keys = tracks[bone["name"]]
-            bone["pose"] = pose
+    placed = read_instances(OBJECT_LIMIT - len(entries), materials)
+    if targets:
+        samples = sample_import_motion(scene, targets, range(first, last + 1), units, offset, mirrored)
+        for entry, target in entries:
+            if target not in samples:
+                continue
+            placement, keys, tracks = samples[target]
+            entry["placement"] = placement
             if keys:
-                bone["keys"] = keys
-    fps = min(120, max(1, round(scene.render.fps / scene.render.fps_base)))
-    result = {"objects": [entry for entry, _ in entries]}
+                entry["keyframes"] = keys
+            for bone in entry.get("rig", {}).get("bones", ()):
+                pose, keys = tracks[bone["name"]]
+                bone["pose"] = pose
+                if keys:
+                    bone["keys"] = keys
+    result = {"objects": [*(entry for entry, _ in entries), *placed]}
     if ranges:
+        fps = min(120, max(1, round(scene.render.fps / scene.render.fps_base)))
         result["timeline"] = {"first": first + offset, "last": last + offset, "fps": fps}
     return result
 
@@ -646,13 +937,24 @@ def export_scene(request):
     morphs = {}
     modules = []
     report = {}
+    target = Path(request["path"]).absolute()
+    folder = Path(tempfile.mkdtemp(dir=request["staging"]))
+    textures = request.get("textures")  # False leaves the maps out, absent refers to the original files.
+    if textures:
+        textures = TextureExport(folder, target.stem, warn)
+    created = []
     for entry in request["objects"]:
-        obj = mesh_object(entry, use_polygons=True, glb_slots=glb_slots)
+        if "linked" in entry:
+            original, first = request["objects"][entry["linked"]], created[entry["linked"]]
+            obj = linked_object(entry, first, original, glb_slots, textures)
+        else:
+            obj = mesh_object(entry, use_polygons=True, glb_slots=glb_slots, textures=textures)
+        created.append(obj)
         if entry.get("morphs") and gltf:
             if len(obj.data.vertices) > 2**24:
                 raise ValueError("Morph exchange exceeds exact float vertex indices")
             layer = obj.data.attributes.new("_MS_VERTEX", "FLOAT", "POINT")
-            layer.data.foreach_set("value", list(range(len(obj.data.vertices))))
+            layer.data.foreach_set("value", np.arange(len(obj.data.vertices), dtype=np.float32))
             for material in obj.data.materials:
                 morphs[material.name] = entry["morphs"]
         elif entry.get("morphs") and extension == ".blend":
@@ -670,8 +972,6 @@ def export_scene(request):
         animated |= animate(obj, entry.get("animation", ()))
     if timeline:
         scene.frame_set(scene.frame_start)
-    target = Path(request["path"]).absolute()
-    extension = target.suffix.lower()
     writers = {".blend": (bpy.ops.wm.save_as_mainfile, {"check_existing": False}),
                ".fbx": (bpy.ops.export_scene.fbx, {"bake_anim": False, "colors_type": "LINEAR",
                                                   "use_custom_props": True, "add_leaf_bones": False, "use_tspace": True}),
@@ -682,6 +982,10 @@ def export_scene(request):
     if extension not in writers:
         raise ValueError("Unsupported format. Choose BLEND, GLB, FBX, OBJ, STL or PLY")
     writer, options = writers[extension]
+    if textures and extension == ".fbx":
+        options.update(path_mode="COPY", embed_textures=True)
+    elif textures:
+        options.update(path_mode="STRIP", export_pbr_extensions=True)
     if gltf:
         if morphs:
             options["export_attributes"] = True
@@ -691,33 +995,63 @@ def export_scene(request):
         if "export_vertex_color" in writer.get_rna_type().properties:
             options["export_vertex_color"] = "ACTIVE"
         options["export_tangents"] = any("uv" in o for o in request["objects"])
-    # OBJ may also create a material sidecar. Move it adjacent to the mesh before promotion.
-    with tempfile.TemporaryDirectory(prefix=".meshshade-", dir=target.parent) as directory:
-        output = Path(directory) / target.name
-        if gltf:
-            output = output.with_suffix(".glb")
-        if "FINISHED" not in writer(filepath=str(output), **options):
-            raise ValueError("Blender could not export the scene")
-        mtl = output.with_suffix(".mtl")
-        if extension == ".obj" and mtl.exists():
-            os.replace(mtl, target.with_suffix(".mtl"))
-        if gltf:
-            report = finish_glb(output, glb_slots, morphs)
-            if extension == ".gltf":
-                embedded_gltf(output, output.with_suffix(".gltf"))
-                output = output.with_suffix(".gltf")
-        if modules:
-            manifest = target.with_suffix(".meshshade.json")
-            data = {"schema": "meshshade.fbx.v1", "units": "metre", "modules": modules,
-                    "sha256": hashlib.sha256(output.read_bytes()).hexdigest()}
-            staged = output.with_suffix(".meshshade.json")
-            staged.write_text(json.dumps(data, indent=2), encoding="utf-8")
-            report.update(manifest=str(manifest), sockets=sum(len(m["sockets"]) for m in modules),
-                          ucx=sum(len(m["ucx"]) for m in modules))
-        os.replace(output, target)
-        if modules:
-            os.replace(staged, manifest)
-    return {"exported": len(request["objects"]), "exchange": report}
+    output = folder / target.name
+    if gltf:
+        output = output.with_suffix(".glb")
+    if "FINISHED" not in writer(filepath=str(output), **options):
+        raise ValueError("Blender could not export the scene")
+    if gltf:
+        report = finish_glb(output, glb_slots, morphs)
+        if extension == ".gltf":
+            embedded_gltf(output, output.with_suffix(".gltf"))
+            output = output.with_suffix(".gltf")
+    files = [output]
+    if extension == ".obj" and output.with_suffix(".mtl").exists():
+        files.append(output.with_suffix(".mtl"))
+    if textures and textures.written():
+        # The mesh comes last in the list to replace: it must not refer to a missing file.
+        files = textures.written() + files[::-1]
+        report["textures"] = [str(target.parent / path.name) for path in textures.written()]
+    if modules:
+        manifest = target.with_suffix(".meshshade.json")
+        data = {"schema": "meshshade.fbx.v1", "units": "metre", "modules": modules,
+                "sha256": hashlib.sha256(output.read_bytes()).hexdigest()}
+        staged = output.with_suffix(".meshshade.json")
+        staged.write_text(json.dumps(data, indent=2), encoding="utf-8")
+        report.update(manifest=str(manifest), sockets=sum(len(m["sockets"]) for m in modules),
+                      ucx=sum(len(m["ucx"]) for m in modules))
+        files.append(staged)
+    replace_files(files, target.parent)
+    result = {"exported": len(request["objects"]), "exchange": report}
+    if warnings or report.get("warnings"):
+        result["warnings"] = report["warnings"] = sorted({*warnings, *report.get("warnings", ())})
+    return result
+
+
+def replace_files(files, folder):
+    """Publish the files of an export together. Restore the previous ones if any cannot be replaced."""
+    published = []
+    try:
+        for file in files:
+            target, backup = folder / file.name, None
+            if target.exists():
+                backup = file.with_name(file.name + ".previous")
+                try:
+                    os.link(target, backup)
+                except OSError:
+                    shutil.copy2(target, backup)
+            try:
+                os.replace(file, target)
+            except PermissionError as error:
+                raise ValueError(f"{target} cannot be replaced. Close the program that uses it") from error
+            published.append((target, backup))
+    except BaseException:
+        for target, backup in reversed(published):
+            if backup is None:
+                target.unlink(missing_ok=True)
+            else:
+                os.replace(backup, target)
+        raise
 
 
 def edit_bmesh(obj, action, request):
@@ -846,13 +1180,15 @@ def edit_bmesh(obj, action, request):
 
 def editing_polygons(request):
     sizes = request["mesh"].get("face_sizes")
-    if not sizes:
+    if sizes is None:
         return False, request
     triangles = set(request.get("faces", ()))
     selected_edges = {tuple(sorted(edge)) for edge in request.get("edges", ())}
     faces, first, offset = [], 0, 0
-    indices = request["mesh"]["indices"]
-    for polygon, size in enumerate(sizes):
+    if not triangles and not selected_edges:
+        return True, request
+    indices = np.asarray(request["mesh"]["indices"]).tolist()
+    for polygon, size in enumerate(np.asarray(sizes).tolist()):
         width = 2 if size == 4 else 1
         picked = sum(first + i in triangles for i in range(width))
         if 0 < picked < width:
@@ -875,8 +1211,8 @@ def edit_mesh(request):
                "weld", "smooth", "recalculate_normals", "bridge_edges", "fill_holes", "loop_cut"}
     edge_bevel = action == "bevel" and "edges" in request
     use_polygons, request = editing_polygons(request)
-    obj = mesh_object(request["mesh"], weld=not edge_bevel and action not in indexed | {"uv", "decimate"},
-                      use_polygons=use_polygons)
+    obj = mesh_object(request["mesh"], weld=not edge_bevel and action not in indexed | {"uv"},
+                      use_polygons=use_polygons, shading=action != "remesh", keep_winding=action == "decimate")
     select(obj)
     if action in indexed or action == "bisect" or edge_bevel:
         edit_bmesh(obj, action, request)
@@ -922,14 +1258,20 @@ def edit_mesh(request):
         modifier = obj.modifiers.new("Catmull-Clark", "SUBSURF")
         modifier.levels = int(levels)
     elif action in {"union", "cut", "intersect"}:
-        target = mesh_object(request["operand"], weld=True)
+        target = mesh_object(request["operand"], weld=True, shading=True)
         modifier = obj.modifiers.new("Boolean", "BOOLEAN")
         modifier.operation = {"union": "UNION", "cut": "DIFFERENCE", "intersect": "INTERSECT"}[action]
         modifier.solver = "EXACT"
         modifier.object = target
     else:
         raise ValueError("Unknown Blender mesh operation")
-    result = extract(obj, use_uv=action != "remesh", keep_normals=False)
+    if action == "uv" and "normals" in request["mesh"]:
+        shading = {"normals": np.asarray(request["mesh"]["normals"], dtype=np.float32)}
+    else:
+        # A bevel with several segments and a subdivision are meant to look round.
+        rounded = action == "bevel" and request.get("segments", 3) > 1
+        shading = {"edge_limit": 180 if action in ("subdivision", "remesh") else 60 if rounded else 30}
+    result = extract(obj, use_uv=action != "remesh", **shading)
     if not result:
         raise ValueError("Operation produced an empty mesh")
     return result
@@ -944,18 +1286,79 @@ def auto_retopology(request):
                 use_preserve_boundary=request.get("preserve_boundary", True), smooth_normals=True)
     if "FINISHED" not in result:
         raise ValueError("QuadriFlow could not remesh this surface. Use a manifold target.")
-    entry = extract(obj, use_uv=False, keep_normals=False)
+    entry = extract(obj, use_uv=False, edge_limit=180)
     if not entry or 4 not in entry.get("face_sizes", ()):
         raise ValueError("QuadriFlow did not produce a quad mesh")
     return entry
 
 
-if __name__ == "__main__":
-    source, result = (Path(arg) for arg in sys.argv[sys.argv.index("--") + 1:])
+def load_arrays(value, binary):
+    """Resolve {"$array": [type, offset, rows, columns]}, see workers.cpp."""
+    if isinstance(value, dict):
+        if "$array" in value:
+            kind, offset, rows, columns = value["$array"]
+            array = np.frombuffer(binary, dtype=kind, count=rows * columns, offset=offset)
+            return array.reshape(rows, columns) if columns > 1 else array
+        return {key: load_arrays(item, binary) for key, item in value.items()}
+    if isinstance(value, list) and value and isinstance(value[0], (dict, list)):
+        return [load_arrays(item, binary) for item in value]
+    return value
+
+
+def store_arrays(value, binary):
+    if isinstance(value, np.ndarray):
+        array = np.ascontiguousarray(value, dtype="<f4" if value.dtype.kind == "f" else "<u4")
+        if array.dtype.kind == "f" and not np.isfinite(array).all():
+            raise ValueError("The mesh contains invalid coordinates")
+        offset = len(binary)
+        binary += array.tobytes()
+        return {"$array": [array.dtype.str, offset, len(array), array.shape[1] if array.ndim > 1 else 1]}
+    if isinstance(value, dict):
+        return {key: store_arrays(item, binary) for key, item in value.items()}
+    if isinstance(value, (list, tuple)) and value and isinstance(value[0], (dict, list, tuple, np.ndarray)):
+        return [store_arrays(item, binary) for item in value]
+    return value
+
+
+def run(source, target, staging=None):
+    """Execute one request. Return the size of its arrays."""
+    warnings.clear()
+    source_weights.clear()
+    binary, loaded = bytearray(), 0
     try:
-        request = json.loads(source.read_text(encoding="utf-8"))
+        arrays = source.with_suffix(".bin")
+        data = arrays.read_bytes() if arrays.exists() else b""
+        loaded = len(data)
+        request = load_arrays(json.loads(source.read_text(encoding="utf-8")), data)
+        if staging:
+            request["staging"] = str(staging)
         actions = {"import": import_scene, "export": export_scene, "edit": edit_mesh, "retopology": auto_retopology}
-        response = {"result": actions[request["action"]](request)}
+        response = {"result": store_arrays(actions[request["action"]](request), binary)}
     except Exception as error:
         response = {"error": f"{type(error).__name__}: {error}"}
-    result.write_text(json.dumps(response, allow_nan=False, separators=(",", ":")), encoding="utf-8")
+    if "error" not in response:
+        target.with_suffix(".bin").write_bytes(binary)
+    target.write_text(json.dumps(response, allow_nan=False, separators=(",", ":")), encoding="utf-8")
+    return loaded + len(binary)
+
+
+def serve():
+    """Run one job per line. MeshShade keeps this process for a short time, see workers.cpp."""
+    for line in sys.stdin.buffer:
+        job = json.loads(line)
+        size = run(Path(job["request"]), Path(job["result"]), job.get("staging"))
+        leave = size > 128 * 1024 * 1024
+        sys.stdout.flush()
+        os.write(1, b"\nMeshShadeResult " + (b"exit" if leave else b"done") + b"\n")
+        if leave:
+            return
+        # Load the factory scene after replying: the next job starts like a new process.
+        bpy.ops.wm.read_homefile(use_factory_startup=True)
+
+
+if __name__ == "__main__":
+    arguments = sys.argv[sys.argv.index("--") + 1:]
+    if arguments == ["--serve"]:
+        serve()
+    else:
+        run(*(Path(arg) for arg in arguments))

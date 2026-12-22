@@ -76,7 +76,7 @@ CanonicalReport verify_canonical(const Mesh& ref, const Mesh& mesh, float tolera
     CanonicalReport report;
     report.vertex_count = ref.vertices.size() == mesh.vertices.size();
     report.vertex_order = same_topology(ref, mesh);
-    report.uv_count = has_uv(ref) == has_uv(mesh) && ref.uv1.size() == mesh.uv1.size() &&
+    report.uv_count = has_uv(ref) == has_uv(mesh) && std::ranges::all_of(Mesh::extra_uvs(), [&](auto layer) { return (ref.*layer).size() == (mesh.*layer).size(); }) &&
         (!has_uv(ref) || report.vertex_count);
     if (!report.vertex_count) return report;
 
@@ -105,7 +105,7 @@ CanonicalReport verify_canonical(const Mesh& ref, const Mesh& mesh, float tolera
     std::vector<Index> welded(n), mirror(n, UINT32_MAX);
     const auto diff_uv = [&](std::size_t i) {
         return ref.vertices[i].uv != mesh.vertices[i].uv ||
-               (report.uv_count && !ref.uv1.empty() && ref.uv1[i] != mesh.uv1[i]);
+               (report.uv_count && std::ranges::any_of(Mesh::extra_uvs(), [&](auto layer) { return !(ref.*layer).empty() && (ref.*layer)[i] != (mesh.*layer)[i]; }));
     };
     bool moved = false;
     for (Index i = 0; i < n; ++i) {
@@ -118,7 +118,7 @@ CanonicalReport verify_canonical(const Mesh& ref, const Mesh& mesh, float tolera
         if (j == UINT32_MAX) {
             cells[cell(a.position)].push_back(i);
             j = i;
-        } else if (a.uv != ref.vertices[j].uv || (!ref.uv1.empty() && ref.uv1[i] != ref.uv1[j])) {
+        } else if (a.uv != ref.vertices[j].uv || std::ranges::any_of(Mesh::extra_uvs(), [&](auto layer) { return !(ref.*layer).empty() && (ref.*layer)[i] != (ref.*layer)[j]; })) {
             if (diff_uv(i) || diff_uv(j) || !report.uv_count ||
                 glm::length(b.position - mesh.vertices[j].position) > tolerance) ++report.broken_seams;
         }

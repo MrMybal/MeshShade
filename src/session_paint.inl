@@ -104,7 +104,7 @@ PaintLayer& add_paint_layer(PaintStack& stack, std::string name) {
 void mirror_paint_dab(std::vector<PaintDab>& dabs, PaintDab point, unsigned symmetry) {
     for (unsigned mirror = 0; mirror < 8; ++mirror) {
         if (mirror & ~symmetry) continue;
-        if (dabs.size() >= 512) throw Error("PaintStroke", "Too many mirrored brush samples");
+        if (dabs.size() >= 16384) throw Error("PaintStroke", "Too many mirrored brush samples");
         const glm::vec3 sign(mirror & 1 ? -1.f : 1.f, mirror & 2 ? -1.f : 1.f, mirror & 4 ? -1.f : 1.f);
         dabs.push_back({point.center * sign, point.normal * sign, point.pressure});
     }
@@ -119,14 +119,14 @@ std::shared_ptr<const PaintLayers> apply_paint_dabs(const Object& source, const 
     std::span<const PaintDab> dabs, const cymcp::Cancellation& cancel) {
     auto stroke = paint_settings(params);
     const auto* target = target_paint_pixels(target_material(source, params), params);
-    if (!params.contains("channels")) return paint_surface(*source.mesh, target, dabs, stroke, cancel, paint_target(source, params));
+    if (!params.contains("channels")) return paint_surface(source.mesh, target, dabs, stroke, cancel, paint_target(source, params));
     if (stroke.brush != PaintBrush::deposit || params.at("channels").empty())
         throw Error("PaintChannels", "Choose at least one PBR channel for a material deposit");
     std::shared_ptr<const PaintLayers> result;
     for (const auto& [name, value] : params.at("channels").items()) {
         stroke.channel = paint_channel(name);
         stroke.value = vector(value, 0, 1);
-        result = paint_surface(*source.mesh, result ? result.get() : target, dabs, stroke, cancel, paint_target(source, params));
+        result = paint_surface(source.mesh, result ? result.get() : target, dabs, stroke, cancel, paint_target(source, params));
     }
     return result;
 }
@@ -186,7 +186,7 @@ void Session::register_paint() {
     brush_fields["channels"] = arguments(std::move(values), {});
     auto uv_fields = brush_fields;
     const auto material_channels = brush_fields.at("channels");
-    brush_fields["dabs"] = {{"type", "array"}, {"items", dab}, {"minItems", 1}, {"maxItems", 256}};
+    brush_fields["dabs"] = {{"type", "array"}, {"items", dab}, {"minItems", 1}, {"maxItems", 4096}};
     tools_.add({"paint.stroke", "Project one pressure-sensitive PBR stroke onto a mesh in local metres.",
         arguments(std::move(brush_fields), {"id", "channel", "radius", "dabs"}), {{"type", "object"}}, false,
         [this, transaction, check_revision](const Json& params, const cymcp::CallContext& context) {
@@ -205,14 +205,14 @@ void Session::register_paint() {
     const Json uv_coords{{"type", "array"}, {"items", numeric(0, 1)}, {"minItems", 2}, {"maxItems", 2}};
     uv_fields["dabs"] = {{"type", "array"},
         {"items", arguments({{"uv", uv_coords}, {"pressure", numeric(0, 1)}}, {"uv"})},
-        {"minItems", 1}, {"maxItems", 256}};
+        {"minItems", 1}, {"maxItems", 4096}};
     tools_.add({"paint.uv_stroke", "Paint through normalized UV coordinates with the same PBR brush as the 3D viewport.",
         arguments(std::move(uv_fields), {"id", "channel", "radius", "dabs"}), {{"type", "object"}}, false,
         [this, transaction, check_revision](const Json& params, const cymcp::CallContext& context) {
             const auto before = snapshot();
             check_revision(before, params);
             const auto& source = find_object(before, params);
-            const auto index = index_paint_uv(*source.mesh, context.cancellation, paint_target(source, params));
+            const auto index = index_paint_uv(source.mesh, context.cancellation, paint_target(source, params));
             std::vector<PaintDab> dabs;
             const auto symmetry = params.value("symmetry", 0u);
             for (const auto& dab : params.at("dabs")) {
@@ -240,10 +240,10 @@ void Session::register_paint() {
             std::shared_ptr<const PaintLayers> layers;
             if (params.contains("channels")) {
                 for (const auto& [name, value] : params.at("channels").items())
-                    layers = fill_paint(*source.mesh, layers ? layers.get() : layer, paint_channel(name),
+                    layers = fill_paint(source.mesh, layers ? layers.get() : layer, paint_channel(name),
                         vector(value, 0, 1), opacity, context.cancellation, paint_target(source, params));
                 if (!layers) throw Error("PaintChannels", "Choose at least one PBR channel for a material fill");
-            } else layers = fill_paint(*source.mesh, layer, channel, vector(params.at("value"), 0, 1),
+            } else layers = fill_paint(source.mesh, layer, channel, vector(params.at("value"), 0, 1),
                                         opacity, context.cancellation, paint_target(source, params));
             return transaction(before, params, std::move(layers), context.cancellation);
         }, {}});
@@ -260,12 +260,12 @@ void Session::register_paint() {
             const auto* pixels = target_paint_pixels(target_material(source, params), params);
             if (!pixels) throw Error("PaintFlow", "The selected layer has no paint");
             const auto channel = paint_channel(params.at("channel").get_ref<const std::string&>());
-            auto layers = spread_paint(*source.mesh, *pixels, channel, wet_settings(params),
+            auto layers = spread_paint(source.mesh, *pixels, channel, wet_settings(params),
                                        context.cancellation, paint_target(source, params));
             return transaction(before, params, std::move(layers), context.cancellation);
         }, {}});
 
-    stroke_fields["path"] = {{"type", "array"}, {"items", vec_schema()}, {"minItems", 1}, {"maxItems", 256}};
+    stroke_fields["path"] = {{"type", "array"}, {"items", vec_schema()}, {"minItems", 1}, {"maxItems", 4096}};
     stroke_fields["emitter_id"] = id_schema;
     stroke_fields["first_frame"] = {{"type", "integer"}, {"minimum", 1}, {"maximum", physics_max_frames}};
     stroke_fields["last_frame"] = stroke_fields["first_frame"];
@@ -319,9 +319,9 @@ void Session::register_paint() {
                                                                   glm::vec3(0, 0, -1);
             const auto contacts = project_contacts(source, trail, direction, params.at("reach").get<float>(),
                                                     stroke.radius * .4f, context.cancellation);
-            auto layers = paint_surface(*source.mesh, target_paint_pixels(target_material(source, params), params), contacts, stroke, context.cancellation, paint_target(source, params));
+            auto layers = paint_surface(source.mesh, target_paint_pixels(target_material(source, params), params), contacts, stroke, context.cancellation, paint_target(source, params));
             if (params.contains("steps"))
-                layers = spread_paint(*source.mesh, *layers, stroke.channel, wet_settings(params), context.cancellation, paint_target(source, params));
+                layers = spread_paint(source.mesh, *layers, stroke.channel, wet_settings(params), context.cancellation, paint_target(source, params));
             auto result = transaction(before, params, std::move(layers), context.cancellation);
             result["contacts"] = contacts.size();
             return result;

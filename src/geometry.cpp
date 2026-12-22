@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "meshshade/geometry.hpp"
+#include "weld.hpp"
 
 #include <glm/geometric.hpp>
 #include <glm/common.hpp>
@@ -93,7 +94,7 @@ auto vertex_neighbors(const Mesh& mesh) {
     return neighbors;
 }
 
-Mesh box(vec3 dimensions) {
+Mesh box(vec3 dimensions, std::uint32_t cells) {
     Mesh mesh;
     struct Face { vec3 normal, u, v; };
     constexpr std::array<Face, 6> faces{{
@@ -104,6 +105,23 @@ Mesh box(vec3 dimensions) {
         {{ 0, 0, 1}, {1, 0, 0}, { 0, 1, 0}},
         {{ 0, 0,-1}, {1, 0, 0}, { 0,-1, 0}},
     }};
+    if (cells > 1) {
+        for (const Face& face : faces) {
+            const auto start = static_cast<std::uint32_t>(mesh.vertices.size());
+            for (std::uint32_t y = 0; y <= cells; ++y) for (std::uint32_t x = 0; x <= cells; ++x) {
+                // Mirrored parameters give both faces of an edge the same rounded coordinates.
+                const auto along = [&](std::uint32_t i) { return (2.f * float(i) - float(cells)) / float(cells); };
+                const auto corner = face.normal + face.u * along(x) + face.v * along(y);
+                mesh.vertices.push_back({corner * dimensions * .5f, face.normal,
+                                         {float(x) / float(cells), float(y) / float(cells)}});
+                if (x == cells || y == cells) continue;
+                const auto a = start + y * (cells + 1) + x, d = a + cells + 1;
+                mesh.indices.insert(mesh.indices.end(), {a, a + 1, d + 1, a, d + 1, d});
+                mesh.face_sizes.push_back(4);
+            }
+        }
+        return mesh;
+    }
     for (const Face& face : faces) {
         const auto start = static_cast<std::uint32_t>(mesh.vertices.size());
         const std::array corners{face.normal - face.u - face.v, face.normal + face.u - face.v,
@@ -119,8 +137,8 @@ Mesh box(vec3 dimensions) {
     return mesh;
 }
 
-Mesh plane(vec3 dimensions) {
-    constexpr std::uint32_t points = 33;
+Mesh plane(vec3 dimensions, std::uint32_t cells) {
+    const std::uint32_t points = cells + 1;
     Mesh mesh;
     mesh.vertices.reserve(points * points);
     for (std::uint32_t y = 0; y < points; ++y) for (std::uint32_t x = 0; x < points; ++x) {
@@ -135,31 +153,40 @@ Mesh plane(vec3 dimensions) {
     return mesh;
 }
 
-Mesh sphere(vec3 dimensions) {
-    constexpr std::uint32_t rings = 48, sides = 96;
+Mesh sphere(vec3 dimensions, std::uint32_t sides, std::uint32_t rings, bool seamless) {
     Mesh mesh;
-    mesh.vertices.push_back({{0, 0, dimensions.z * 0.5f}, {0, 0, 1}});
+    // The first meridian is stored twice, at u=0 and u=1. Each cap triangle owns its pole corner.
+    const auto stride = seamless ? sides : sides + 1;
+    const auto poles = seamless ? 1u : sides;
+    const auto pole = [&](float side) {
+        for (std::uint32_t i = 0; i < poles; ++i)
+            mesh.vertices.push_back({{0, 0, side * dimensions.z * .5f}, {0, 0, side},
+                seamless ? glm::vec2{} : glm::vec2{(float(i) + .5f) / float(sides), side > 0 ? 0.f : 1.f}});
+    };
+    pole(1);
     for (std::uint32_t ring = 1; ring < rings; ++ring) {
-        const float phi = 0.5f * tau * static_cast<float>(ring) / rings;
-        for (std::uint32_t side = 0; side < sides; ++side) {
-            const float theta = tau * static_cast<float>(side) / sides;
+        const float phi = 0.5f * tau * static_cast<float>(ring) / static_cast<float>(rings);
+        for (std::uint32_t side = 0; side < stride; ++side) {
+            const float theta = tau * static_cast<float>(side % sides) / static_cast<float>(sides);
             const vec3 direction{std::sin(phi) * std::cos(theta),
                                  std::sin(phi) * std::sin(theta), std::cos(phi)};
             mesh.vertices.push_back({direction * dimensions * 0.5f,
                                      glm::normalize(direction / dimensions),
-                                     {static_cast<float>(side) / sides, static_cast<float>(ring) / rings}});
+                                     {static_cast<float>(side) / static_cast<float>(sides),
+                                      static_cast<float>(ring) / static_cast<float>(rings)}});
         }
     }
     const auto bottom = static_cast<std::uint32_t>(mesh.vertices.size());
-    mesh.vertices.push_back({{0, 0, -dimensions.z * 0.5f}, {0, 0, -1}});
+    pole(-1);
     for (std::uint32_t side = 0; side < sides; ++side) {
-        const auto next = (side + 1) % sides;
-        mesh.indices.insert(mesh.indices.end(), {0, 1 + side, 1 + next});
+        const auto next = seamless ? (side + 1) % sides : side + 1;
+        const auto own = seamless ? 0 : side;
+        mesh.indices.insert(mesh.indices.end(), {own, poles + side, poles + next});
         for (std::uint32_t ring = 0; ring < rings - 2; ++ring) {
-            const auto a = 1 + ring * sides + side, b = 1 + ring * sides + next;
-            mesh.indices.insert(mesh.indices.end(), {a, a + sides, b, b, a + sides, b + sides});
+            const auto a = poles + ring * stride + side, b = poles + ring * stride + next;
+            mesh.indices.insert(mesh.indices.end(), {a, a + stride, b, b, a + stride, b + stride});
         }
-        mesh.indices.insert(mesh.indices.end(), {bottom, bottom - sides + next, bottom - sides + side});
+        mesh.indices.insert(mesh.indices.end(), {bottom + own, bottom - stride + next, bottom - stride + side});
     }
     return mesh;
 }
@@ -169,27 +196,26 @@ vec3 knot_center(float t) {
     return {ring * std::cos(2 * t), ring * std::sin(2 * t), 0.58f * std::sin(3 * t)};
 }
 
-Mesh knot(vec3 dimensions) {
-    constexpr std::uint32_t segments = 240, sides = 56;
+Mesh knot(vec3 dimensions, std::uint32_t segments, std::uint32_t sides) {
     Mesh mesh;
     mesh.vertices.reserve(segments * sides);
     mesh.indices.reserve(segments * sides * 6);
     vec3 low(std::numeric_limits<float>::infinity()), high = -low;
     for (std::uint32_t segment = 0; segment < segments; ++segment) {
-        const float t = tau * static_cast<float>(segment) / segments;
+        const float t = tau * static_cast<float>(segment) / static_cast<float>(segments);
         const vec3 center = knot_center(t);
         const vec3 tangent = glm::normalize(knot_center(t + 0.001f) - knot_center(t - 0.001f));
         const vec3 axis = glm::normalize(glm::cross(tangent, vec3{0, 0, 1}));
         const vec3 binormal = glm::cross(tangent, axis);
         for (std::uint32_t side = 0; side < sides; ++side) {
-            const float a = tau * static_cast<float>(side) / sides;
+            const float a = tau * static_cast<float>(side) / static_cast<float>(sides);
             const vec3 normal = std::cos(a) * axis + std::sin(a) * binormal;
             const float ridges = 0.025f * std::cos(11 * a + 6 * t);
             const auto position = center + normal * (0.28f + ridges);
             low = glm::min(low, position);
             high = glm::max(high, position);
             mesh.vertices.push_back({position, vec3{},
-                {static_cast<float>(segment) / segments, static_cast<float>(side) / sides}});
+                {static_cast<float>(segment) / static_cast<float>(segments), static_cast<float>(side) / static_cast<float>(sides)}});
             const auto base = segment * sides, next = ((segment + 1) % segments) * sides;
             const auto right = (side + 1) % sides;
             mesh.indices.insert(mesh.indices.end(),
@@ -204,20 +230,45 @@ Mesh knot(vec3 dimensions) {
     return mesh;
 }
 
+// Give the triangles that wrap around a periodic grid their own corners at u=1 or v=1.
+Mesh split_uv_wrap(Mesh mesh) {
+    std::unordered_map<std::uint64_t, std::uint32_t> copies;
+    for (std::size_t i = 0; i < mesh.indices.size(); i += 3) {
+        glm::vec2 high(0);
+        for (int k = 0; k < 3; ++k) high = glm::max(high, mesh.vertices[mesh.indices[i + k]].uv);
+        for (int k = 0; k < 3; ++k) {
+            auto& index = mesh.indices[i + k];
+            const auto source = mesh.vertices[index];
+            const unsigned wrap = (high.x - source.uv.x > .5f ? 1 : 0) | (high.y - source.uv.y > .5f ? 2 : 0);
+            if (!wrap) continue;
+            const auto [entry, added] = copies.try_emplace(std::uint64_t(index) * 4 + wrap,
+                                                           static_cast<std::uint32_t>(mesh.vertices.size()));
+            if (added) {
+                auto copy = source;
+                copy.uv += glm::vec2(wrap & 1 ? 1 : 0, wrap & 2 ? 1 : 0);
+                mesh.vertices.push_back(copy);
+            }
+            index = entry->second;
+        }
+    }
+    return mesh;
+}
+
 } // namespace
 
 Mesh round_primitive(Primitive primitive) {
-    constexpr std::uint32_t sections = 64, tube = 24;
+    const std::uint32_t sections = primitive.segments ? primitive.segments : 64;
+    const std::uint32_t tube = primitive.rings ? primitive.rings : primitive.type == "torus" ? 24 : 1;
     const auto size = primitive.dimensions;
     const bool cone = primitive.type == "cone";
     Mesh mesh;
     if (primitive.type == "torus") {
         for (std::uint32_t row = 0; row <= tube; ++row) {
-            const float v = static_cast<float>(row) / tube;
+            const float v = static_cast<float>(row) / static_cast<float>(tube);
             const float phi = row == tube ? 0.f : v * tau;
             const float c = std::cos(phi), s = std::sin(phi);
             for (std::uint32_t column = 0; column <= sections; ++column) {
-                const float u = static_cast<float>(column) / sections;
+                const float u = static_cast<float>(column) / static_cast<float>(sections);
                 const float theta = column == sections ? 0.f : u * tau;
                 const float x = std::cos(theta), y = std::sin(theta);
                 const float ring = .35f + .15f * c;
@@ -231,18 +282,21 @@ Mesh round_primitive(Primitive primitive) {
         return mesh;
     }
     for (std::uint32_t i = 0; i <= sections; ++i) {
-        const float u = static_cast<float>(i) / sections;
+        const float u = static_cast<float>(i) / static_cast<float>(sections);
         const float theta = i == sections ? 0.f : u * tau;
         const float x = std::cos(theta), y = std::sin(theta);
         const auto normal = glm::normalize(vec3{x, y, cone ? .5f : 0.f} / size);
         const vec3 bottom{x * .5f, y * .5f, -.5f};
         const vec3 top{cone ? 0.f : bottom.x, cone ? 0.f : bottom.y, .5f};
-        mesh.vertices.push_back({bottom * size, normal, {u, .35f}});
-        mesh.vertices.push_back({top * size, normal, {u, 1}});
-        if (i == sections) continue;
-        const auto a = i * 2;
-        mesh.indices.insert(mesh.indices.end(), {a, a + 2, a + 1});
-        if (!cone) mesh.indices.insert(mesh.indices.end(), {a + 1, a + 2, a + 3});
+        const auto stride = tube + 1;
+        for (std::uint32_t row = 0; row <= tube; ++row) {
+            const float t = static_cast<float>(row) / static_cast<float>(tube);
+            mesh.vertices.push_back({glm::mix(bottom, top, t) * size, normal, {u, glm::mix(.35f, 1.f, t)}});
+            if (i == sections || row == tube) continue;
+            const auto a = i * stride + row, b = a + stride;
+            mesh.indices.insert(mesh.indices.end(), {a, b, a + 1});
+            if (!cone || row + 1 < tube) mesh.indices.insert(mesh.indices.end(), {a + 1, b, b + 1});
+        }
     }
     for (int cap = 0; cap < (cone ? 1 : 2); ++cap) {
         const float sign = cap == 0 ? -1.f : 1.f;
@@ -250,7 +304,7 @@ Mesh round_primitive(Primitive primitive) {
         const auto origin = static_cast<std::uint32_t>(mesh.vertices.size());
         mesh.vertices.push_back({{0, 0, size.z * sign * .5f}, {0, 0, sign}, center});
         for (std::uint32_t i = 0; i < sections; ++i) {
-            const float theta = tau * static_cast<float>(i) / sections;
+            const float theta = static_cast<float>(i) / static_cast<float>(sections) * tau; // Same rounding as the side.
             const glm::vec2 rim{std::cos(theta), std::sin(theta)};
             mesh.vertices.push_back({vec3{rim.x, rim.y, sign} * size * .5f, {0, 0, sign}, center + rim * .15f});
             const auto a = origin + 1 + i, b = origin + 1 + (i + 1) % sections;
@@ -261,10 +315,21 @@ Mesh round_primitive(Primitive primitive) {
 }
 
 Mesh make_primitive(Primitive primitive) {
-    if (primitive.type == "box") return box(primitive.dimensions);
-    if (primitive.type == "sphere") return sphere(primitive.dimensions);
-    if (primitive.type == "knot") return knot(primitive.dimensions);
-    if (primitive.type == "plane") return plane(primitive.dimensions);
+    const auto segments = primitive.segments, rings = primitive.rings;
+    const bool flat = primitive.type == "box" || primitive.type == "plane";
+    if (std::max(segments, rings) > primitive_detail_limit || (!flat && segments && segments < 3) ||
+        (rings && rings < (primitive.type == "sphere" ? 2u : primitive.type == "torus" || primitive.type == "knot" ? 3u : 1u)))
+        throw std::invalid_argument("Choose 3 to 1024 segments and a compatible number of rings");
+    if (primitive.type == "box") return box(primitive.dimensions, segments ? segments : 1);
+    if (primitive.type == "sphere") {
+        const auto sides = segments ? segments : 96;
+        return sphere(primitive.dimensions, sides, rings ? rings : std::max(2u, (sides + 1) / 2), primitive.seamless);
+    }
+    if (primitive.type == "knot") {
+        auto mesh = knot(primitive.dimensions, segments ? segments : 240, rings ? rings : 56);
+        return primitive.seamless ? mesh : split_uv_wrap(std::move(mesh));
+    }
+    if (primitive.type == "plane") return plane(primitive.dimensions, segments ? segments : 32);
     if (primitive.type == "cylinder" || primitive.type == "cone" || primitive.type == "torus")
         return round_primitive(primitive);
     throw std::invalid_argument("Unknown primitive");
@@ -353,6 +418,40 @@ void calculate_normals(Mesh& mesh) {
     for (auto& vertex : mesh.vertices) {
         const float squared = glm::dot(vertex.normal, vertex.normal);
         vertex.normal = squared > 0 ? vertex.normal / std::sqrt(squared) : vec3{0, 0, 1};
+    }
+}
+
+void update_normals(Mesh& mesh, const Mesh& reference) {
+    calculate_normals(mesh);
+    if (reference.vertices.size() != mesh.vertices.size()) return;
+    // Area-weighted sums must be rebuilt because calculate_normals leaves unit vectors.
+    const auto groups = coincident_vertices(reference);
+    std::vector<std::uint32_t> owner(groups.size());
+    std::unordered_map<std::uint32_t, std::vector<std::uint32_t>> clusters;
+    bool shared = false;
+    for (std::uint32_t i = 0; i < groups.size(); ++i) {
+        owner[i] = i;
+        if (groups[i] == i) continue;
+        auto& leaders = clusters[groups[i]];
+        if (leaders.empty()) leaders.push_back(groups[i]);
+        const auto normal = reference.vertices[i].normal;
+        const auto match = std::ranges::find_if(leaders, [&](auto other) {
+            return glm::dot(reference.vertices[other].normal, normal) > .9999f;
+        });
+        if (match == leaders.end()) leaders.push_back(i);
+        else { owner[i] = *match; shared = true; }
+    }
+    if (!shared) return;
+    std::vector<vec3> sums(mesh.vertices.size());
+    for (std::size_t i = 0; i < mesh.indices.size(); i += 3) {
+        const auto* v = mesh.indices.data() + i;
+        const auto a = mesh.vertices[v[0]].position;
+        const auto normal = glm::cross(mesh.vertices[v[1]].position - a, mesh.vertices[v[2]].position - a);
+        for (int k = 0; k < 3; ++k) sums[owner[v[k]]] += normal;
+    }
+    for (std::uint32_t i = 0; i < owner.size(); ++i) {
+        const auto length = glm::length(sums[owner[i]]);
+        if (length > 0) mesh.vertices[i].normal = sums[owner[i]] / length;
     }
 }
 
@@ -451,7 +550,50 @@ std::vector<std::array<std::uint32_t, 2>> quad_edge_selection(const Mesh& mesh,
     return result;
 }
 
+namespace {
+// Brushes run on one vertex per position so hard edges and UV seams stay closed.
+struct WeldedSurface {
+    Mesh mesh;
+    std::vector<std::uint32_t> remap;
+    bool split = false;
+
+    explicit WeldedSurface(const Mesh& source) : remap(coincident_vertices(source)) {
+        for (std::uint32_t i = 0; i < remap.size(); ++i) split |= remap[i] != i;
+        if (!split) return;
+        std::vector<std::uint32_t> compact(remap.size());
+        for (std::uint32_t i = 0; i < remap.size(); ++i) {
+            if (remap[i] == i) {
+                compact[i] = static_cast<std::uint32_t>(mesh.vertices.size());
+                mesh.vertices.push_back(source.vertices[i]);
+            } else mesh.vertices[compact[remap[i]]].normal += source.vertices[i].normal;
+            remap[i] = compact[remap[i]];
+        }
+        for (auto& vertex : mesh.vertices) {
+            const auto length = glm::length(vertex.normal);
+            vertex.normal = length > 1e-6f ? vertex.normal / length : vec3(0);
+        }
+        mesh.indices.reserve(source.indices.size());
+        for (const auto index : source.indices) mesh.indices.push_back(remap[index]);
+    }
+
+    void apply(Mesh& target, bool positions) const {
+        const auto before = target;
+        for (std::size_t i = 0; i < remap.size(); ++i) {
+            const auto& vertex = mesh.vertices[remap[i]];
+            if (positions) target.vertices[i].position = vertex.position;
+            else target.vertices[i].mask = vertex.mask;
+        }
+        if (positions) update_normals(target, before);
+    }
+};
+} // namespace
+
 bool sculpt_inflate(Mesh& mesh, vec3 center, float radius, float amount) {
+    if (WeldedSurface welded(mesh); welded.split) {
+        const bool edited = sculpt_inflate(welded.mesh, center, radius, amount);
+        if (edited) welded.apply(mesh, true);
+        return edited;
+    }
     bool changed = false;
     const float radius2 = radius * radius;
     for (auto& vertex : mesh.vertices) {
@@ -469,6 +611,11 @@ bool sculpt_inflate(Mesh& mesh, vec3 center, float radius, float amount) {
 bool sculpt_stroke(Mesh& mesh, std::span<const BrushDab> dabs, std::string_view brush,
                    float radius, float strength, unsigned symmetry) {
     if (radius <= 0 || strength == 0 || dabs.empty()) return false;
+    if (WeldedSurface welded(mesh); welded.split) {
+        const bool edited = sculpt_stroke(welded.mesh, dabs, brush, radius, strength, symmetry);
+        if (edited) welded.apply(mesh, brush != "mask");
+        return edited;
+    }
     const bool smooth = brush == "smooth" || brush == "polish";
     const bool plane_brush = brush == "clay" || brush == "clay_buildup" || brush == "flatten" ||
         brush == "scrape" || brush == "pinch" || brush == "crease" || brush == "polish" || brush == "draw_sharp";
@@ -579,6 +726,11 @@ bool sculpt_stroke(Mesh& mesh, std::span<const BrushDab> dabs, std::string_view 
 
 void sculpt_mask_filter(Mesh& mesh, std::string_view method) {
     if (method == "smooth") {
+        if (WeldedSurface welded(mesh); welded.split) {
+            sculpt_mask_filter(welded.mesh, method);
+            welded.apply(mesh, false);
+            return;
+        }
         const auto neighbors = vertex_neighbors(mesh);
         std::vector<float> values;
         values.reserve(mesh.vertices.size());
@@ -605,15 +757,16 @@ Mesh extract_sculpt_mask(const Mesh& mesh, float threshold, float thickness) {
     const auto key = [](std::uint32_t a, std::uint32_t b) {
         return (static_cast<std::uint64_t>(std::min(a, b)) << 32) | std::max(a, b);
     };
-    const auto append = [&](Vertex vertex) {
+    const auto append = [&](Vertex vertex, std::uint32_t a, std::uint32_t b, float t, const Mesh& source) {
         if (out.vertices.size() >= mesh_vertex_limit) throw std::length_error("Mask extraction exceeds the vertex limit");
         const auto index = static_cast<std::uint32_t>(out.vertices.size());
+        out.mix_channels(source, a, b, t);
         vertex.mask = 0;
         out.vertices.push_back(vertex);
         return index;
     };
     const auto retained = [&](std::uint32_t index) {
-        if (indices[index] == unassigned) indices[index] = append(mesh.vertices[index]);
+        if (indices[index] == unassigned) indices[index] = append(mesh.vertices[index], index, index, 0, mesh);
         return indices[index];
     };
     const auto crossing = [&](std::uint32_t a, std::uint32_t b) {
@@ -626,7 +779,7 @@ Mesh extract_sculpt_mask(const Mesh& mesh, float threshold, float thickness) {
             const float t = (threshold - from.mask) / (to.mask - from.mask);
             const auto normal = glm::mix(from.normal, to.normal, t);
             entry->second = append({glm::mix(from.position, to.position, t),
-                glm::dot(normal, normal) > 1e-12f ? glm::normalize(normal) : from.normal, glm::mix(from.uv, to.uv, t)});
+                glm::dot(normal, normal) > 1e-12f ? glm::normalize(normal) : from.normal, glm::mix(from.uv, to.uv, t)}, a, b, t, mesh);
         }
         return entry->second;
     };
@@ -651,10 +804,17 @@ Mesh extract_sculpt_mask(const Mesh& mesh, float threshold, float thickness) {
         const auto top = static_cast<std::uint32_t>(out.vertices.size());
         const auto faces = out.indices.size();
         if (top > 250000) throw std::length_error("Mask extraction exceeds the vertex limit");
+        // Split corners share one offset, and a seam inside the region is not a border.
+        const auto groups = coincident_vertices(out);
+        std::vector<vec3> offsets(top);
+        for (std::uint32_t i = 0; i < top; ++i) offsets[groups[i]] += out.vertices[i].normal;
+        const auto front = out;
         for (std::uint32_t i = 0; i < top; ++i) {
             auto inner = out.vertices[i];
-            inner.position -= inner.normal * thickness;
-            append(inner);
+            const auto direction = offsets[groups[i]];
+            const auto length = glm::length(direction);
+            inner.position -= (length > 1e-6f ? direction / length : inner.normal) * thickness;
+            append(inner, i, i, 0, front);
         }
         struct Boundary { std::uint32_t a, b; int count; };
         std::unordered_map<std::uint64_t, Boundary> boundaries;
@@ -662,7 +822,7 @@ Mesh extract_sculpt_mask(const Mesh& mesh, float threshold, float thickness) {
             const auto a = out.indices[i], b = out.indices[i + 1], c = out.indices[i + 2];
             triangle(c + top, b + top, a + top);
             for (const auto& [from, to] : std::array{std::pair{a, b}, std::pair{b, c}, std::pair{c, a}}) {
-                auto [edge, added] = boundaries.try_emplace(key(from, to), Boundary{from, to, 0});
+                auto [edge, added] = boundaries.try_emplace(key(groups[from], groups[to]), Boundary{from, to, 0});
                 ++edge->second.count;
             }
         }
@@ -678,13 +838,13 @@ Mesh extract_sculpt_mask(const Mesh& mesh, float threshold, float thickness) {
 Mesh subdivide(const Mesh& mesh) {
     if (!fits_generation(mesh.vertices.size() + mesh.indices.size(), mesh.indices.size() * 4))
         throw std::length_error("Subdivision exceeds the procedural memory budget");
-    Mesh out{mesh.vertices, {}, {}};
+    Mesh out;
+    out.vertices = mesh.vertices;
+    out.colors = mesh.colors;
+    for (const auto layer : Mesh::extra_uvs()) out.*layer = mesh.*layer;
+    out.uv_present = mesh.uv_present;
     out.indices.reserve(mesh.indices.size() * 4);
-    if (!mesh.face_materials.empty()) {
-        out.face_materials.reserve(mesh.indices.size() / 3 * 4);
-        for (std::size_t i = 0; i < mesh.face_count(); ++i)
-            out.face_materials.insert(out.face_materials.end(), mesh.face_width(i) / 3 * 4, mesh.slot(i));
-    }
+    const bool polygons = !mesh.face_sizes.empty();
     std::unordered_map<std::uint64_t, std::uint32_t> midpoints;
     const auto midpoint = [&](std::uint32_t a, std::uint32_t b) {
         const auto key = (static_cast<std::uint64_t>(std::min(a, b)) << 32) | std::max(a, b);
@@ -694,17 +854,41 @@ Mesh subdivide(const Mesh& mesh) {
             if (id >= mesh_vertex_limit) throw std::length_error("Subdivision exceeds the vertex limit");
             const auto& first = mesh.vertices[a];
             const auto& second = mesh.vertices[b];
-            out.vertices.push_back({(first.position + second.position) * 0.5f, {},
+            const auto normal = first.normal + second.normal;
+            const auto length = glm::length(normal);
+            out.vertices.push_back({(first.position + second.position) * 0.5f, length > 1e-6f ? normal / length : first.normal,
                                     (first.uv + second.uv) * 0.5f, (first.mask + second.mask) * 0.5f});
+            out.mix_channels(mesh, std::min(a, b), std::max(a, b), .5f);
         }
         return entry->second;
     };
-    for (std::size_t i = 0; i < mesh.indices.size(); i += 3) {
-        const auto a = mesh.indices[i], b = mesh.indices[i + 1], c = mesh.indices[i + 2];
-        const auto ab = midpoint(a, b), bc = midpoint(b, c), ca = midpoint(c, a);
-        out.indices.insert(out.indices.end(), {a, ab, ca, ab, b, bc, ca, bc, c, ab, bc, ca});
+    std::size_t cursor = 0;
+    for (std::size_t face = 0; face < mesh.face_count(); ++face) {
+        const auto* v = mesh.indices.data() + cursor;
+        const auto width = mesh.face_width(face);
+        cursor += width;
+        if (width == 6) {
+            // The diagonal midpoint is the centre shared by the four new quads.
+            const std::array corners{v[0], v[1], v[2], v[5]};
+            const auto center = midpoint(v[0], v[2]);
+            std::array<std::uint32_t, 4> sides;
+            for (int k = 0; k < 4; ++k) sides[k] = midpoint(corners[k], corners[(k + 1) % 4]);
+            for (int k = 0; k < 4; ++k)
+                out.indices.insert(out.indices.end(), {corners[k], sides[k], center, corners[k], center, sides[(k + 3) % 4]});
+            out.face_sizes.insert(out.face_sizes.end(), 4, std::uint8_t{4});
+        } else {
+            const auto a = v[0], b = v[1], c = v[2];
+            const auto ab = midpoint(a, b), bc = midpoint(b, c), ca = midpoint(c, a);
+            out.indices.insert(out.indices.end(), {a, ab, ca, ab, b, bc, ca, bc, c, ab, bc, ca});
+            if (polygons) out.face_sizes.insert(out.face_sizes.end(), 4, std::uint8_t{3});
+        }
+        if (!mesh.face_materials.empty()) out.face_materials.insert(out.face_materials.end(), 4, mesh.slot(face));
     }
-    calculate_normals(out);
+    if (mesh.custom_normals) out.custom_normals = true;
+    else {
+        const auto reference = out;
+        update_normals(out, reference);
+    }
     return out;
 }
 
@@ -728,6 +912,7 @@ void transfer_subdivision_edit(const Mesh& before, const Mesh& edited, Mesh& fin
         if (positions_changed) vertex.position += position;
         vertex.mask = std::clamp(vertex.mask + mask, 0.0f, 1.0f);
     };
+    const auto reference = finer;
     for (std::size_t i = 0; i < base_count; ++i) apply(i, deltas[i].position, deltas[i].mask);
     std::vector<bool> applied(finer.vertices.size() - base_count);
     const auto midpoint = [&](std::uint32_t index, std::uint32_t a, std::uint32_t b) {
@@ -738,15 +923,32 @@ void transfer_subdivision_edit(const Mesh& before, const Mesh& edited, Mesh& fin
         apply(index, (deltas[a].position + deltas[b].position) * 0.5f,
                      (deltas[a].mask + deltas[b].mask) * 0.5f);
     };
-    for (std::size_t i = 0, j = 0; i < before.indices.size(); i += 3, j += 12) {
+    // Levels saved by 0.15 and earlier split each half of a quad into four triangles.
+    const bool quads = !finer.face_sizes.empty() && !before.face_sizes.empty();
+    for (std::size_t i = 0, j = 0, face = 0; i < before.indices.size(); ++face) {
+        if (quads && before.face_width(face) == 6) {
+            const auto* v = before.indices.data() + i;
+            const std::array corners{v[0], v[1], v[2], v[5]};
+            for (std::size_t k = 0; k < 4; ++k)
+                if (finer.indices[j + 6 * k] != corners[k])
+                    throw std::invalid_argument("Sculpt levels have incompatible subdivision faces");
+            midpoint(finer.indices[j + 2], corners[0], corners[2]);
+            for (std::size_t k = 0; k < 4; ++k)
+                midpoint(finer.indices[j + 6 * k + 1], corners[k], corners[(k + 1) % 4]);
+            i += 6;
+            j += 24;
+            continue;
+        }
         const auto a = before.indices[i], b = before.indices[i + 1], c = before.indices[i + 2];
         if (finer.indices[j] != a || finer.indices[j + 4] != b || finer.indices[j + 8] != c)
             throw std::invalid_argument("Sculpt levels have incompatible subdivision faces");
         midpoint(finer.indices[j + 1], a, b);
         midpoint(finer.indices[j + 5], b, c);
         midpoint(finer.indices[j + 2], c, a);
+        i += 3;
+        j += 12;
     }
-    if (positions_changed) calculate_normals(finer);
+    if (positions_changed) update_normals(finer, reference);
 }
 
 std::optional<float> intersect(const Mesh& mesh, vec3 origin, vec3 direction, std::uint32_t* triangle) {
@@ -757,7 +959,9 @@ std::optional<float> intersect(const Mesh& mesh, vec3 origin, vec3 direction, st
         const vec3 v = mesh.vertices[mesh.indices[i + 2]].position - a;
         const vec3 p = glm::cross(direction, v);
         const float det = glm::dot(u, p);
-        if (std::abs(det) < 1e-8f) continue;
+        // Compare with the triangle area so small parts stay selectable.
+        const auto n = glm::cross(u, v);
+        if (std::abs(det) <= 1e-7f * std::sqrt(glm::dot(n, n) * glm::dot(direction, direction))) continue;
         const vec3 s = origin - a;
         const float x = glm::dot(s, p) / det;
         if (x < 0 || x > 1) continue;

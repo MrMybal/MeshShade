@@ -165,6 +165,7 @@ Mesh simplify_level(const Mesh& mesh,double ratio,double sharp,const cymcp::Canc
 }
 
 // Scan local Z columns at voxel centres, retaining multiple occupied intervals.
+// Signed crossings keep overlapping and touching shells solid, and inner shells hollow.
 // A "base" extends only columns which hit the source. Protected boxes always
 // restore the sampled source, including empty cells under intentional arches.
 Mesh volume_surface(const Mesh& mesh, const Json& options, Json& report, const cymcp::Cancellation& cancellation, const Mesh* operand) {
@@ -189,35 +190,65 @@ Mesh volume_surface(const Mesh& mesh, const Json& options, Json& report, const c
     const auto cell=std::max({size.x,size.y,size.z})/resolution;
     const auto shape=glm::ivec3(glm::ceil(size/cell));
     if (std::min({shape.x,shape.y,shape.z})<3) throw Error("Volume","Increase resolution for thin parts");
-    const int nx=shape.x+2, ny=shape.y+2, nz=shape.z+2, plane=nx*ny;
+    const auto smooth=options.value("smooth",3);
+    // Empty margin around the shape, wide enough for the filter to treat border and inner faces alike.
+    const int margin=1+std::min(5,smooth);
+    const int nx=shape.x+2*margin, ny=shape.y+2*margin, nz=shape.z+2*margin, plane=nx*ny;
     const auto mode=options.value("mode","solid");
     const double strength=options.value("strength",1.);
+    struct Hit { double z; int step; };
     const auto scan=[&](const Mesh& input) {
         const auto point=[&](I i){return (D(input.vertices[i].position)-lo)/extent*D(shape);};
-        std::vector<std::vector<double>> columns(plane);
+        // Entering a solid counts +1 and leaving it -1, whatever the triangle order.
+        std::vector<std::vector<Hit>> columns(plane);
+        // Shared edges must give both triangles the same answer, so evaluate them in one direction.
+        const auto side=[](const D& p,const D& q,double x,double y) {
+            const bool swap=q.x<p.x || (q.x==p.x && q.y<p.y);
+            const D &a=swap?q:p,&b=swap?p:q;
+            const double value=(b.x-a.x)*(y-a.y)-(b.y-a.y)*(x-a.x);
+            return swap?-value:value;
+        };
         for (std::size_t i=0;i<input.indices.size();i+=3) {
             if (i%12288==0) cancellation.check();
             const auto a=point(input.indices[i]),b=point(input.indices[i+1]),c=point(input.indices[i+2]);
-            const auto u=b-a,v=c-a;
-            const double det=u.x*v.y-u.y*v.x;
-            if (std::abs(det)<1.e-14) continue;
             const auto low=glm::ivec3(glm::floor(glm::min(a,glm::min(b,c))));
             const auto high=glm::ivec3(glm::ceil(glm::max(a,glm::max(b,c))));
             for (int y=std::max(0,low.y);y<std::min(shape.y,high.y);++y)
                 for (int x=std::max(0,low.x);x<std::min(shape.x,high.x);++x) {
-                    const double dx=x+.500000133-a.x,dy=y+.500000271-a.y;
-                    const double s=(dx*v.y-dy*v.x)/det,t=(dy*u.x-dx*u.y)/det;
-                    if (s>=0 && t>=0 && s+t<=1) columns[1+x+nx*(y+1)].push_back(a.z+u.z*s+v.z*t);
+                    const double px=x+.500000133,py=y+.500000271;
+                    const std::array w{side(b,c,px,py),side(c,a,px,py),side(a,b,px,py)};
+                    const auto [least,most]=std::minmax({w[0],w[1],w[2]});
+                    if ((least<0 && most>0) || least==most) continue;
+                    const int up=most>0?1:-1;
+                    // A ray exactly on an edge belongs to one of its two triangles.
+                    const auto owned=[&](const D& p,const D& q) {
+                        const double ex=(q.x-p.x)*up,ey=(q.y-p.y)*up;
+                        return ey<0 || (ey==0 && ex>0);
+                    };
+                    if ((w[0]==0 && !owned(b,c)) || (w[1]==0 && !owned(c,a)) || (w[2]==0 && !owned(a,b))) continue;
+                    columns[margin+x+nx*(y+margin)].push_back({(w[0]*a.z+w[1]*b.z+w[2]*c.z)/(w[0]+w[1]+w[2]),-up});
                 }
         }
-        for (auto& hits:columns) {
-            std::sort(hits.begin(),hits.end());
-            hits.erase(std::unique(hits.begin(),hits.end(),[](double a,double b){return std::abs(a-b)<1.e-8;}),hits.end());
-        }
+        for (auto& hits:columns) std::sort(hits.begin(),hits.end(),[](Hit a,Hit b){return a.z<b.z;});
         return columns;
     };
+    std::size_t flipped=0;
+    // Occupied cells of one column. An unmatched crossing must not become an infinite solid.
+    const auto occupy=[&](const std::vector<Hit>& hits,std::vector<unsigned char>& cells) {
+        std::fill(cells.begin(),cells.end(),0);
+        int total=0;
+        for (auto hit:hits) total+=hit.step;
+        const bool parity=total!=0;
+        flipped+=parity && hits.size()%2==0;
+        int depth=0;
+        std::size_t next=0;
+        for (int z=margin;z<nz-margin;++z) {
+            for (;next<hits.size() && hits[next].z<=z-margin+.5;++next) depth+=hits[next].step;
+            cells[z]=next<hits.size() && (parity?next%2:depth)!=0;
+        }
+    };
     const auto columns=scan(mesh);
-    const auto second=operand?scan(*operand):std::vector<std::vector<double>>{};
+    const auto second=operand?scan(*operand):std::vector<std::vector<Hit>>{};
     struct Box { D low,high; };
     std::vector<Box> protected_regions;
     if (options.contains("protect")) for (const auto& box:options.at("protect")) {
@@ -232,28 +263,28 @@ Mesh volume_surface(const Mesh& mesh, const Json& options, Json& report, const c
     std::vector<std::uint8_t> voxels(plane*nz);
     std::size_t before=0,after=0,odd=0,protected_count=0,changes=0;
     std::array<std::vector<unsigned char>,3> views;
-    for (auto& view:views) view.resize((resolution+2)*(resolution+2));
-    for (int y=1;y<ny-1;++y) for (int x=1;x<nx-1;++x) {
+    for (auto& view:views) view.resize(std::size_t(resolution+2*margin)*(resolution+2*margin));
+    std::vector<unsigned char> source_cells(nz),operand_cells(nz);
+    for (int y=margin;y<ny-margin;++y) for (int x=margin;x<nx-margin;++x) {
         auto& hits=columns[x+y*nx];
         const auto& other=operand?second[x+y*nx]:hits;
         if (hits.empty() && other.empty()) continue;
         if (operand) odd+=other.size()%2;
         odd+=hits.size()%2;
-        for (int z=1;z<nz-1;++z) {
-            const D p(x-.5,y-.5,z-.5);
-            // Do not turn an unmatched intersection into an infinite solid.
-            const auto below=std::size_t(std::upper_bound(hits.begin(),hits.end(),p.z)-hits.begin());
-            const bool raw=below<hits.size() && below%2;
+        occupy(hits,source_cells);
+        if (operand) occupy(other,operand_cells);
+        for (int z=margin;z<nz-margin;++z) {
+            const D p=D(x,y,z)-D(margin-.5);
+            const bool raw=source_cells[z];
             bool filled=raw;
             if (operand) {
-                const auto n=std::size_t(std::upper_bound(other.begin(),other.end(),p.z)-other.begin());
-                const bool inside=n<other.size() && n%2;
+                const bool inside=operand_cells[z];
                 if (mode=="union") filled=raw||inside;
                 if (mode=="difference") filled=raw&&!inside;
                 if (mode=="intersection") filled=raw&&inside;
             }
-            if (mode=="base") filled|=p.z<=hits.back() && p.z>=(1-strength)*hits.front();
-            if (mode=="envelope") filled|=p.z>=hits.front() && p.z<=hits.back();
+            if (mode=="base") filled|=p.z<=hits.back().z && p.z>=(1-strength)*hits.front().z;
+            if (mode=="envelope") filled|=p.z>=hits.front().z && p.z<=hits.back().z;
             for (const auto& box:protected_regions) {
                 if (glm::all(glm::greaterThanEqual(p,box.low)) && glm::all(glm::lessThanEqual(p,box.high))) {
                     filled=raw;
@@ -286,42 +317,105 @@ Mesh volume_surface(const Mesh& mesh, const Json& options, Json& report, const c
     report["odd_columns"]=odd;
     const auto unit=size.x*size.y*size.z/(double(shape.x)*shape.y*shape.z);
     report["original_voxel_m3"]=before*unit;
-    report["reconstructed_voxel_m3"]=after*unit;
     report["mode"]=mode;
     report["dimensions"]={size.x,size.y,size.z};
+    auto warnings=Json::array();
+    if (odd) warnings.push_back("open_surface: "+std::to_string(odd)+" columns have unpaired crossings and may be missing material");
+    if (flipped) warnings.push_back("inconsistent_winding: "+std::to_string(flipped)+" columns were filled by parity. Run mesh.repair_orientation");
+    if (mode!="difference" && mode!="intersection") {
+        // Sample both inputs once per cell. A surface with no solid cell around it has disappeared.
+        double lost=0;
+        V low(std::numeric_limits<float>::max()),high(-low);
+        const auto compare=[&](const Mesh& input) {
+            for (std::size_t i=0;i<input.indices.size();i+=3) {
+                if (i%12288==0) cancellation.check();
+                const D a(input.vertices[input.indices[i]].position),b(input.vertices[input.indices[i+1]].position),
+                    c(input.vertices[input.indices[i+2]].position);
+                const auto grid=D(shape)/extent;
+                const auto longest=std::max({glm::length((b-a)*grid),glm::length((c-a)*grid),glm::length((c-b)*grid)});
+                const int n=std::clamp(int(std::ceil(longest)),1,2*resolution);
+                const auto patch=glm::length(glm::cross(b-a,c-a))*.5/(double(n)*n);
+                for (int u=0;u<n;++u) for (int v=0;u+v<n;++v) for (int flip=0;flip<(u+v+1<n?2:1);++flip) {
+                    const auto shift=flip?2./3:1./3;
+                    const auto point=a+(b-a)*((u+shift)/n)+(c-a)*((v+shift)/n);
+                    const auto cell=glm::clamp(glm::ivec3(glm::floor((point-lo)*grid)),glm::ivec3(0),shape-1)+margin;
+                    bool found=false;
+                    for (int z=-1;z<=1 && !found;++z) for (int y=-1;y<=1 && !found;++y) for (int x=-1;x<=1 && !found;++x)
+                        found=voxels[cell.x+x+(cell.y+y)*nx+(cell.z+z)*plane];
+                    if (found) continue;
+                    lost+=patch;
+                    low=glm::min(low,V(point));
+                    high=glm::max(high,V(point));
+                }
+            }
+        };
+        compare(mesh);
+        if (operand) compare(*operand);
+        if (lost>0) {
+            const auto width=2*std::max({extent.x/shape.x,extent.y/shape.y,extent.z/shape.z});
+            report["lost_surface"]={{"area_m2",lost},{"min",{low.x,low.y,low.z}},{"max",{high.x,high.y,high.z}}};
+            warnings.push_back("lost_features: parts thinner than about "+std::to_string(width)+" m were not captured. Increase resolution");
+        }
+    }
+    report["warnings"]=std::move(warnings);
     // Filter the field before interpolation to suppress voxel stair steps.
-    // The ghost layer stays empty, closing the surface on all six sides.
-    const auto smooth=options.value("smooth",3);
+    // The outermost layer stays empty, closing the surface on all six sides.
     std::vector<float> density(voxels.begin(),voxels.end());
+    std::vector<std::uint8_t> thin(smooth?voxels.size():0);
     if (smooth) {
+        // The filter erases walls and rods up to two cells wide. Find them before it runs.
+        const std::array sizes{nx,ny,nz},steps{1,nx,plane};
+        for (int k=0;k<3;++k) {
+            const int u=(k+1)%3,v=(k+2)%3;
+            for (int a=1;a<sizes[u]-1;++a) for (int b=1;b<sizes[v]-1;++b) {
+                const int start=a*steps[u]+b*steps[v];
+                for (int i=1,run=0;i<sizes[k];++i) {
+                    if (voxels[start+i*steps[k]]) { ++run; continue; }
+                    if (run && run<=2) for (int j=1;j<=run;++j) thin[start+(i-j)*steps[k]]=1;
+                    run=0;
+                }
+            }
+        }
         std::vector<float> temp(density);
         for (int pass=0;pass<std::min(5,smooth);++pass) for (int axis:{1,nx,plane}) {
             cancellation.check();
             for (int z=1;z<nz-1;++z) for (int y=1;y<ny-1;++y) {
                 const int start=1+y*nx+z*plane;
-                for (int i=start;i<start+shape.x;++i)
+                for (int i=start;i<start+nx-2;++i)
                     temp[i]=.25f*(density[i-axis]+2*density[i]+density[i+axis]);
             }
             density.swap(temp);
         }
+        for (std::size_t i=0;i<voxels.size();++i) if (thin[i]) density[i]=std::max(density[i],.75f);
     }
     const float threshold=smooth?.4999f:.5f;
-    for (std::size_t i=0;i<voxels.size();++i) voxels[i]=density[i]>threshold;
+    after=0;
+    for (std::size_t i=0;i<voxels.size();++i) after+=voxels[i]=density[i]>threshold;
+    report["reconstructed_voxel_m3"]=after*unit;
     // A consistent tetrahedralization of neighbouring cells resolves diagonal
     // ambiguities. All incident tetrahedra reuse the exact same edge intersection.
     Mesh out;
-    std::unordered_map<std::uint64_t,I> crossing;
+    // Edges start in the current slice or the next one, along seven positive directions.
+    std::array<std::vector<I>,2> crossing;
+    for (auto& slice:crossing) slice.resize(std::size_t(plane)*8,invalid);
+    std::vector<std::uint8_t> limited;
     const auto position=[&](int i){return V(i%nx,(i/nx)%ny,i/plane);};
     const auto mid=[&](int i,int j) {
-        const auto key=(std::uint64_t(std::min(i,j))<<32)|I(std::max(i,j));
-        auto [it,inserted]=crossing.try_emplace(key,I(out.vertices.size()));
-        if (inserted) {
+        const int from=std::min(i,j);
+        int step=std::max(i,j)-from;
+        const int up=step>=plane;
+        step-=up*plane;
+        const int row=step>=nx;
+        auto& vertex=crossing[from/plane%2][std::size_t(from%plane)*8+(step-row*nx)+2*row+4*up];
+        if (vertex==invalid) {
+            vertex=I(out.vertices.size());
             Vertex v;
             const auto fraction=std::clamp((threshold-density[i])/(density[j]-density[i]),.02f,.98f);
             v.position=glm::mix(position(i),position(j),fraction);
             out.vertices.push_back(v);
+            if (smooth) limited.push_back(thin[i] || thin[j]);
         }
-        return it->second;
+        return vertex;
     };
     const auto emit=[&](I a,I b,I c,V outward) {
         const auto q=out.vertices[a].position;
@@ -358,9 +452,21 @@ Mesh volume_surface(const Mesh& mesh, const Json& options, Json& report, const c
                 voxels[i]==voxels[i+plane+nx] && voxels[i]==voxels[j]) continue;
             for (int s:{1,nx,plane}) for (int t:{1,nx,plane}) if (s!=t) tet(i,i+s,i+s+t,j);
         }
+        std::ranges::fill(crossing[z%2],invalid);
     }
     if (out.vertices.empty()) throw Error("Volume","Smoothing erased the surface. Increase resolution or reduce smoothing");
-    crossing.clear();
+    crossing={};
+    const auto volume=[&] {
+        double sum=0;
+        for (std::size_t i=0;i<out.indices.size();i+=3) {
+            const auto point=[&](int k){return D(out.vertices[out.indices[i+k]].position);};
+            sum+=glm::dot(point(0),glm::cross(point(1),point(2)));
+        }
+        return sum/6;
+    };
+    const auto initial=volume();
+    std::vector<V> origins;
+    if (smooth) for (const auto& v:out.vertices) origins.push_back(v.position);
     std::vector<V> sums(out.vertices.size());
     std::vector<I> weights(out.vertices.size());
     for (int step=0;step<smooth;++step) {
@@ -372,20 +478,37 @@ Mesh volume_surface(const Mesh& mesh, const Json& options, Json& report, const c
             sums[a]+=out.vertices[b].position;
             ++weights[a];
         }
-        for (std::size_t i=0;i<sums.size();++i)
-            if (weights[i]) out.vertices[i].position=glm::mix(out.vertices[i].position,sums[i]/float(weights[i]),.45f);
+        for (std::size_t i=0;i<sums.size();++i) if (weights[i]) {
+            auto& p=out.vertices[i].position;
+            p=glm::mix(p,sums[i]/float(weights[i]),.45f);
+            // Thin parts would relax towards a line.
+            const auto moved=p-origins[i];
+            if (const auto length=glm::length(moved);limited[i] && length>.25f) p=origins[i]+moved*(.25f/length);
+        }
+    }
+    if (smooth) {
+        // Relaxation shrinks convex shapes. A uniform offset gives the volume back.
+        double area=0;
+        for (std::size_t i=0;i<out.indices.size();i+=3) {
+            const auto point=[&](int k){return D(out.vertices[out.indices[i+k]].position);};
+            area+=glm::length(glm::cross(point(1)-point(0),point(2)-point(0)))*.5;
+        }
+        const auto offset=float(std::clamp((initial-volume())/area,-.25,.25));
+        calculate_normals(out);
+        for (auto& vertex:out.vertices) vertex.position+=vertex.normal*offset;
     }
     V lower=out.vertices.front().position,upper=lower;
     for (const auto& v:out.vertices) {lower=glm::min(lower,v.position); upper=glm::max(upper,v.position);}
     const auto origin=lo+(extent-size)*D(.5,.5,0);
-    if (operand) {
-        // Keep the output in the shared grid rather than stretching an intersection to the union bounds.
+    if (!options.contains("dimensions")) {
+        // Stay on the grid. Stretching to the source bounds would hide lost parts and shift the others.
         report["dimensions"]={size.x*(upper.x-lower.x)/shape.x,size.y*(upper.y-lower.y)/shape.y,size.z*(upper.z-lower.z)/shape.z};
         for (auto& vertex:out.vertices)
-            vertex.position=V(lo+extent*(D(vertex.position)-D(.5))/D(shape));
+            vertex.position=V(lo+extent*(D(vertex.position)-D(margin-.5))/D(shape));
     } else for (auto& vertex:out.vertices)
         vertex.position=V(origin+size*D((vertex.position-lower)/(upper-lower)));
     calculate_normals(out);
+    report["mesh_volume_m3"]=volume();
     return out;
 }
 } // namespace meshshade

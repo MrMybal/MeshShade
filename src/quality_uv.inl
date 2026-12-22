@@ -64,7 +64,7 @@ Json patch_uv(Mesh& mesh,const Json& p,const cymcp::Cancellation& cancel) {
             old.push_back({v.uv.x,v.uv.y});
             if (translate) v.uv+=glm::vec2(dx,dy)/float(size);
             else v.uv=glm::vec2(x+(k==1?side:0),y+(k==2?side:0))/float(size);
-            if (!mesh.uv1.empty()) mesh.uv1.push_back(mesh.uv1[index]);
+            for (const auto layer:Mesh::extra_uvs()) if (!(mesh.*layer).empty()) (mesh.*layer).push_back(glm::vec2((mesh.*layer)[index]));
             if (!mesh.colors.empty()) mesh.colors.push_back(mesh.colors[index]);
             index=I(mesh.vertices.size());
             mesh.vertices.push_back(v);

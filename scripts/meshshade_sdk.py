@@ -16,6 +16,13 @@ class MeshShadeError(RuntimeError):
         super().__init__(message)
 
 
+def request_timeout(name):
+    """Wait slightly longer than the workers behind an operation, so that their error is reported."""
+    if name.startswith(("ai.", "asset.", "export.", "quality.", "shaderixel.", "unreal.")):
+        return 10830  # Reconstruction jobs: 180 minutes.
+    return 330  # Blender, Python and render workers: 4 minutes, plus the transfer of a large mesh.
+
+
 class Client:
     def __init__(self, executable=None, *, port=None, token=None):
         if (executable is None) == (port is None):
@@ -77,10 +84,15 @@ class Client:
             # The document lives on the same machine, independent of ambient HTTP proxies.
             opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
             try:
-                timeout = 10830 if request.get("name","").startswith("ai.") else 150
+                timeout = request_timeout(request.get("name", ""))
                 with opener.open(req, timeout=timeout) as stream:
                     response = json.load(stream)
-            except urllib.error.HTTPError as error:
+            except (TimeoutError, ConnectionError, urllib.error.URLError) as error:
+                if not isinstance(error, urllib.error.HTTPError):
+                    reason = getattr(error, "reason", error)
+                    if isinstance(reason, TimeoutError):
+                        raise MeshShadeError("Timeout", f"No answer from MeshShade after {timeout} seconds") from error
+                    raise MeshShadeError("ConnectionClosed", f"Cannot reach MeshShade: {reason}") from error
                 try:
                     response = json.loads(error.read())
                 except (ValueError, UnicodeError):
@@ -266,6 +278,68 @@ class Client:
     def tube(self, path, radius, **options):
         return self.invoke("mesh.tube", path=path, radius=radius, **options)["id"]
 
+    def revolve(self, profile, **options):
+        """Turn a [radius, height] profile about local Z."""
+        return self.invoke("mesh.revolve", profile=profile, **options)["id"]
+
+    def combine(self, obj, operands, mode="union", **options):
+        """Exact boolean of closed meshes. The result replaces obj, operands are hidden by default."""
+        operands = [operands] if isinstance(operands, int) else list(operands)
+        return self.invoke("mesh.boolean", id=obj, operands=operands, mode=mode, **options)
+
+    def measure(self, obj, other=None):
+        """World size, bounds, area, volume and openings. Pass other for the gap between both boxes."""
+        return self.invoke("mesh.measure", id=obj, **({} if other is None else {"other": other}))
+
+    def unwrap(self, obj, **options):
+        """Create non-overlapping UVs without Blender. Use channel="uv1" for a lightmap."""
+        return self.invoke("mesh.unwrap", id=obj, **options)
+
+    def export(self, path, objects=None, **options):
+        """Write static GLB, OBJ, STL or PLY without Blender."""
+        return self.invoke("mesh.export", path=str(Path(path).resolve()), **options,
+                           **({} if objects is None else {"ids": list(objects)}))
+
+    def group(self, name, objects):
+        return self.invoke("group.set", group=name, ids=list(objects))
+
+    def batch(self, operations, **options):
+        """Run [tool, arguments, name] steps as one undoable edit, or change nothing on failure.
+
+        A string such as "$name.id" reads a field from the result of a named step.
+        """
+        steps = [dict(zip(("tool", "arguments", "as"), step)) if isinstance(step, (list, tuple)) else step
+                 for step in operations]
+        return self.invoke("scene.batch", operations=steps, **options)
+
+    def sheet(self, path, views=None, **options):
+        """Save labelled, framed views of the scene, a group or some ids in one PNG."""
+        return self.invoke("render.sheet", path=str(Path(path).resolve()), **options,
+                           **({} if views is None else {"views": list(views)}))
+
+    def check_contacts(self, objects=None, **options):
+        """Gaps, overlaps, floating pieces and lost supports between placed parts, in metres."""
+        return self.invoke("scene.check_contacts", **options, **({} if objects is None else {"ids": list(objects)}))
+
+    def attach(self, obj, target, **options):
+        """Seat a part on a surface and remember the link. Call follow() after reshaping the target."""
+        return self.invoke("support.set", id=obj, target=target, **options)
+
+    def follow(self, objects=None, **options):
+        """Put attached parts back on their supports. The result lists those whose support is gone."""
+        return self.invoke("support.follow", **options, **({} if objects is None else {"ids": list(objects)}))
+
+    def stretch(self, obj, **options):
+        """Share of each material whose texture is pulled beyond the threshold, 4:1 by default."""
+        return self.invoke("uv.stretch", id=obj, **options)
+
+    def show(self, path, position=None, *, obj=None, faces=None, radius=None, **options):
+        """Picture the surroundings of a defect, from a world position or from faces painted red."""
+        focus = {"position": list(position)} if position is not None else {"id": obj, "faces": list(faces)}
+        if radius is not None:
+            focus["radius"] = radius
+        return self.sheet(path, focus=focus, **options)
+
     def beam(self, start, end, width, height=None, *, chamfer=0, **options):
         return self.sweep(rectangle(width, width if height is None else height, chamfer),
                           [start, end], **options)
@@ -321,7 +395,7 @@ class Client:
                            materials=materials, apply=apply, **options)
 
     def boolean(self, obj, operand, operation, *, resolution=96, smooth=0, apply=False):
-        """Native voxel union, difference or intersection, with preview by default."""
+        """Voxel union, difference or intersection, with preview by default. See combine for exact results."""
         if operation not in ("union", "difference", "intersection"):
             raise ValueError("Choose union, difference or intersection")
         return self.reconstruct_volume(obj, mode=operation, resolution=resolution,
@@ -400,6 +474,7 @@ class Client:
                     base = report["volume"]["id"]
                     if report["volume"]["odd_columns"]:
                         report["warnings"].append("odd_columns")
+                    report["notes"] = list(report["volume"].get("warnings", ()))
                 target = self.retopologize(base, faces=quad_faces, hide_target=True)["id"] if quad_faces else base
             report["target"] = target
             preview = self.repair_orientation(target)
@@ -561,16 +636,18 @@ class Client:
             options["id"] = obj
         return self.invoke("decal.mesh", **decal_input(image), **options)["id"]
 
-    def export_unreal_assembly(self, directory, *, objects=None, ucx=None, hierarchical=False):
+    def export_unreal_assembly(self, directory, *, objects=None, ucx=None, hierarchical=False, names=None):
         """Package one local FBX per source, optional LODs, collisions and grouped placements.
 
         Pass a mapping from source IDs to local UCX boxes. Unreal import only
         creates content assets, never places or saves actors in the open level.
+
+        Assets are named after the object label. Use names={source_id: "SM_MN_004"}
+        to choose them. Height maps and parallax settings are exported per slot.
         """
         import hashlib
         import shutil
         root = Path(directory).resolve()
-        root.mkdir(parents=True, exist_ok=False)
         scene = self.invoke("scene.inspect")
         items = {o["id"]: o for o in scene["objects"]}
         selected = set(objects) if objects is not None else {i for i, o in items.items() if o.get("visible", True)}
@@ -582,18 +659,28 @@ class Client:
             o = items[obj_id]
             if any(k in o for k in ("decal", "rig", "keyframes", "lod_of")):
                 raise ValueError("Use static base meshes, not decals, animations or individual levels")
+            for slot in [o["material"], *o.get("extra_materials", [])]:
+                for key in ("base_color", "normal", "orm", "emissive", "height"):
+                    src = slot.get("textures", {}).get(key)
+                    if src and not Path(src).is_file():
+                        raise ValueError(f"{obj_id} / {slot.get('name', '')}: missing {key} texture {src}")
+        labels = {i: items[i]["name"] for i in sorted({items[i].get("instance_of", i) for i in selected})}
+        stems = assembly_names(labels, names or {}, {i: sum(x.get("lod_of") == i for x in items.values()) for i in labels})
+        root.mkdir(parents=True, exist_ok=False)
+        for obj_id in sorted(selected):
+            o = items[obj_id]
             source = o.get("instance_of", obj_id)
             if source not in sources:
-                stem = f"SM_Mesh_{source}"
+                stem = stems[source]
                 boxes = (ucx or {}).get(source, [])
-                self.invoke("scene.export_file", id=source, local_fbx_name=stem, animation=False,
+                self.invoke("scene.export_file", id=source, local_fbx_name=stem, animation=False, textures=False,
                             path=str(root / (stem + ".fbx")), ucx=boxes)
                 levels = sorted((x for x in items.values() if x.get("lod_of") == source),
                                 key=lambda x: x["lod_distance"])
                 record = dict(id=source, name=stem, label=items[source]["name"], lods=[])
                 for i, lod in enumerate(levels, 1):
                     name = f"{stem}_LOD{i}"
-                    self.invoke("scene.export_file", id=lod["id"], local_fbx_name=name,
+                    self.invoke("scene.export_file", id=lod["id"], local_fbx_name=name, textures=False,
                                 path=str(root / (name + ".fbx")), animation=False)
                     record["lods"].append(dict(name=name, distance_m=lod["lod_distance"]))
                 sources[source] = record
@@ -601,9 +688,19 @@ class Client:
             for slot in [o["material"], *o.get("extra_materials", [])]:
                 m = {k: slot[k] for k in ("name", "color", "metallic", "roughness") if k in slot}
                 maps = slot.get("textures", {})
-                if any(k in slot for k in ("coating", "paint_channels", "parallax")) or "occlusion" in maps:
-                    warnings.append(f"{obj_id} / {slot.get('name', '')}: export uses base PBR only")
-                for key in ("base_color", "normal", "orm", "emissive"):
+                dropped = [k for k in ("coating", "paint_channels") if k in slot]
+                if "occlusion" in maps:
+                    dropped.append("separate occlusion")
+                if dropped:
+                    warnings.append(f"{obj_id} / {slot.get('name', '')}: not exported: {', '.join(dropped)}")
+                if "height" in maps:
+                    relief = slot.get("parallax", {})
+                    m["parallax"] = dict(depth=relief.get("depth", 0), min_steps=relief.get("min_steps", 8),
+                                         max_steps=relief.get("max_steps", 32))
+                    if not m["parallax"]["depth"]:
+                        warnings.append(f"{obj_id} / {slot.get('name', '')}: height map with zero parallax depth, "
+                                        "relief stays disabled")
+                for key in ("base_color", "normal", "orm", "emissive", "height"):
                     if key not in maps:
                         continue
                     src = Path(maps[key])
@@ -636,6 +733,45 @@ class Client:
         return Path(result["path"])
 
 
+def assembly_names(labels, names, levels):
+    """Unreal asset name per source ID. Explicit names win, generated duplicates get _2, _3... in ID order."""
+    import re
+    import unicodedata
+    unknown = sorted(set(names) - set(labels))
+    if unknown:
+        raise ValueError(f"names must use exported source IDs, not {unknown}")
+    # Blender 4 keeps 63 characters, shared with the UCX_ prefix, the collision index and the LOD suffix.
+    taken, result = {}, {}
+
+    def claim(source, stem):
+        files = [stem] + [f"{stem}_LOD{i}" for i in range(1, levels[source] + 1)]
+        clash = next((taken[f.lower()] for f in files if f.lower() in taken), None)
+        if clash is None:
+            taken.update((f.lower(), source) for f in files)
+            result[source] = stem
+        return clash
+
+    for source, stem in sorted(names.items()):
+        if not isinstance(stem, str) or not re.fullmatch(r"SM_(?!SM_)[A-Za-z0-9_]{1,48}", stem):
+            raise ValueError(f"Invalid name {stem!r}. Use SM_ followed by 1 to 48 ASCII letters, digits or underscores")
+        clash = claim(source, stem)
+        if clash is not None:
+            raise ValueError(f"Name {stem} of object {source} is already used by object {clash}")
+    letters = str.maketrans({"\u00e6": "ae", "\u00c6": "AE", "\u0153": "oe", "\u0152": "OE", "\u00f8": "o", "\u00d8": "O",
+                             "\u00df": "ss", "\u0142": "l", "\u0141": "L", "\u0111": "d", "\u0110": "D"})
+    for source in sorted(set(labels) - set(names)):
+        text = unicodedata.normalize("NFKD", labels[source].translate(letters))
+        text = "".join(c for c in text if not unicodedata.combining(c))
+        text = re.sub(r"[^A-Za-z0-9_]+", "_", text).strip("_")
+        text = re.sub(r"^(?:SM(?:_+|$))+", "", text, flags=re.IGNORECASE)[:44].strip("_")
+        stem = base = "SM_" + (text or f"Mesh_{source}")
+        n = 1
+        while claim(source, stem) is not None:
+            n += 1
+            stem = f"{base}_{n}"
+    return result
+
+
 def decal_input(image):
     if isinstance(image, dict):
         return {"maps": {k: str(v) if isinstance(v, Path) else v for k, v in image.items()}}
@@ -664,7 +800,18 @@ def projector_rotation(normal):
 
 
 class ShaderixelLive:
-    """Explicit, single-document bridge to a new Paint 3D fill. No background writes on project open."""
+    """Explicit, single-document bridge to a new Paint 3D fill. No background writes on project open.
+
+    MeshShade stores linear base colors and Shaderixel exchanges sRGB: values compared and reported here are sRGB.
+    """
+
+    @staticmethod
+    def _to_srgb(x):
+        return 12.92*x if x <= .0031308 else 1.055*x**(1/2.4) - .055
+
+    @staticmethod
+    def _to_linear(x):
+        return x/12.92 if x <= .04045 else ((x + .055)/1.055)**2.4
 
     def __init__(self, client, obj, cli, pid, *, slot=0):
         import uuid
@@ -672,10 +819,14 @@ class ShaderixelLive:
         self.command = [str(cli), "--instance", str(int(pid)), "invoke"]
         self.label = "MeshShade_" + uuid.uuid4().hex[:12]
         self.last = self._local()
-        self.document = self._call("document.info")["name"]
-        self.mesh = self._call("paint3d.info")["mesh"]
-        self.tab = self._call("document.list")["active"]
-        fill = self._call("paint3d.material", action="fill", name=self.label, fullMask=True,
+        listing = self._call("document.list")
+        self.tab = listing["active"]
+        # Recent versions give each tab a stable id: the link keeps working while another tab is shown.
+        row = next((d for d in listing["documents"] if d["index"] == self.tab), {})
+        self.target = {"document": row["id"]} if "id" in row else {}
+        self.document = self._call("document.info", **self.target)["name"]
+        self.mesh = self._call("paint3d.info", **self.target)["mesh"]
+        fill = self._call("paint3d.material", **self.target, action="fill", name=self.label, fullMask=True,
                           baseColor=list(self.last[:3]), roughness=self.last[3], metallic=self.last[4])
         self.layer = fill["id"]
         # Shaderixel allocates the three fill layers in base, roughness, metallic order.
@@ -694,11 +845,14 @@ class ShaderixelLive:
         return result
 
     def _layers(self):
-        if self._call("document.list")["active"] != self.tab:
-            raise RuntimeError("Shaderixel tab changed")
-        doc = self._call("document.info")
-        if doc["name"] != self.document:
-            raise RuntimeError("Shaderixel document changed")
+        if self.target:
+            doc = self._call("document.info", **self.target)  # an error once the tab is closed
+        else:
+            if self._call("document.list")["active"] != self.tab:
+                raise RuntimeError("Shaderixel tab changed")
+            doc = self._call("document.info")
+            if doc["name"] != self.document:
+                raise RuntimeError("Shaderixel document changed")
         return {x["id"]: x["effect"]["params"]["color"] for x in doc["layers"]
                 if x["name"] == self.label and x.get("effect", {}).get("effect") == "solid_color"}
 
@@ -708,7 +862,7 @@ class ShaderixelLive:
         if not item:
             raise RuntimeError("Linked MeshShade object is missing")
         mat = [item["material"], *item.get("extra_materials", [])][self.slot]
-        return tuple(mat["color"]) + (mat["roughness"], mat["metallic"])
+        return tuple(map(self._to_srgb, mat["color"][:3])) + (mat["roughness"], mat["metallic"])
 
     def _remote(self, layers):
         if tuple(sorted(layers)) != self.ids:
@@ -736,13 +890,13 @@ class ShaderixelLive:
                 raise RuntimeError("Shaderixel changed during synchronization")
             for idx, value in zip(self.ids, (merged[:3], [merged[3]]*3, [merged[4]]*3)):
                 if not self._same(layers[idx][:3], value):
-                    self._call("layer.update", id=idx, params={"color": value+[layers[idx][3]]})
+                    self._call("layer.update", **self.target, id=idx, params={"color": value+[layers[idx][3]]})
             if not self._same(self._remote(self._layers()), merged):
                 raise RuntimeError("Shaderixel did not accept all channel changes")
         if pull:
             if not self._same(local, self._local()):
                 raise RuntimeError("MeshShade changed during synchronization")
-            self.client.invoke("material.set", id=self.obj, slot=self.slot, color=merged[:3],
+            self.client.invoke("material.set", id=self.obj, slot=self.slot, color=[self._to_linear(x) for x in merged[:3]],
                                roughness=merged[3], metallic=merged[4])
         self.last = tuple(merged)
         return dict(to_shaderixel=push, to_meshshade=pull, values=merged)

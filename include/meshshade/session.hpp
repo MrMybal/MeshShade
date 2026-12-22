@@ -12,10 +12,12 @@
 #include "meshshade/retopology.hpp"
 #include <cymcp/core.hpp>
 #include <array>
+#include <atomic>
 #include <cstdint>
 #include <filesystem>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -28,6 +30,13 @@ cymcp::Json raster_quality(const Mesh&,int,const cymcp::Cancellation&);
 Mesh simplify_level(const Mesh&, double ratio, double sharp, const cymcp::Cancellation&);
 Mesh volume_surface(const Mesh&, const cymcp::Json&, cymcp::Json& report, const cymcp::Cancellation&, const Mesh* operand=nullptr);
 std::vector<std::uint32_t> orientation_plan(const Mesh& mesh, const cymcp::Cancellation& cancellation);
+// Texture transform of one material slot, rotation in radians as in KHR_texture_transform.
+struct UvTransform { glm::dvec2 scale{1}; double rotation{}; };
+// Per material share of the area whose texture is stretched beyond threshold. A null channel reads UV0.
+cymcp::Json uv_stretch(const Mesh&, std::span<const UvTransform>, const std::vector<glm::vec2>* channel, double threshold,
+                       std::size_t limit, const cymcp::Cancellation&);
+// Give both halves of a grid cell one material where a border follows the triangulation in a saw pattern.
+cymcp::Json clean_material_borders(Mesh&, double angle, std::size_t limit, const cymcp::Cancellation&);
 cymcp::Json analyze_topology(const Mesh& mesh, const cymcp::Json& options, const cymcp::Cancellation& cancellation);
 
 // Shared Shaderixel mask inputs, independently editable per material slot.
@@ -94,6 +103,16 @@ struct Decal {
     bool operator==(const Decal&) const = default;
 };
 
+// Where a part rests on another object. Anchor, normal and orientation live in the frame of the target.
+struct Support {
+    std::uint64_t target{};
+    glm::vec3 anchor{}, normal{0, 0, 1}, seat{}, axis{0, 0, 1};
+    float offset{};
+    glm::quat turn{1, 0, 0, 0};
+    bool align{true};
+    bool operator==(const Support&) const = default;
+};
+
 struct ModuleSocket {
     std::string name, type, polarity;
     glm::vec3 position, normal, up;
@@ -105,6 +124,9 @@ struct Object {
     std::uint64_t instance_of{}, lod_of{};
     float lod_distance{};
     std::string name, source;
+    std::string group;              // Slash separated path, empty at the root.
+    unsigned segments{}, rings{};   // Primitive tessellation, zero keeps the default.
+    bool seamless{};                // Sphere or knot layout of projects before version 11.
     glm::vec3 dimensions{1.0f};
     glm::vec3 position{};
     glm::vec3 rotation{};
@@ -115,6 +137,7 @@ struct Object {
     std::optional<Decal> decal;
     std::vector<Material> extra_materials;
     std::vector<ModuleSocket> sockets;
+    std::optional<Support> support;
 
     std::size_t material_count() const { return 1 + extra_materials.size(); }
     const Material& material_at(std::size_t slot) const { return slot ? extra_materials.at(slot - 1) : material; }
@@ -193,6 +216,15 @@ struct ViewportState {
     int animation_frame = 1;
     std::string animation_panel = "keys";
     std::string model_panel = "tools";
+    bool operator==(const ViewportState&) const = default;
+};
+
+// The file behind the document and the content it holds, whichever client opened or saved it.
+struct DocumentFile {
+    std::filesystem::path path;
+    std::uint64_t saved_stamp{};
+    // Any change of file or saved state, and replacement by a different document.
+    std::uint64_t generation{}, document{};
 };
 
 // One Session owns a document and the typed tools for every client of that document.
@@ -208,13 +240,33 @@ public:
     std::filesystem::path unreal_link() const;
     cymcp::Json sync_links(bool debounce);
     std::uint64_t document_stamp() const;
+    std::uint64_t revision() const;
+    DocumentFile document_file() const;
+    // Without a stamp the document counts as unsaved, for example recovered work.
+    void set_document_file(std::filesystem::path path, std::optional<std::uint64_t> saved_stamp);
+    // Hosted by an editor: replacing unsaved work requires discard_changes.
+    void protect_unsaved_changes(bool enabled);
+    // Write a self-contained copy without changing the document's own file.
+    std::uint64_t save_copy(const std::filesystem::path& path) const;
     const cymcp::Registry& tools() const { return tools_; }
     void register_extension(cymcp::Operation operation);
     std::shared_ptr<const MeshSurface> surface_for(const Object& object) const;
 
 private:
+    // commit() and finish() need mutex_. prepare() only reads its arguments and may run without it.
     void commit(Scene next);
+    static void prepare(const Scene& base, Scene& next);
+    void finish(Scene next);
+    // Install an edit made from a snapshot. False when the document changed in the meantime.
+    bool publish(const Scene& base, Scene next);
+    // Run apply(scene, params[, context]) on a snapshot, without blocking readers.
+    template<class Apply>
+    cymcp::Json transact(const cymcp::Json& params, const cymcp::CallContext& context, const Apply& apply);
+    std::uint64_t write_document(const Scene& scene, const ViewportState& view,
+                                 const std::filesystem::path& path, bool bundle_textures) const;
+    void check_replacement(const cymcp::Json& params) const;
     void register_tools();
+    void register_shapes();
     void register_ai();
     void register_engineering();
     void register_modeling();
@@ -229,6 +281,8 @@ private:
 
     std::filesystem::path resources_;
     std::shared_ptr<cymcp::PrivateFile> exchange_assets_;
+    // Serializes editors and is always taken before mutex_.
+    std::recursive_mutex edit_mutex_;
     mutable std::mutex mutex_;
     mutable std::mutex surface_mutex_;
     std::mutex sync_mutex_;
@@ -239,8 +293,13 @@ private:
     Scene scene_;
     ViewportState viewport_;
     std::vector<Scene> undo_, redo_;
-    std::uint64_t next_id_ = 1;
+    std::atomic<std::uint64_t> next_id_ = 1;
+    // Isolated document used by scene.batch, created on first use.
+    std::unique_ptr<Session> batch_;
+    std::mutex batch_mutex_;
     std::uint64_t next_document_stamp_ = 1;
+    DocumentFile document_file_;
+    bool protect_unsaved_{};
     cymcp::Registry tools_;
 };
 

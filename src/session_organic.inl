@@ -74,7 +74,7 @@
         if (p.value("apply",false) && !candidates.empty()) {
             std::lock_guard lock(mutex_);
             if (scene_.revision!=next.revision) throw Error("SceneChanged","Repeat preview");
-            auto cursor=next_id_;
+            auto cursor=next_id_.load();
             std::size_t k=0;
             for (auto& trial:variants) if (trial.at("valid")==true) {
                 if (replace) {

@@ -11,7 +11,7 @@ void smartMaterial(int offset, int textureSlot, float2 uv, float3 position, floa
     p = float3(p.x, p.z, -p.y);
     normal = float3(normal.x, normal.z, -normal.y);
     float3 halfBounds = bounds.xzy * bounds.w;
-    float4 maps = textureSlot < 0 ? float4(1, 0, 0, 1) : mapSample4(uv, textureSlot + 4);
+    float4 maps = textureSlot < 0 ? float4(1, 0, 0, 1) : mapSample4(uv, textureSlot + 4, 0.0);
     const float3 directions[6] = {
         float3(0, 1, 0), float3(0, -1, 0), float3(1, 0, 0),
         float3(-1, 0, 0), float3(0, 0, 1), float3(0, 0, -1)
@@ -40,8 +40,9 @@ void coatingMaterial(int offset, int slot, float vertexMask, float2 uv, inout fl
     float4 dustDetail = lighting[offset + 3];
     float4 finish = lighting[offset + 4];
     float2 st = float2(uv.x, 1.0 - uv.y);
-    float3 patina = mapSample(st * float2(scaleWear.x, -scaleWear.x), slot + 5);
-    float3 deposit = mapSample(st * float2(scaleWear.y, -scaleWear.y), slot + 6);
+    // These masks are thresholded below. Averaged levels would erase distant chips.
+    float3 patina = mapSample(st * float2(scaleWear.x, -scaleWear.x), slot + 5, 0.0);
+    float3 deposit = mapSample(st * float2(scaleWear.y, -scaleWear.y), slot + 6, 0.0);
     float threshold = 0.945 - scaleWear.z * 0.69;
     float wear = max(smoothstep(threshold, threshold + 0.081, patina.r), patina.g * scaleWear.w);
     wear *= lerp(1.0, saturate(vertexMask), saturate(-lighting[offset].w - 1.0));
@@ -52,7 +53,7 @@ void coatingMaterial(int offset, int slot, float vertexMask, float2 uv, inout fl
     metallic = lerp(lerp(metallic, finish.x, wear), 0.021, dust);
     roughness = saturate(lerp(lerp(roughness, finish.y, wear), finish.z, dust) + (grain - 0.5) * finish.w);
     ao *= lerp(1.0, 0.78, dust);
-    float3 detail = mapSample(st * float2(dustDetail.z, -dustDetail.z), slot + 7) * 2.0 - 1.0;
+    float3 detail = mapSample(st * float2(dustDetail.z, -dustDetail.z), slot + 7, dustDetail.z) * 2.0 - 1.0;
     normalTS.xy += detail.xy * dustDetail.w;
     normalTS.z *= max(0.001, lerp(1.0, detail.z, dustDetail.w));
 }

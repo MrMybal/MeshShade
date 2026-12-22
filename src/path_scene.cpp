@@ -49,6 +49,32 @@ void build(PathScene& scene, Iterator begin, Iterator end) {
     scene.nodes[index].low.w = std::bit_cast<float>(static_cast<std::uint32_t>(scene.nodes.size()));
 }
 
+void flatten(const PathChunk& chunk, PathTriangle* output) {
+    const auto& mesh = *chunk.mesh;
+    for (std::uint32_t copy = 0; copy < chunk.copies; ++copy) {
+        const auto offset = chunk.position + static_cast<float>(copy) * chunk.array_step;
+        std::size_t i = 0;
+        for (std::size_t f = 0; f < mesh.face_count(); ++f) {
+            const auto slot = 2 * static_cast<std::size_t>(mesh.slot(f));
+            const auto& color = chunk.materials.at(slot);
+            const auto& surface = chunk.materials.at(slot + 1);
+            const auto end = i + mesh.face_width(f);
+            for (; i < end; i += 3) {
+                const auto& a = mesh.vertices[mesh.indices[i]];
+                const auto& b = mesh.vertices[mesh.indices[i + 1]];
+                const auto& c = mesh.vertices[mesh.indices[i + 2]];
+                // Three UNORM8 weights fit exactly in a float, preserving the path buffer stride.
+                const float mask = std::round(a.wear * 255) + std::round(b.wear * 255) * 256 +
+                                   std::round(c.wear * 255) * 65536;
+                *output++ = {{a.position + offset, surface.x}, {b.position + offset, surface.y},
+                    {c.position + offset, surface.z}, color,
+                    {a.uv.x, a.uv.y, b.uv.x, b.uv.y}, {c.uv.x, c.uv.y, mask, chunk.decal},
+                    {a.normal, offset.x}, {b.normal, offset.y}, {c.normal, offset.z}};
+            }
+        }
+    }
+}
+
 } // namespace
 
 std::size_t count_triangles(const Scene& scene) {
@@ -58,48 +84,49 @@ std::size_t count_triangles(const Scene& scene) {
     return count;
 }
 
-PathScene build_path_scene(const Scene& scene, const std::unordered_map<const TextureSet*, std::size_t>& atlas,
-                           const std::vector<std::vector<int>>& smart_slots, bool hardware) {
-    const auto count = count_triangles(scene);
-    PathScene path;
-    path.triangles.reserve(count);
+PathChanges update_path_scene(PathScene& path, const Scene& scene,
+                              const std::unordered_map<const TextureSet*, std::size_t>& atlas,
+                              const std::vector<std::vector<int>>& smart_slots, bool hardware) {
+    std::vector<PathChunk> next;
+    std::size_t total = 0;
     for (std::size_t n = 0; n < scene.objects.size(); ++n) {
         const auto& object = scene.objects[n];
         if (!object.visible) continue;
-        const auto& mesh = *render_mesh(object);
-        std::vector<float> maps(object.material_count(), -1.f);
-        for (std::size_t i = 0; i < maps.size(); ++i) {
-            if (const auto& set = object.material_at(i).textures)
-                maps[i] = static_cast<float>(atlas.at(set.get()));
+        PathChunk chunk{.mesh = render_mesh(object), .position = object.position, .array_step = object.array_step,
+                        .copies = object.array_count, .decal = object.decal ? 1.f + object.decal->opacity : 0.f};
+        for (std::size_t slot = 0; slot < object.material_count(); ++slot) {
+            const auto& mat = object.material_at(slot);
+            chunk.materials.emplace_back(mat.render_color(), static_cast<float>(smart_slots[n][slot]));
+            chunk.materials.emplace_back(mat.render_roughness(), mat.render_metallic(),
+                mat.textures ? static_cast<float>(atlas.at(mat.textures.get())) : -1.f, 0.f);
         }
-        for (std::uint32_t copy = 0; copy < object.array_count; ++copy) {
-            const auto offset = object.position + static_cast<float>(copy) * object.array_step;
-            std::size_t i = 0;
-            for (std::size_t f = 0; f < mesh.face_count(); ++f) {
-                const auto slot = mesh.slot(f);
-                const auto& mat = object.material_at(slot);
-                const vec4 color(mat.render_color(), static_cast<float>(smart_slots[n][slot]));
-                const auto end = i + mesh.face_width(f);
-                for (; i < end; i += 3) {
-                    const auto& a = mesh.vertices[mesh.indices[i]];
-                    const auto& b = mesh.vertices[mesh.indices[i + 1]];
-                    const auto& c = mesh.vertices[mesh.indices[i + 2]];
-                    // Three UNORM8 weights fit exactly in a float, preserving the path buffer stride.
-                    const float mask = std::round(a.wear * 255) + std::round(b.wear * 255) * 256 +
-                                       std::round(c.wear * 255) * 65536;
-                    path.triangles.push_back({{a.position + offset, mat.render_roughness()},
-                        {b.position + offset, mat.render_metallic()}, {c.position + offset, maps[slot]}, color,
-                        {a.uv.x, a.uv.y, b.uv.x, b.uv.y}, {c.uv.x, c.uv.y, mask, object.decal ? 1.f + object.decal->opacity : 0.f},
-                        {a.normal, offset.x}, {b.normal, offset.y}, {c.normal, offset.z}});
-                }
-            }
-        }
+        chunk.first = total;
+        chunk.count = chunk.mesh->indices.size() / 3 * chunk.copies;
+        total += chunk.count;
+        next.push_back(std::move(chunk));
     }
-    if (!hardware && count) {
-        path.nodes.reserve(count);
+    PathChanges changes;
+    changes.geometry = !hardware || total != path.triangles.size() || next.size() != path.chunks.size();
+    path.triangles.resize(total);
+    for (std::size_t i = 0; i < next.size(); ++i) {
+        const auto& chunk = next[i];
+        const auto* old = hardware && i < path.chunks.size() ? &path.chunks[i] : nullptr;
+        const bool shape = old && chunk.same_shape(*old);
+        if (!chunk.count || (shape && chunk.materials == old->materials && chunk.decal == old->decal)) continue;
+        changes.geometry |= !shape;
+        flatten(chunk, path.triangles.data() + chunk.first);
+        if (!changes.triangles.empty() && changes.triangles.back().first + changes.triangles.back().second == chunk.first)
+            changes.triangles.back().second += chunk.count;
+        else changes.triangles.emplace_back(chunk.first, chunk.count);
+    }
+    path.nodes.clear();
+    if (hardware) {
+        path.chunks = std::move(next);
+    } else if (total) {
+        path.nodes.reserve(total);
         build(path, path.triangles.begin(), path.triangles.end());
     }
-    return path;
+    return changes;
 }
 
 } // namespace meshshade

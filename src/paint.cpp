@@ -9,7 +9,10 @@
 #include <glm/geometric.hpp>
 #include <glm/exponential.hpp>
 #include <glm/vec4.hpp>
+#include "parallel.hpp"
 #include <algorithm>
+#include <list>
+#include <mutex>
 #include <cmath>
 #include <fstream>
 #include <ranges>
@@ -26,31 +29,85 @@ using glm::vec2;
 using glm::vec3;
 using glm::vec4;
 
+float wedge(vec2 a, vec2 b) { return a.x * b.y - a.y * b.x; }
+
 struct Frame {
     vec3 normal{}, tangent{}, bitangent{};
     float pixel_scale{};
-};
+    // Affine maps between the canvas and the triangle.
+    vec3 origin{}, e{}, f{}, u_slope{}, v_slope{};
+    vec2 uv{}, v{}, w{};
+    float determinant{};
+    std::array<int, 4> pixels{}; // Inclusive x0, y0, x1, y1.
+    vec3 low{}, high{};
 
-struct Texel {
-    vec3 position{};
-    int triangle = -1;
+    vec3 position(vec2 point, float* margin = nullptr) const {
+        const auto s = wedge(point, w) / determinant, t = wedge(v, point) / determinant;
+        if (margin) *margin = std::min({s, t, 1 - s - t});
+        return origin + s * e + t * f;
+    }
 };
 
 struct Surface {
+    int side{};
     std::vector<Frame> triangles;
-    std::vector<Texel> texels;
-    std::vector<int> covered;
+    std::vector<int> texels; // Triangle under each pixel, or -1.
+    std::shared_ptr<const PaintCoverage> coverage;
+
+    vec2 offset(int index, const Frame& triangle) const {
+        return vec2((float(index % side) + .5f) / side, 1 - (float(index / side) + .5f) / side) - triangle.uv;
+    }
+    vec3 position(int index) const {
+        const auto& triangle = triangles[texels[index]];
+        return triangle.position(offset(index, triangle));
+    }
+    std::size_t bytes() const { return texels.size() * sizeof(int) + triangles.size() * sizeof(Frame); }
 };
 
-float wedge(vec2 a, vec2 b) { return a.x * b.y - a.y * b.x; }
+// Reach a few pixels past each island, so filtering and mip levels never mix the background into a seam.
+std::shared_ptr<const PaintCoverage> pad_coverage(int side, std::vector<bool> covered) {
+    auto result = std::make_shared<PaintCoverage>();
+    const int distance = std::max(4, side / 128);
+    std::vector<int> source(covered.size(), -1);
+    std::vector<int> frontier, next;
+    for (int i = 0; i < int(covered.size()); ++i) if (covered[i]) {
+        source[i] = i;
+        const int x = i % side, y = i / side;
+        if ((x && !covered[i - 1]) || (x + 1 < side && !covered[i + 1]) || (y && !covered[i - side]) ||
+            (y + 1 < side && !covered[i + side])) frontier.push_back(i);
+    }
+    const auto length = [side](int a, int b) {
+        const int x = a % side - b % side, y = a / side - b / side;
+        return x * x + y * y;
+    };
+    for (int step = 0; step < distance && !frontier.empty(); ++step) {
+        next.clear();
+        for (const auto i : frontier) for (int dy = -1; dy <= 1; ++dy) for (int dx = -1; dx <= 1; ++dx) {
+            const int x = i % side + dx, y = i / side + dy;
+            if (x < 0 || y < 0 || x >= side || y >= side) continue;
+            const int j = y * side + x;
+            if (covered[j]) continue;
+            if (source[j] < 0) next.push_back(j);
+            else if (length(j, source[j]) <= length(j, source[i])) continue;
+            source[j] = source[i];
+        }
+        frontier.swap(next);
+    }
+    for (int i = 0; i < int(covered.size()); ++i)
+        if (!covered[i] && source[i] >= 0) result->padding.push_back({std::uint32_t(i), std::uint32_t(source[i])});
+    result->covered = std::move(covered);
+    return result;
+}
 
 Surface rasterize(const Mesh& mesh, const cymcp::Cancellation& cancellation, PaintTarget target) {
     const int side = target.side;
     if (side < 1 || side > max_paint_side) throw Error("PaintStack", "Invalid canvas size");
     Surface surface;
+    surface.side = side;
     surface.triangles.resize(mesh.indices.size() / 3);
-    surface.texels.resize(side * side);
+    surface.texels.resize(std::size_t(side) * side, -1);
     std::size_t visits = 0, face = 0, end = 0;
+    bool painted = false;
     for (std::size_t i = 0; i < mesh.indices.size(); i += 3) {
         if ((i / 3) % 1024 == 0) cancellation.check();
         if (i == end) end += mesh.face_width(face++);
@@ -70,29 +127,65 @@ Surface rasterize(const Mesh& mesh, const cymcp::Cancellation& cancellation, Pai
         const auto u_dir = (e * w.y - f * v.y) / determinant;
         const auto v_dir = (f * v.x - e * w.x) / determinant;
         const auto n = glm::normalize(normal), t = glm::normalize(u_dir);
-        surface.triangles[i / 3] = {n, t, glm::cross(n, t) * std::copysign(1.f, determinant),
-                                    std::max(glm::length(u_dir), glm::length(v_dir)) / side};
         const int x0 = std::clamp(int(std::floor(low.x * side)), 0, side - 1);
         const int x1 = std::clamp(int(std::floor(high.x * side)), 0, side - 1);
         const int y0 = std::clamp(int(std::floor((1 - high.y) * side)), 0, side - 1);
         const int y1 = std::clamp(int(std::floor((1 - low.y) * side)), 0, side - 1);
+        const auto s_slope = glm::cross(f, normal) / glm::dot(normal, normal), t_slope = glm::cross(normal, e) / glm::dot(normal, normal);
+        auto& frame = surface.triangles[i / 3];
+        frame = {n, t, glm::cross(n, t) * std::copysign(1.f, determinant), std::max(glm::length(u_dir), glm::length(v_dir)) / side,
+                 a.position, e, f, v.x * s_slope + w.x * t_slope, v.y * s_slope + w.y * t_slope, a.uv, v, w, determinant, {x0, y0, x1, y1},
+                 glm::min(a.position, glm::min(b.position, c.position)), glm::max(a.position, glm::max(b.position, c.position))};
         visits += static_cast<std::size_t>(x1 - x0 + 1) * (y1 - y0 + 1);
         if (visits > std::max<std::size_t>(40'000'000, std::size_t(side) * side * 16)) throw Error("PaintUV", "UV layout exceeds the painting budget");
         for (int y = y0; y <= y1; ++y) for (int x = x0; x <= x1; ++x) {
-            const auto point = vec2((float(x) + .5f) / side, 1 - (float(y) + .5f) / side) - a.uv;
-            const auto s = wedge(point, w) / determinant, t_uv = wedge(v, point) / determinant;
-            const auto margin = std::min({s, t_uv, 1 - s - t_uv});
-            if (margin < -1e-5f) continue;
-            const auto position = a.position + s * e + t_uv * f;
             const auto index = y * side + x;
-            auto& texel = surface.texels[index];
-            if (texel.triangle < 0) surface.covered.push_back(index);
-            else if (margin > .001f && glm::distance(texel.position, position) > 1e-4f)
+            float margin;
+            const auto position = frame.position(surface.offset(index, frame), &margin);
+            if (margin < -1e-5f) continue;
+            if (surface.texels[index] >= 0 && margin > .001f && glm::distance(surface.position(index), position) > 1e-4f)
                 throw Error("PaintUV", "UV faces overlap. Unwrap the mesh in Paint to give each face its own pixels.");
-            texel = {position, static_cast<int>(i / 3)};
+            surface.texels[index] = static_cast<int>(i / 3);
+            painted = true;
         }
     }
-    if (surface.covered.empty()) throw Error("PaintUV", "There are no paintable UV islands. Unwrap the mesh in Paint.");
+    if (!painted) throw Error("PaintUV", "There are no paintable UV islands. Unwrap the mesh in Paint.");
+    std::vector<bool> covered(surface.texels.size());
+    for (std::size_t i = 0; i < covered.size(); ++i) covered[i] = surface.texels[i] >= 0;
+    surface.coverage = pad_coverage(side, std::move(covered));
+    return surface;
+}
+
+// Successive strokes reuse the layout of an unchanged mesh. The weak owner rules out a recycled address.
+std::shared_ptr<const Surface> paint_canvas(const std::shared_ptr<const Mesh>& mesh, const cymcp::Cancellation& cancellation,
+                                           PaintTarget target) {
+    struct Entry {
+        std::weak_ptr<const Mesh> mesh;
+        std::size_t material{};
+        std::shared_ptr<const Surface> surface;
+    };
+    constexpr std::size_t budget = 512u << 20;
+    static std::mutex mutex;
+    static std::list<Entry> entries;
+    {
+        std::lock_guard lock(mutex);
+        std::erase_if(entries, [](const Entry& entry) { return entry.mesh.expired(); });
+        const auto found = std::ranges::find_if(entries, [&](const Entry& entry) {
+            return entry.mesh.lock() == mesh && entry.material == target.material && entry.surface->side == target.side;
+        });
+        if (found != entries.end()) {
+            entries.splice(entries.begin(), entries, found);
+            return found->surface;
+        }
+    }
+    auto surface = std::make_shared<const Surface>(rasterize(*mesh, cancellation, target));
+    std::lock_guard lock(mutex);
+    entries.push_front({mesh, target.material, surface});
+    std::size_t total = 0;
+    for (auto it = entries.begin(); it != entries.end();) {
+        total += it->surface->bytes();
+        it = total > budget ? entries.erase(it) : std::next(it);
+    }
     return surface;
 }
 
@@ -120,14 +213,14 @@ vec3 relief(const PaintStroke& stroke, const Frame& triangle, vec3 offset) {
     return unit_normal(slope * strength + vec3(0, 0, 1)) * .5f + .5f;
 }
 
-std::string encoded_png(const PaintPixels& pixels, int side) {
+std::string encoded_png(const PaintPixels& pixels, int side, int components = 4) {
     std::vector<std::uint8_t> bytes;
     const auto collect = [](void* context, void* data, int length) {
         auto& out = *static_cast<PaintPixels*>(context);
         const auto* first = static_cast<const std::uint8_t*>(data);
         out.insert(out.end(), first, first + length);
     };
-    if (!stbi_write_png_to_func(collect, &bytes, side, side, 4, pixels.data(), side * 4))
+    if (!stbi_write_png_to_func(collect, &bytes, side, side, components, pixels.data(), side * components))
         throw Error("PaintEncode", "Could not encode the paint layer");
     constexpr std::string_view digits = "0123456789abcdef";
     std::string hex;
@@ -170,10 +263,11 @@ PaintChannel paint_channel(std::string_view name) {
 }
 
 std::vector<int> index_paint_uv(const Mesh& mesh, const cymcp::Cancellation& cancellation, PaintTarget target) {
-    const auto surface = rasterize(mesh, cancellation, target);
-    std::vector<int> index(surface.texels.size(), -1);
-    for (const auto pixel : surface.covered) index[pixel] = surface.texels[pixel].triangle;
-    return index;
+    return rasterize(mesh, cancellation, target).texels;
+}
+
+std::vector<int> index_paint_uv(const std::shared_ptr<const Mesh>& mesh, const cymcp::Cancellation& cancellation, PaintTarget target) {
+    return paint_canvas(mesh, cancellation, target)->texels;
 }
 
 std::optional<PaintUvHit> pick_paint_uv(const Mesh& mesh, std::span<const int> index, vec2 uv) {
@@ -258,10 +352,12 @@ bool PaintStack::empty_pixels() const {
     });
 }
 
-std::shared_ptr<const PaintLayers> paint_surface(const Mesh& mesh, const PaintLayers* old,
+std::shared_ptr<const PaintLayers> paint_surface(const std::shared_ptr<const Mesh>& mesh, const PaintLayers* old,
     std::span<const PaintDab> dabs, const PaintStroke& stroke, const cymcp::Cancellation& cancellation, PaintTarget target) {
-    const auto surface = rasterize(mesh, cancellation, target);
+    const auto canvas = paint_canvas(mesh, cancellation, target);
+    const auto& surface = *canvas;
     auto layers = old ? std::make_shared<PaintLayers>(*old) : std::make_shared<PaintLayers>();
+    layers->coverage = surface.coverage;
     auto& layer = layers->planes[static_cast<std::size_t>(stroke.channel)];
     const bool erase = stroke.brush == PaintBrush::erase;
     if (erase && !layer) throw Error("EmptyPaintStroke", "There is no paint in this channel to erase");
@@ -269,51 +365,75 @@ std::shared_ptr<const PaintLayers> paint_surface(const Mesh& mesh, const PaintLa
                           std::make_shared<PaintPixels>(target.bytes());
     bool changed = false;
     const float radius2 = stroke.radius * stroke.radius;
-    std::size_t counter = 0;
-    for (const auto index : surface.covered) {
-        if (counter++ % 4096 == 0) cancellation.check();
-        const auto& texel = surface.texels[index];
-        const auto& triangle = surface.triangles[texel.triangle];
-        float coverage = 0;
-        vec3 brush_color{};
-        for (const auto& dab : dabs) {
-            if (glm::dot(triangle.normal, dab.normal) < .12f || dab.pressure <= 0) continue;
-            const auto offset = texel.position - dab.center;
-            if (std::abs(glm::dot(offset, dab.normal)) > stroke.radius * .45f) continue;
-            const auto distance2 = glm::dot(offset, offset);
-            if (distance2 >= radius2) continue;
-            const float border = std::clamp((1 - std::sqrt(distance2 / radius2)) /
-                                           std::max(.001f, 1 - stroke.hardness), 0.f, 1.f);
-            const float alpha = border * border * (3 - 2 * border) * stroke.opacity * dab.pressure;
-            if (alpha > coverage) {
-                coverage = alpha;
-                brush_color = relief(stroke, triangle, offset);
+    // Keep the strongest dab per pixel, in tiles allocated only where the stroke passes.
+    struct Mark { float coverage{}; int dab{}; };
+    constexpr int tile = 64;
+    const int side = surface.side, columns = (side + tile - 1) / tile;
+    std::vector<std::vector<Mark>> tiles(std::size_t(columns) * columns);
+    for (int d = 0; d < static_cast<int>(dabs.size()); ++d) {
+        cancellation.check();
+        const auto& dab = dabs[d];
+        if (dab.pressure <= 0) continue;
+        for (int k = 0; k < static_cast<int>(surface.triangles.size()); ++k) {
+            const auto& triangle = surface.triangles[k];
+            if (triangle.determinant == 0) continue;
+            const auto gap = glm::clamp(dab.center, triangle.low, triangle.high) - dab.center;
+            if (glm::dot(gap, gap) > radius2 * 1.0001f || glm::dot(triangle.normal, dab.normal) < .12f) continue;
+            // The brush sphere meets the triangle plane inside this pixel rectangle.
+            const auto offset = dab.center - triangle.origin;
+            const auto center = triangle.uv + vec2(glm::dot(offset, triangle.u_slope), glm::dot(offset, triangle.v_slope));
+            const auto reach = stroke.radius * vec2(glm::length(triangle.u_slope), glm::length(triangle.v_slope));
+            const auto pixel = [&](float value) { return static_cast<int>(std::floor(std::clamp(value * side, -2.f, side + 2.f))); };
+            const int x0 = std::max(triangle.pixels[0], pixel(center.x - reach.x) - 1), x1 = std::min(triangle.pixels[2], pixel(center.x + reach.x) + 1);
+            const int y0 = std::max(triangle.pixels[1], pixel(1 - center.y - reach.y) - 1), y1 = std::min(triangle.pixels[3], pixel(1 - center.y + reach.y) + 1);
+            for (int y = y0; y <= y1; ++y) for (int x = x0; x <= x1; ++x) {
+                const int index = y * side + x;
+                if (surface.texels[index] != k) continue;
+                const auto distance = surface.position(index) - dab.center;
+                if (std::abs(glm::dot(distance, dab.normal)) > stroke.radius * .45f) continue;
+                const auto distance2 = glm::dot(distance, distance);
+                if (distance2 >= radius2) continue;
+                const float border = std::clamp((1 - std::sqrt(distance2 / radius2)) /
+                                               std::max(.001f, 1 - stroke.hardness), 0.f, 1.f);
+                const float alpha = border * border * (3 - 2 * border) * stroke.opacity * dab.pressure;
+                auto& block = tiles[y / tile * columns + x / tile];
+                if (block.empty()) block.resize(tile * tile);
+                auto& mark = block[y % tile * tile + x % tile];
+                if (alpha > mark.coverage) mark = {alpha, d};
             }
         }
-        if (encode(coverage) == 0) continue;
-        auto* data = pixels->data() + 4 * index;
-        const auto previous = read_pixel(data);
-        const float retained = previous.a * (1 - coverage);
-        const float alpha = erase ? retained : retained + coverage;
-        if (encode(alpha) == 0) write_pixel(data, vec4(0));
-        else if (erase) data[3] = encode(alpha);
-        else write_pixel(data, {(vec3(previous) * retained + brush_color * coverage) / alpha, alpha});
-        changed |= read_pixel(data) != previous;
     }
+    for (int block = 0; block < static_cast<int>(tiles.size()); ++block)
+        for (int i = 0; i < static_cast<int>(tiles[block].size()); ++i) {
+            const auto [coverage, dab] = tiles[block][i];
+            if (encode(coverage) == 0) continue;
+            const int index = (block / columns * tile + i / tile) * side + block % columns * tile + i % tile;
+            const auto brush_color = relief(stroke, surface.triangles[surface.texels[index]], surface.position(index) - dabs[dab].center);
+            auto* data = pixels->data() + 4 * std::size_t(index);
+            const auto previous = read_pixel(data);
+            const float retained = previous.a * (1 - coverage);
+            const float alpha = erase ? retained : retained + coverage;
+            if (encode(alpha) == 0) write_pixel(data, vec4(0));
+            else if (erase) data[3] = encode(alpha);
+            else write_pixel(data, {(vec3(previous) * retained + brush_color * coverage) / alpha, alpha});
+            changed |= read_pixel(data) != previous;
+        }
     if (!changed) throw Error("EmptyPaintStroke", "No paintable pixels changed under the brush");
     layer = std::move(pixels);
     return layers;
 }
 
-std::shared_ptr<const PaintLayers> fill_paint(const Mesh& mesh, const PaintLayers* old, PaintChannel channel,
+std::shared_ptr<const PaintLayers> fill_paint(const std::shared_ptr<const Mesh>& mesh, const PaintLayers* old, PaintChannel channel,
     vec3 value, float opacity, const cymcp::Cancellation& cancellation, PaintTarget target) {
     if (opacity <= 0) throw Error("PaintFill", "The fill opacity must be positive");
-    const auto surface = rasterize(mesh, cancellation, target);
+    const auto surface = paint_canvas(mesh, cancellation, target);
     auto layers = old ? std::make_shared<PaintLayers>(*old) : std::make_shared<PaintLayers>();
+    layers->coverage = surface->coverage;
     auto& layer = layers->planes[static_cast<std::size_t>(channel)];
     auto pixels = layer ? std::make_shared<PaintPixels>(*layer) :
                           std::make_shared<PaintPixels>(target.bytes());
-    for (const auto index : surface.covered) {
+    for (std::size_t index = 0; index < surface->texels.size(); ++index) {
+        if (surface->texels[index] < 0) continue;
         auto* data = pixels->data() + 4 * index;
         const auto previous = read_pixel(data);
         const float retained = previous.a * (1 - opacity);
@@ -324,32 +444,36 @@ std::shared_ptr<const PaintLayers> fill_paint(const Mesh& mesh, const PaintLayer
     return layers;
 }
 
-std::shared_ptr<const PaintLayers> spread_paint(const Mesh& mesh, const PaintLayers& old, PaintChannel channel,
+std::shared_ptr<const PaintLayers> spread_paint(const std::shared_ptr<const Mesh>& mesh, const PaintLayers& old, PaintChannel channel,
     const WetPaint& settings, const cymcp::Cancellation& cancellation, PaintTarget target) {
     const auto slot = static_cast<std::size_t>(channel);
     if (!old.planes[slot]) throw Error("PaintFlow", "Paint this channel before starting diffusion");
-    const auto surface = rasterize(mesh, cancellation, target);
+    const auto canvas = paint_canvas(mesh, cancellation, target);
+    const auto& surface = *canvas;
+    std::vector<int> covered;
+    for (int i = 0; i < static_cast<int>(surface.texels.size()); ++i) if (surface.texels[i] >= 0) covered.push_back(i);
     auto layers = std::make_shared<PaintLayers>(old);
+    layers->coverage = surface.coverage;
     const auto side = target.side, pixel_count = side * side;
     std::vector<vec4> current(pixel_count), next(pixel_count);
     std::vector<std::array<int, 4>> neighbors(pixel_count);
     std::vector<std::array<float, 4>> runoff;
     if (settings.runoff > 0) runoff.resize(pixel_count);
-    for (const auto index : surface.covered) {
+    for (const auto index : covered) {
         auto sample = read_pixel(old.planes[slot]->data() + 4 * index);
         current[index] = {vec3(sample) * sample.a, sample.a};
-        const auto& center = surface.texels[index];
+        const auto position = surface.position(index);
+        const auto pixel_scale = surface.triangles[surface.texels[index]].pixel_scale;
         const std::array candidates{index % side ? index - 1 : -1, index % side < side - 1 ? index + 1 : -1,
                                     index >= side ? index - side : -1, index < pixel_count - side ? index + side : -1};
         auto& adjacent = neighbors[index];
         for (std::size_t i = 0; i < candidates.size(); ++i) {
             adjacent[i] = index;
             if (candidates[i] < 0) continue;
-            const auto& other = surface.texels[candidates[i]];
-            if (other.triangle < 0) continue;
-            const auto limit = 2 * std::max(surface.triangles[center.triangle].pixel_scale,
-                                            surface.triangles[other.triangle].pixel_scale);
-            const auto step = other.position - center.position;
+            const auto other = surface.texels[candidates[i]];
+            if (other < 0) continue;
+            const auto limit = 2 * std::max(pixel_scale, surface.triangles[other].pixel_scale);
+            const auto step = surface.position(candidates[i]) - position;
             const auto distance = glm::length(step);
             if (distance > limit) continue;
             adjacent[i] = candidates[i];
@@ -362,7 +486,7 @@ std::shared_ptr<const PaintLayers> spread_paint(const Mesh& mesh, const PaintLay
         const float wetness = std::pow(1 - settings.drying, static_cast<float>(step));
         const float drift = .07f * settings.runoff * wetness;
         const float diffusion = settings.diffusion * wetness * (runoff.empty() ? 1.f : .72f);
-        for (const auto index : surface.covered) {
+        for (const auto index : covered) {
             vec4 mean(0), moved(0);
             for (const auto other : neighbors[index]) mean += current[other] * .25f;
             if (!runoff.empty()) for (std::size_t i = 0; i < 4; ++i) {
@@ -375,7 +499,7 @@ std::shared_ptr<const PaintLayers> spread_paint(const Mesh& mesh, const PaintLay
         current.swap(next);
     }
     auto pixels = std::make_shared<PaintPixels>(*old.planes[slot]);
-    for (const auto index : surface.covered) {
+    for (const auto index : covered) {
         const auto sample = current[index];
         write_pixel(pixels->data() + 4 * index, encode(sample.a) > 0 ? vec4(vec3(sample) / sample.a, sample.a) : vec4(0));
     }
@@ -410,7 +534,16 @@ Json describe_paint_stack(const PaintStack& stack, bool document) {
         auto channels = Json::array();
         if (layer.pixels) for (std::size_t i = 0; i < paint_names.size(); ++i)
             if (layer.pixels->planes[i]) channels.push_back(paint_names[i]);
-        if (document && !channels.empty()) item["pixels"] = encode_paint(*layer.pixels, stack.resolution);
+        if (document && !channels.empty()) {
+            item["pixels"] = encode_paint(*layer.pixels, stack.resolution);
+            // The seam padding is derived from the islands, which the material alone does not know.
+            if (layer.pixels->coverage) {
+                const auto& covered = layer.pixels->coverage->covered;
+                PaintPixels mask(covered.size());
+                for (std::size_t i = 0; i < mask.size(); ++i) mask[i] = covered[i] ? 255 : 0;
+                item["coverage"] = encoded_png(mask, stack.resolution, 1);
+            }
+        }
         if (!document) item["channels"] = std::move(channels);
         layers.push_back(std::move(item));
     }
@@ -426,6 +559,7 @@ std::shared_ptr<const PaintStack> read_paint_stack(const Json& data) {
     auto stack = std::make_shared<PaintStack>();
     stack->resolution = data.value("resolution", default_paint_side);
     constexpr std::uint64_t max_id = 9007199254740991ULL;
+    std::vector<std::pair<Json, std::shared_ptr<const PaintCoverage>>> masks; // Layers usually share one layout.
     for (const auto& entry : entries) {
         PaintLayer layer;
         if (!entry.at("id").is_number_integer() || !entry.at("opacity").is_number())
@@ -439,7 +573,21 @@ std::shared_ptr<const PaintStack> read_paint_stack(const Json& data) {
         layer.visible = entry.at("visible").get<bool>();
         layer.locked = entry.value("locked", false);
         layer.blend = paint_blend(entry.at("blend").get_ref<const std::string&>());
-        if (entry.contains("pixels")) layer.pixels = decode_paint(entry.at("pixels"), stack->resolution);
+        if (entry.contains("pixels")) {
+            auto pixels = std::make_shared<PaintLayers>(*decode_paint(entry.at("pixels"), stack->resolution));
+            if (entry.contains("coverage")) {
+                const auto& image = entry.at("coverage");
+                if (!image.is_string()) throw Error("PaintDecode", "Expected embedded coverage PNG");
+                if (masks.empty() || masks.back().first != image) {
+                    const auto mask = decoded_png(image.get_ref<const std::string&>(), stack->resolution);
+                    std::vector<bool> covered(mask.size() / 4);
+                    for (std::size_t i = 0; i < covered.size(); ++i) covered[i] = mask[4 * i] > 127;
+                    masks.emplace_back(image, pad_coverage(stack->resolution, std::move(covered)));
+                }
+                pixels->coverage = masks.back().second;
+            }
+            layer.pixels = std::move(pixels);
+        }
         stack->next_id = std::max(stack->next_id, layer.id + 1);
         stack->layers.push_back(std::move(layer));
     }
@@ -478,8 +626,8 @@ vec3 to_linear(vec3 rgb) {
 }
 
 // Evaluate at PNG pixel centers, with independent native dimensions and repeat wrapping.
-vec3 repeat_sample(const TextureImage& image, vec2 st) {
-    if (image.width == 1 && image.height == 1) return vec3(read_pixel(image.rgba.data()));
+vec4 repeat_pixel(const TextureImage& image, vec2 st) {
+    if (image.width == 1 && image.height == 1) return read_pixel(image.rgba.data());
     const vec2 size{image.width, image.height};
     const auto p = glm::fract(st) * size - .5f;
     const auto f = glm::fract(p);
@@ -487,11 +635,13 @@ vec3 repeat_sample(const TextureImage& image, vec2 st) {
     const auto y0 = (int(std::floor(p.y)) + image.height) % image.height;
     const auto x1 = (x0 + 1) % image.width, y1 = (y0 + 1) % image.height;
     const auto texel = [&](std::size_t x, std::size_t y) {
-        return vec3(read_pixel(image.rgba.data() + 4 * (y * image.width + x)));
+        return read_pixel(image.rgba.data() + 4 * (y * image.width + x));
     };
     return glm::mix(glm::mix(texel(x0, y0), texel(x1, y0), f.x),
                     glm::mix(texel(x0, y1), texel(x1, y1), f.x), f.y);
 }
+
+vec3 repeat_sample(const TextureImage& image, vec2 st) { return vec3(repeat_pixel(image, st)); }
 
 } // namespace
 
@@ -554,7 +704,6 @@ void compose_paint(Material& material) {
         return;
     }
     const auto side = material.paint->resolution;
-    const auto paint_bytes = PaintTarget{side}.bytes();
     auto textures = material.unpainted_textures ? std::make_shared<TextureSet>(*material.unpainted_textures) :
                                                    std::make_shared<TextureSet>(*load_textures(Json::object()));
     const auto tint = to_srgb(material.color);
@@ -569,40 +718,77 @@ void compose_paint(Material& material) {
         const bool scalar = channel == PaintChannel::roughness || channel == PaintChannel::metallic;
         const int component = channel == PaintChannel::roughness ? 1 : 2;
         const float factor = channel == PaintChannel::roughness ? material.roughness : material.metallic;
-        // Preserve the source map's native grid when compositing a painted overlay.
-        auto image = std::make_shared<TextureImage>(*textures->images[slots[i]]);
-        if (image->width == 1 && image->height == 1) {
-            image->width = image->height = side;
-            image->rgba.resize(paint_bytes);
-            for (std::size_t j = 4; j < paint_bytes; j += 4)
-                std::copy_n(image->rgba.data(), 4, image->rgba.data() + j);
+        // Keep the finer grid of the source map and the canvas, whichever paints more detail.
+        const auto& source = *textures->images[slots[i]];
+        auto image = std::make_shared<TextureImage>();
+        image->width = std::max<std::uint32_t>(source.width, side);
+        image->height = std::max<std::uint32_t>(source.height, side);
+        if (image->width == source.width && image->height == source.height) image->rgba = source.rgba;
+        else {
+            image->rgba.resize(std::size_t(image->width) * image->height * 4);
+            parallel_blocks(image->height, 64, [&](std::size_t first, std::size_t last) {
+                for (auto y = first; y < last; ++y) for (std::size_t x = 0; x < image->width; ++x) {
+                    auto* pixel = image->rgba.data() + 4 * (y * image->width + x);
+                    if (source.width == 1 && source.height == 1) std::copy_n(source.rgba.data(), 4, pixel);
+                    else write_pixel(pixel, repeat_pixel(source, {(x + .5f) / image->width, (y + .5f) / image->height}));
+                }
+            });
         }
         textures->images[slots[i]] = image;
-        auto* destination = image->rgba.data();
-        for (std::size_t offset = 0; offset < image->rgba.size(); offset += 4) {
-            const auto x = (offset / 4 % image->width) * side / image->width;
-            const auto y = (offset / 4 / image->width) * side / image->height;
-            const auto paint_offset = (y * side + x) * 4;
-            const auto base = read_pixel(destination + offset);
-            vec3 color = scalar ? vec3(base[component] * factor) : vec3(base);
-            if (channel == PaintChannel::color) color *= tint;
+        // Most pixels carry no paint, their result depends on one byte at a time.
+        std::array<std::array<std::uint8_t, 256>, 3> plain{};
+        for (int value = 0; value < 256; ++value) for (int c = 0; c < 3; ++c)
+            plain[c][value] = encode(value / 255.f * (scalar ? factor : channel == PaintChannel::color ? tint[c] : 1.f));
+        const auto width = image->width, height = image->height;
+        parallel_blocks(height, 64, [&](std::size_t first, std::size_t last) {
+            struct Overlay { const PaintLayer* layer; const std::uint8_t *pixels, *mask; const PaintCoverage::Pad *pad, *end; };
+            std::vector<Overlay> overlays;
             for (const auto* layer : active) {
-                auto overlay = read_pixel(layer->pixels->planes[i]->data() + paint_offset);
-                if (overlay.a == 0) continue;
                 const auto& mask = layer->pixels->planes[static_cast<std::size_t>(PaintChannel::mask)];
-                if (mask) {
-                    const auto value = read_pixel(mask->data() + paint_offset);
-                    overlay.a *= std::lerp(1.f, value.r, value.a);
-                }
-                overlay.a *= layer->opacity;
-                color = glm::mix(color, channel == PaintChannel::normal ? vec3(overlay) :
-                    blend_paint(color, scalar ? vec3(overlay.r) : vec3(overlay), layer->blend), overlay.a);
-                if (channel == PaintChannel::normal && overlay.a > 0)
-                    color = unit_normal(color * 2.f - 1.f) * .5f + .5f;
+                overlays.push_back({layer, layer->pixels->planes[i]->data(), mask ? mask->data() : nullptr, nullptr, nullptr});
             }
-            if (scalar) destination[offset + component] = encode(color.r);
-            else write_pixel(destination + offset, {color, base.a});
-        }
+            for (auto y = first; y < last; ++y) {
+                const auto line = y * side / height * side;
+                for (auto& overlay : overlays) if (const auto* coverage = overlay.layer->pixels->coverage.get()) {
+                    overlay.end = coverage->padding.data() + coverage->padding.size();
+                    overlay.pad = std::lower_bound(coverage->padding.data(), overlay.end, line,
+                        [](const PaintCoverage::Pad& pad, std::size_t value) { return pad.pixel < value; });
+                }
+                for (std::size_t x = 0; x < width; ++x) {
+                    const auto pixel = line + x * side / width;
+                    auto* destination = image->rgba.data() + 4 * (y * width + x);
+                    vec3 color{};
+                    bool painted = false;
+                    for (auto& overlay : overlays) {
+                        auto sample = pixel;
+                        if (!overlay.pixels[4 * sample + 3]) {
+                            while (overlay.pad != overlay.end && overlay.pad->pixel < pixel) ++overlay.pad;
+                            if (overlay.pad == overlay.end || overlay.pad->pixel != pixel) continue;
+                            sample = overlay.pad->source;
+                            if (!overlay.pixels[4 * sample + 3]) continue;
+                        }
+                        if (!painted) {
+                            const auto base = read_pixel(destination);
+                            color = scalar ? vec3(base[component] * factor) : vec3(base);
+                            if (channel == PaintChannel::color) color *= tint;
+                            painted = true;
+                        }
+                        auto paint = read_pixel(overlay.pixels + 4 * sample);
+                        if (overlay.mask) {
+                            const auto value = read_pixel(overlay.mask + 4 * sample);
+                            paint.a *= std::lerp(1.f, value.r, value.a);
+                        }
+                        paint.a *= overlay.layer->opacity;
+                        color = glm::mix(color, channel == PaintChannel::normal ? vec3(paint) :
+                            blend_paint(color, scalar ? vec3(paint.r) : vec3(paint), overlay.layer->blend), paint.a);
+                        if (channel == PaintChannel::normal && paint.a > 0)
+                            color = unit_normal(color * 2.f - 1.f) * .5f + .5f;
+                    }
+                    if (scalar) destination[component] = painted ? encode(color.r) : plain[component][destination[component]];
+                    else for (int c = 0; c < 3; ++c) destination[c] = painted ? encode(color[c]) : plain[c][destination[c]];
+                }
+            }
+        });
     }
     material.textures = std::move(textures);
 }

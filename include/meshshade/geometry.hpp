@@ -41,17 +41,20 @@ struct Mesh {
     bool custom_normals{};
     // Optional split-vertex channels stay out of the viewport's packed Vertex buffer.
     std::vector<glm::vec4> colors;
-    std::vector<glm::vec2> uv1;
+    std::vector<glm::vec2> uv1, uv2, uv3; // A layer requires the one before it.
     bool uv_present{};
+
+    using UvLayer = std::vector<glm::vec2> Mesh::*;
+    static constexpr std::array<UvLayer, 3> extra_uvs() { return {&Mesh::uv1, &Mesh::uv2, &Mesh::uv3}; }
 
     void copy_channels(const Mesh& src, std::size_t i) {
         if (!src.colors.empty()) colors.push_back(src.colors.at(i));
-        if (!src.uv1.empty()) uv1.push_back(src.uv1.at(i));
+        for (const auto layer : extra_uvs()) if (!(src.*layer).empty()) (this->*layer).push_back((src.*layer).at(i));
         uv_present |= src.uv_present;
     }
     void mix_channels(const Mesh& src, std::size_t i, std::size_t j, float t) {
         if (!src.colors.empty()) colors.push_back((1-t)*src.colors.at(i) + t*src.colors.at(j));
-        if (!src.uv1.empty()) uv1.push_back((1-t)*src.uv1.at(i) + t*src.uv1.at(j));
+        for (const auto layer : extra_uvs()) if (!(src.*layer).empty()) (this->*layer).push_back((1-t)*(src.*layer).at(i) + t*(src.*layer).at(j));
         uv_present |= src.uv_present;
     }
 
@@ -74,11 +77,19 @@ std::vector<std::array<std::uint32_t, 2>> quad_edge_selection(const Mesh& mesh,
 struct Primitive {
     std::string_view type;
     glm::vec3 dimensions;
+    // Zero keeps the default. Segments run around or across the shape, rings along it or around a tube.
+    unsigned segments = 0, rings = 0;
+    // Projects up to 0.15 stored rigs and morphs against spheres and knots without a UV seam.
+    bool seamless = false;
 };
+inline constexpr unsigned primitive_detail_limit = 1024;
 
 Mesh make_primitive(Primitive primitive);
 Mesh make_sweep(std::span<const glm::vec3> path, std::vector<std::vector<glm::vec2>> sections,
                 glm::vec3 up, bool caps, bool smooth, float twist, float smooth_angle = 180.f);
+// Turn (radius, height) points about +Z. An open profile with caps is finished on the axis.
+Mesh make_revolve(std::vector<glm::vec2> profile, bool closed, bool caps, float angle, unsigned segments,
+                  float smooth_angle);
 Mesh make_frame(glm::vec3 dimensions, float thickness, float chamfer);
 Mesh make_cable(float length, float sag, float radius, unsigned segments, unsigned sides);
 struct BevelResult {
@@ -90,6 +101,8 @@ BevelResult bevel_mesh(const Mesh& mesh, glm::vec3 scale, double radius, unsigne
                         std::span<const std::array<std::uint32_t,2>> selection, bool clamp, bool smooth,
                         std::optional<std::uint32_t> slot);
 void calculate_normals(Mesh& mesh);
+// Rebuild normals after an edit, still smoothing across UV seams that were smooth in the reference.
+void update_normals(Mesh& mesh, const Mesh& reference);
 Mesh edge_wear_mesh(const Mesh& mesh, bool support_edges);
 bool sculpt_inflate(Mesh& mesh, glm::vec3 center, float radius, float amount);
 struct BrushDab {

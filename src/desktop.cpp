@@ -4,6 +4,8 @@
 #include "cyinstaller_update.hpp"
 #include "path_scene.hpp"
 #include "workspaces.hpp"
+#include "meshshade/automation.hpp"
+#include "meshshade/surface.hpp"
 #include "meshshade/workers.hpp"
 #include "meshshade/textures.hpp"
 
@@ -16,6 +18,10 @@
 #include <shobjidl.h>
 #include <shlwapi.h>
 #include <wrl/client.h>
+#else
+#include <fcntl.h>
+#include <sys/file.h>
+#include <unistd.h>
 #endif
 #include <imgui.h>
 #include <imgui_internal.h>
@@ -33,12 +39,17 @@
 #include <bit>
 #include <cctype>
 #include <csignal>
+#include <ctime>
+#include <chrono>
 #include <cmath>
 #include <cstdlib>
+#include <deque>
 #include <future>
 #include <functional>
+#include <span>
 #include <iostream>
 #include <limits>
+#include <unordered_map>
 #include <utility>
 
 namespace {
@@ -211,7 +222,8 @@ struct Camera : ViewportState {
     ViewCamera view(float aspect) const {
         const vec3 eye = target + distance * vec3{
             std::cos(yaw) * std::cos(pitch), std::sin(yaw) * std::cos(pitch), std::sin(pitch)};
-        auto projection = glm::perspectiveRH_ZO(glm::radians(37.0f), aspect, 0.02f, 1500.0f);
+        // Reversed depth: one at the near plane, zero at the far plane.
+        auto projection = glm::perspectiveRH_ZO(glm::radians(37.0f), aspect, 1500.0f, 0.02f);
         projection[1][1] *= -1;
         return {eye, projection * glm::lookAtRH(eye, target, vec3(0, 0, 1))};
     }
@@ -225,7 +237,8 @@ struct Camera : ViewportState {
             return;
         }
         const auto& mesh = *effective_mesh(*object);
-        auto low = mesh.vertices.front().position;
+        // A decal that touches no surface has an empty mesh. Its position still locates it.
+        auto low = mesh.vertices.empty() ? vec3(0) : mesh.vertices.front().position;
         auto high = low;
         for (const auto& vertex : mesh.vertices) {
             low = glm::min(low, vertex.position);
@@ -244,7 +257,7 @@ struct Hit { std::uint64_t id; vec3 local; std::uint32_t triangle; vec3 instance
 vec3 pointer_ray(const ViewRect& rect, const ViewCamera& camera, ImVec2 screen) {
     const auto inverse = glm::inverse(camera.clip);
     const auto point = inverse * glm::vec4{2 * (screen.x - rect.x) / rect.width - 1,
-                                          2 * (screen.y - rect.y) / rect.height - 1, 1, 1};
+                                          2 * (screen.y - rect.y) / rect.height - 1, 0, 1};
     return glm::normalize(vec3(point) / point.w - camera.eye);
 }
 
@@ -256,25 +269,7 @@ std::optional<ImVec2> view_point(const ViewRect& rect, const ViewCamera& view, v
     return ImVec2(rect.x + (screen.x + 1) * .5f * rect.width, rect.y + (screen.y + 1) * .5f * rect.height);
 }
 
-Hit pick(const Scene& scene, const ViewRect& rect, const ViewCamera& camera, ImVec2 screen, bool receiver = false) {
-    const auto direction = pointer_ray(rect, camera, screen);
-    float nearest = std::numeric_limits<float>::infinity();
-    Hit hit{};
-    for (const auto& object : scene.objects) {
-        if (receiver && object.decal) continue;
-        if (!object.visible) continue;
-        for (std::uint32_t i = 0; i < object.array_count; ++i) {
-            const auto offset = object.position + object.array_step * static_cast<float>(i);
-            std::uint32_t triangle{};
-            const auto t = intersect(*effective_mesh(object), camera.eye - offset, direction, &triangle);
-            if (t && *t < nearest) {
-                hit = {object.id, object_to_local(object, camera.eye + direction * *t - offset), triangle, offset};
-                nearest = *t;
-            }
-        }
-    }
-    return hit;
-}
+#include "desktop_pick.inl"
 
 enum class GizmoTool { move, rotate, scale, none };
 
@@ -356,6 +351,7 @@ void style() {
     ui.Colors[ImGuiCol_TabHovered] = cyui::vec(p.bg4);
 }
 
+constexpr std::size_t stroke_limit = 4096;
 constexpr float header_height = 54, workspace_height = 37, status_height = 25, tool_rail_width = 53;
 constexpr float shading_tools_width = 208;
 constexpr float default_scene_fraction = .31f;
@@ -499,9 +495,11 @@ struct PaintCanvasTexture {
     ImTextureData texture;
     bool attached{};
 
-    void attach(int side = uv_preview_side) {
+    void attach(int side = uv_preview_side) { attach(side, side); }
+
+    void attach(int width, int height) {
         if (attached) return;
-        texture.Create(ImTextureFormat_RGBA32, side, side);
+        texture.Create(ImTextureFormat_RGBA32, width, height);
         ImGui::RegisterUserTexture(&texture);
         attached = true;
     }
@@ -512,11 +510,23 @@ struct PaintCanvasTexture {
 };
 
 #include "desktop_cyveyl.inl"
+#include "desktop_recovery.inl"
+
+// A finished paint stroke waiting for the previous one to reach the texture.
+struct QueuedPaint {
+    std::string tool, title;
+    Json args;
+    std::uint64_t target{};
+    std::shared_ptr<const Mesh> mesh;
+    ObjectPose pose;
+};
 
 struct Editor {
     Session& session;
     GLFWwindow* window;
     PaintCanvasTexture& uv_canvas;
+    PaintCanvasTexture& comparison_canvas;
+    std::array<std::shared_ptr<const TextureImage>, 4> comparison_shown;
     Camera orbit;
     Mode mode = Mode::model;
     Inspector inspector;
@@ -541,7 +551,15 @@ struct Editor {
     std::filesystem::path project_path, job_project, profile_file, examples_dir, documentation_file;
     std::vector<std::filesystem::path> recent_projects;
     std::optional<ProjectRequest> deferred_project;
-    std::uint64_t saved_stamp{};
+    std::uint64_t document_generation = std::numeric_limits<std::uint64_t>::max(), document_id{};
+    std::optional<std::uint64_t> discard_stamp;
+    std::uint64_t confirmed_stamp{};
+    std::string restoring, restored_name, restored_project, suggested_project;
+    bool recovery_shown{};
+    Recovery recovery;
+    SurfacePicker picker;
+    bool queued_save{};
+    std::string job_error;
     bool welcome{}, confirm_project{}, save_then_continue{}, close_requested{}, title_dirty{};
     std::string last_window_title;
     std::array<char, 128> object_filter{};
@@ -557,6 +575,7 @@ struct Editor {
     float sculpt_voxel = .035f;
     float sculpt_extract_thickness = .02f, sculpt_mask_threshold = .5f;
     std::vector<BrushDab> stroke;
+    BrushDab stroke_end;
     std::vector<ImVec2> stroke_overlay;
     PaintStroke paint_brush;
     bool paint_shelf_open = true, paint_layers_open = true, paint_uv_wire = false, paint_material_brush = false;
@@ -585,9 +604,13 @@ struct Editor {
     float paint_runoff = 0;
     unsigned paint_symmetry{};
     glm::vec3 paint_color{.85f, .43f, .23f};
-    std::uint64_t paint_target{}, paint_revision{}, paint_emitter{};
+    std::uint64_t paint_target{}, paint_emitter{};
     bool paint_contact{};
     std::vector<PaintDab> paint_dabs;
+    std::optional<PaintDab> paint_end;
+    std::shared_ptr<const Mesh> paint_mesh;
+    ObjectPose paint_pose;
+    std::deque<QueuedPaint> paint_queue;
     std::vector<ImVec2> paint_preview;
     int simulation_frames = 96, simulation_fps = 24, simulation_substeps = 6, simulation_iterations = 24;
     vec3 simulation_gravity{0, 0, -9.81f}, simulation_wind{0};
@@ -653,6 +676,7 @@ struct Editor {
     float rig_roll{}, rig_falloff = 3.f, rig_radius = .30f, rig_strength = .25f;
     bool rig_auto_key{true}, rig_show_bones{true}, rig_erase{}, rig_stroking{}, rig_ik_pick{}, rig_ik_open{};
     std::vector<BrushDab> rig_dabs;
+    std::optional<vec3> rig_last_dab;
     struct BoneDrag {
         std::uint64_t object, stamp;
         BoneId bone;
@@ -738,8 +762,9 @@ struct Editor {
     std::future<Json> assistant_job;
 #endif
 
-    Editor(Session& session, GLFWwindow* window, PaintCanvasTexture& uv_canvas, CyInstallerUpdate& updates)
-        : session(session), window(window), uv_canvas(uv_canvas), updates(updates) {}
+    Editor(Session& session, GLFWwindow* window, PaintCanvasTexture& uv_canvas, PaintCanvasTexture& comparison_canvas,
+           CyInstallerUpdate& updates)
+        : session(session), window(window), uv_canvas(uv_canvas), comparison_canvas(comparison_canvas), recovery(session), updates(updates) {}
     ~Editor() {
         reconstruction_cancel.cancel();
         cancellation.cancel();
@@ -752,6 +777,10 @@ struct Editor {
         if ((command.starts_with("paint.") || command.starts_with("material.")) &&
             command != "material.add" && args.contains("id") && args.at("id") == inspector.id && !args.contains("slot"))
             args["slot"] = inspector.slot;
+    }
+
+    Hit pick(const Scene& scene, const ViewRect& rect, const ViewCamera& camera, ImVec2 screen, bool receiver = false) {
+        return picker.pick(scene, rect, camera, screen, receiver);
     }
 
     bool invoke(const char* command, Json args = Json::object(), const char* status = nullptr) {
@@ -919,19 +948,33 @@ struct Editor {
         try {
             job_result = file_job.get();
             if (job_tool == "cad.sketch_solve") workspaces.sketch_solved(job_result);
-            error.clear();
+            error = std::exchange(job_error, {});
             message = job_title + " complete";
             if (job_tool == "material.bake_high_to_low")
                 message += " - missed " + job_result.at("misses").dump() + " / " + job_result.at("texels").dump() + " texels";
-            if (job_tool == "scene.open" || job_tool == "scene.save") finish_project_io(job_result);
+            if (job_tool == "scene.open" || job_tool == "scene.save") finish_project_io();
         } catch (const std::exception& exception) {
+            job_error.clear();
             error = exception.what();
+            const auto* failure = dynamic_cast<const cymcp::Error*>(&exception);
+            if (failure && failure->code == "UnsavedChanges" && job_tool == "scene.open" && !deferred_project) {
+                // Another client edited the scene after the changes shown to the user were discarded.
+                deferred_project = ProjectRequest{ProjectAction::open, job_project};
+                confirm_project = true;
+                error.clear();
+            }
+            restoring.clear();
             if (save_then_continue) {
                 save_then_continue = false;
                 confirm_project = deferred_project.has_value();
             }
         }
         active_file = FileAction::none;
+        if (std::exchange(queued_save, false)) {
+            const auto failure = error;
+            save_project(false);
+            if (file_job.valid()) job_error = failure;
+        } else dispatch_paint(true);
     }
 
 #include "desktop_project.inl"
@@ -1056,8 +1099,7 @@ struct Editor {
                 const auto action = next_file;
                 next_file = FileAction::none;
                 try {
-                    const auto current = project_path.empty() ? std::string("Untitled.meshshade") :
-                                                                 cymcp::path_utf8(project_path);
+                    const auto current = suggested_file("Untitled.meshshade");
                     const auto path = choose_file(glfwGetWin32Window(window), action, current.c_str());
                     if (path) begin_project_io(action, path_of(*path));
                     else if (save_then_continue) {
@@ -1078,8 +1120,8 @@ struct Editor {
                 next_file == FileAction::render_png || next_file == FileAction::export_plan ||
                 next_file == FileAction::export_decals || next_file == FileAction::link_unreal || next_file == FileAction::unreal_instances || next_file == FileAction::save_coating ||
                 next_file == FileAction::bake_maps) {
-                const auto example = next_file == FileAction::save && !project_path.empty()
-                    ? cymcp::path_utf8(project_path) : std::string(file_command(next_file).example);
+                const auto example = next_file == FileAction::save ? suggested_file(file_command(next_file).example) :
+                                                                     std::string(file_command(next_file).example);
                 std::copy_n(example.begin(), std::min(example.size(), file_path.size() - 1), file_path.begin());
             }
             if (next_file == FileAction::export_plan && selected && selected->source == "bim" && selected->design) {
@@ -1511,7 +1553,8 @@ struct Editor {
                     stroke_revision = scene.content_revision;
                     stroke_brush = io.KeyShift && brush != 4 ? 3 : brush;
                     stroke_strength = (io.KeyAlt || (io.KeyShift && brush == 4)) ? -brush_strength : brush_strength;
-                    stroke.assign(1, BrushDab{hit.local, pressure});
+                    stroke_end = BrushDab{hit.local, pressure};
+                    stroke.assign(1, stroke_end);
                     stroke_overlay.assign(1, io.MousePos);
                     grab_anchor = hit.instance_origin + local_to_object(*found, hit.local);
                     grab_plane = glm::normalize(view.eye - grab_anchor);
@@ -1532,35 +1575,45 @@ struct Editor {
                     stroke_overlay.back() = io.MousePos;
                 }
             }
-        } else if (mode == Mode::sculpt && stroke_object && over && stroke.size() < 256 &&
+        } else if (mode == Mode::sculpt && stroke_object && over &&
                    ImGui::IsMouseDown(ImGuiMouseButton_Left) && (io.MouseDelta.x != 0 || io.MouseDelta.y != 0)) {
             const auto hit = pick(scene, rect, view, io.MousePos);
-            if (hit.id == stroke_object && glm::length(hit.local - stroke.back().center) >= brush_radius * 0.12f) {
-                const auto previous = stroke.back();
+            if (hit.id == stroke_object && glm::length(hit.local - stroke_end.center) >= brush_radius * 0.12f) {
+                const auto previous = stroke_end;
                 const float spacing = brush_radius * 0.22f;
                 const auto distance = glm::length(hit.local - previous.center);
                 if (distance <= brush_radius * 2.5f) {
-                    const int count = std::min(256 - static_cast<int>(stroke.size()),
-                                               std::max(1, static_cast<int>(std::ceil(distance / spacing))));
+                    const int count = std::max(1, static_cast<int>(std::ceil(distance / spacing)));
                     for (int i = 1; i <= count; ++i) {
                         const float t = static_cast<float>(i) / static_cast<float>(count);
                         stroke.push_back({glm::mix(previous.center, hit.local, t), glm::mix(previous.pressure, pressure, t)});
                     }
                 } else stroke.push_back({hit.local, pressure});
+                stroke_end = stroke.back();
                 stroke_overlay.push_back(io.MousePos);
             }
         }
-        if (stroke_object && !ImGui::IsMouseDown(ImGuiMouseButton_Left)) {
-            auto dabs = Json::array();
-            for (const auto& dab : stroke) dabs.push_back({{"center", coordinates(dab.center)}, {"pressure", dab.pressure},
-                                                          {"motion", coordinates(dab.motion)}});
-            if (scene.content_revision == stroke_revision &&
-                (stroke_brush != 7 || glm::length(stroke.front().motion) > 1e-4f)) {
+        const bool released = !ImGui::IsMouseDown(ImGuiMouseButton_Left);
+        const bool interrupted = stroke_object && scene.content_revision != stroke_revision;
+        if (interrupted) error = "Scene changed during sculpt stroke";
+        else if (stroke_object && (stroke_brush != 7 || (released && glm::length(stroke.front().motion) > 1e-4f))) {
+            // One command holds a limited number of dabs. A longer stroke continues in the next command.
+            while (stroke.size() >= stroke_limit || (released && !stroke.empty())) {
+                const auto count = std::min(stroke_limit, stroke.size());
+                auto dabs = Json::array();
+                for (const auto& dab : std::span(stroke).first(count))
+                    dabs.push_back({{"center", coordinates(dab.center)}, {"pressure", dab.pressure},
+                                    {"motion", coordinates(dab.motion)}});
                 invoke("mesh.stroke", {{"id", stroke_object}, {"brush", sculpt_brushes[stroke_brush]}, {"radius", brush_radius},
                        {"expected_content_revision", stroke_revision},
                        {"strength", stroke_strength}, {"symmetry", symmetry}, {"dabs", std::move(dabs)}},
                        "Sculpt stroke applied");
-            } else if (scene.content_revision != stroke_revision) error = "Scene changed during sculpt stroke";
+                stroke.erase(stroke.begin(), stroke.begin() + static_cast<std::ptrdiff_t>(count));
+                // An edit from another client in between shows up as a different revision.
+                stroke_revision = std::min(stroke_revision + 1, session.snapshot().content_revision);
+            }
+        }
+        if (stroke_object && (released || interrupted)) {
             stroke.clear();
             stroke_overlay.clear();
             stroke_object = 0;
@@ -1596,6 +1649,49 @@ struct Editor {
         }
         ImGui::End();
         return view;
+    }
+
+    // What the last drawn frame showed. Anything else that changes on screen must be listed in needs_frame.
+    struct Activity {
+        bool drawing = true, exposed = true;
+        double last_change{}, last_frame{};
+        std::uint64_t revision{}, generation{};
+        ViewportState view;
+        std::string status;
+        int width{}, height{};
+    } activity;
+
+    bool needs_frame(bool converging, bool cyveyl_busy) {
+        const auto now = glfwGetTime();
+        const auto& io = ImGui::GetIO();
+        const auto revision = session.revision();
+        const auto generation = session.document_file().generation;
+        const auto view = session.viewport();
+        const auto status = message + '\n' + error + '\n' + link_error + '\n' + updates.message() + '\n' + updates.error() +
+                            (updates.available() ? "+" : "-") + (updates.busy() ? "+" : "-");
+        int width{}, height{};
+        glfwGetFramebufferSize(window, &width, &height);
+        if (std::exchange(activity.exposed, false) || revision != activity.revision || generation != activity.generation ||
+            view != activity.view || status != activity.status || width != activity.width || height != activity.height ||
+            !ImGui::GetCurrentContext()->InputEventsQueue.empty() || ImGui::IsAnyMouseDown() ||
+            simulation_playing || animation_playing || stroke_object || moving || confirm_project || next_file != FileAction::none)
+            activity.last_change = now;
+        activity.revision = revision;
+        activity.generation = generation;
+        activity.view = view;
+        activity.status = status;
+        activity.width = width;
+        activity.height = height;
+        // Hover delays, tooltips and transitions settle within a second.
+        bool due = now - activity.last_change < 1 || converging;
+        bool working = file_job.valid() || reconstruction_job.valid() || cyveyl_busy || updates.busy() || io.WantTextInput;
+#ifdef MESHSHADE_HAS_AI
+        working |= assistant_job.valid();
+#endif
+        // Progress and text cursors need a few frames per second. The slow refresh covers everything else.
+        due |= now - activity.last_frame > (working ? .1 : .5);
+        if (due) activity.last_frame = now;
+        return due;
     }
 
     void footer(ImVec2 pos, float width, std::size_t triangles, const std::string& gpu,
@@ -1644,20 +1740,29 @@ int execute_render(const std::filesystem::path& resources, const std::filesystem
         const auto options = read_json(input, max_scene_bytes).at("render");
         Session session(resources);
         session.tools().invoke("scene.open", {{"path", cymcp::path_utf8(input)}});
-        session.tools().invoke("view.set", options.at("view"));
-        Camera camera;
-        static_cast<ViewportState&>(camera) = session.viewport();
         RenderRequest request;
-        request.path = path_of(options.at("path"));
         request.width = options.value("width", 1280);
         request.height = options.value("height", 720);
         request.samples = options.value("samples", 16);
         request.path_trace = options.value("mode", "") != "raster";
         request.software = options.value("ray_backend", "") == "software";
         request.denoise = options.value("denoise", false);
+        request.grid = options.value("grid", true);
         if (request.width <= 0 || request.height <= 0) throw std::invalid_argument("Invalid render size");
-        const auto view = camera.view(static_cast<float>(request.width) / static_cast<float>(request.height));
-        response["result"] = VulkanViewport::render_file(resources, session.snapshot(), view, request);
+        const auto scene = session.snapshot();
+        const auto render = [&](const Json& target) {
+            session.tools().invoke("view.set", target.at("view"));
+            Camera camera;
+            static_cast<ViewportState&>(camera) = session.viewport();
+            request.path = path_of(target.at("path"));
+            return VulkanViewport::render_file(resources, scene,
+                camera.view(static_cast<float>(request.width) / static_cast<float>(request.height)), request);
+        };
+        if (options.contains("views")) {
+            auto results = Json::array();
+            for (const auto& target : options.at("views")) results.push_back(render(target));
+            response["result"] = {{"views", std::move(results)}};
+        } else response["result"] = render(options);
     } catch (const std::exception& error) {
         response["error"] = error.what();
     }
@@ -1671,14 +1776,16 @@ int meshshade::run_desktop(const std::vector<std::string>& args, const std::file
                            bool application) {
     if (args.size() == 3 && args[0] == "--render-job")
         return execute_render(resources, path_of(args[1]), path_of(args[2]));
-    int smoke = 0, port = 0;
+    int smoke = 0, port = 0, smoke_idle = 0;
     std::optional<std::string> mcp_profile;
+    const auto* configured_tools = std::getenv("MESHSHADE_MCP_TOOLS");
+    std::string mcp_tools = configured_tools && *configured_tools ? configured_tools : "full";
     std::string updated_from;
     std::filesystem::path initial_project, capture, replay_path, report_path, initial_live;
     int initial_width = 1440, initial_height = 880;
     for (std::size_t i = 0; i < args.size(); ++i) {
         if (args[i] == "--help") {
-            std::cout << "MeshShade [--open PROJECT] [--link-unreal FILE] [--mcp-port PORT] [--mcp-profile PROFILE] [--smoke FRAME_COUNT]\n";
+            std::cout << "MeshShade [--open PROJECT] [--link-unreal FILE] [--mcp-port PORT] [--mcp-profile PROFILE] [--mcp-tools TOOLS] [--smoke FRAME_COUNT]\n";
             return 0;
         }
         if (args[i] == "--version") {
@@ -1691,6 +1798,10 @@ int meshshade::run_desktop(const std::vector<std::string>& args, const std::file
         }
         if (args[i] == "--link-unreal" && i + 1 < args.size()) {
             initial_live = path_of(args[++i]);
+            continue;
+        }
+        if (args[i] == "--mcp-tools" && i + 1 < args.size()) {
+            mcp_tools = args[++i];
             continue;
         }
         if (args[i] == "--mcp-profile" && i + 1 < args.size()) {
@@ -1727,18 +1838,18 @@ int meshshade::run_desktop(const std::vector<std::string>& args, const std::file
                 throw std::invalid_argument("Window size outside the supported range");
             continue;
         }
-        if ((args[i] != "--smoke" && args[i] != "--mcp-port") || i + 1 == args.size())
+        if ((args[i] != "--smoke" && args[i] != "--mcp-port" && args[i] != "--smoke-idle") || i + 1 == args.size())
             throw std::invalid_argument("Run meshshade --help");
         const std::string flag = args[i++];
         std::size_t consumed = 0;
         const int value = std::stoi(args[i], &consumed);
         if (consumed != args[i].size() || value <= 0 || value > 65535)
             throw std::invalid_argument("Expected an integer between 1 and 65535");
-        (flag == "--smoke" ? smoke : port) = value;
+        (flag == "--smoke" ? smoke : flag == "--smoke-idle" ? smoke_idle : port) = value;
     }
     if (!capture.empty() && (!smoke || capture.extension() != ".png"))
         throw std::invalid_argument("--capture requires --smoke and an output .png");
-    if (!smoke && (!replay_path.empty() || !report_path.empty()))
+    if (!smoke && (!replay_path.empty() || !report_path.empty() || smoke_idle))
         throw std::invalid_argument("Editor replay requires a hidden --smoke run");
     const auto replay = replay_path.empty() ? Json::array() : read_json(replay_path, 64 * 1024);
     if (!replay.is_array()) throw std::invalid_argument("Expected an array of editor input events");
@@ -1772,8 +1883,12 @@ int meshshade::run_desktop(const std::vector<std::string>& args, const std::file
             initial_project.clear();
         }
     }
+    // Clients can connect before the window exists, so the starting document must already be protected.
+    if (initial_project.empty()) session.set_document_file({}, session.document_stamp());
+    session.protect_unsaved_changes(true);
 #ifdef CYMCP_HAS_HTTP
-    cymcp::McpServer mcp(session.tools(), "MeshShade");
+    const auto selected_tools = mcp_tools == "full" ? nullptr : make_tool_profile(session.tools(), mcp_tools);
+    cymcp::McpServer mcp(selected_tools ? *selected_tools : session.tools(), "MeshShade");
     std::unique_ptr<cymcp::LocalHttpServer> endpoint;
     if (port) {
         const auto* configured_token = std::getenv("MESHSHADE_TOKEN");
@@ -1784,15 +1899,15 @@ int meshshade::run_desktop(const std::vector<std::string>& args, const std::file
             "MeshShade", cymcp::version,
             [access] { return access.require_token; },
             [&mcp, access](const Json& request, const cymcp::CallContext& context) {
-                if (!access.control_operations) return mcp.handle(request, context);
+                if (!access.control_operations) return present_images(mcp.handle(request, context));
                 auto controlled_context = context;
                 controlled_context.principal = Session::controlled_mcp_principal;
-                return mcp.handle(request, controlled_context);
+                return present_images(mcp.handle(request, controlled_context));
             },
             {}
         };
         cymcp::JsonEndpoint app = [&](const Json& request, const cymcp::CallContext& context) {
-            if (request.contains("jsonrpc")) return mcp.handle(request, context);
+            if (request.contains("jsonrpc")) return present_images(mcp.handle(request, context));
             return cymcp::dispatch_app(session.tools(), request, context);
         };
         if (token.empty()) {
@@ -1825,9 +1940,10 @@ int meshshade::run_desktop(const std::vector<std::string>& args, const std::file
     style();
     PaintCanvasTexture uv_canvas;
     CyveylPreview cyveyl_preview;
+    PaintCanvasTexture comparison_canvas;
     VulkanViewport renderer(window.get(), resources, !capture.empty());
     TabletPressure tablet(window.get());
-    Editor editor(session, window.get(), uv_canvas, updates);
+    Editor editor(session, window.get(), uv_canvas, comparison_canvas, updates);
     editor.cyveyl_available = renderer.hardware_ray_query() && !cyveyl_worker(resources).empty();
     editor.initialize_project(initial_project, resources, application, smoke != 0);
     if (!initial_project.empty()) {
@@ -1858,242 +1974,311 @@ int meshshade::run_desktop(const std::vector<std::string>& args, const std::file
             if (count > 0) editor.file_drop(paths[0]);
         } catch (const std::exception& failure) { editor.error = failure.what(); }
     });
+    glfwSetWindowRefreshCallback(window.get(), [](GLFWwindow* handle) {
+        static_cast<Editor*>(glfwGetWindowUserPointer(handle))->activity.exposed = true;
+    });
     int rendered = 0;
     int path_frames = 0;
     std::size_t input_index = 0;
+    std::shared_ptr<const Scene> document;
+    std::uint64_t attempted_view = 0, failed_view = 0;
+    bool path_shown = false;
+    int failures = 0, frame_errors = 0, idle_frames = 0;
+    double idle_until = 0, retry_at = 0;
     while (!glfwWindowShouldClose(window.get())) {
-        glfwPollEvents();
+        // Hidden runs draw every frame. The editor sleeps while nothing on screen can change.
+        if ((smoke && rendered < smoke) || editor.activity.drawing) glfwPollEvents();
+        else glfwWaitEventsTimeout(.05);
+        attempted_view = 0;
+        try {
 #ifdef __linux__
-        if (linux_close_requested) {
-            linux_close_requested = 0;
-            editor.close_requested = true;
-        }
-#endif
-        editor.check_job();
-        editor.tick_links();
-        updates.poll();
-        if (editor.close_requested && !editor.file_job.valid()) {
-            editor.close_requested = false;
-            editor.request_project(ProjectAction::close);
-        }
-        if (glfwGetWindowAttrib(window.get(), GLFW_ICONIFIED)) {
-            glfwWaitEventsTimeout(0.05);
-            continue;
-        }
-        editor.refresh_document_title();
-        ImGui_ImplVulkan_NewFrame();
-        ImGui_ImplGlfw_NewFrame();
-        while (input_index < replay.size() && replay[input_index].at("frame") == rendered) {
-            const auto& event = replay[input_index++];
-            auto& input = ImGui::GetIO();
-            if (event.contains("mouse")) input.AddMousePosEvent(event["mouse"][0].get<float>(), event["mouse"][1].get<float>());
-            if (event.contains("left")) input.AddMouseButtonEvent(ImGuiMouseButton_Left, event["left"].get<bool>());
-            if (event.contains("ctrl")) input.AddKeyEvent(ImGuiMod_Ctrl, event["ctrl"].get<bool>());
-            if (event.contains("shift")) input.AddKeyEvent(ImGuiMod_Shift, event["shift"].get<bool>());
-            if (event.contains("text")) input.AddInputCharactersUTF8(event["text"].get_ref<const std::string&>().c_str());
-            if (event.contains("key")) {
-                constexpr std::array accepted{std::pair{"escape", ImGuiKey_Escape}, std::pair{"new", ImGuiKey_N},
-                    std::pair{"save", ImGuiKey_S}, std::pair{"undo", ImGuiKey_Z}, std::pair{"play", ImGuiKey_Space},
-                    std::pair{"search", ImGuiKey_F}, std::pair{"enter", ImGuiKey_Enter},
-                    std::pair{"insert_key", ImGuiKey_I}, std::pair{"rotate", ImGuiKey_R}, std::pair{"face", ImGuiKey_3},
-                    std::pair{"select_box", ImGuiKey_B}};
-                const auto name = event.at("key").get<std::string>();
-                const auto key = std::ranges::find_if(accepted, [&](const auto& item) { return item.first == name; });
-                if (key != accepted.end()) input.AddKeyEvent(key->second, event.value("down", true));
+            if (linux_close_requested) {
+                linux_close_requested = 0;
+                editor.close_requested = true;
             }
-        }
-        ImGui::NewFrame();
+#endif
+            editor.check_job();
+            if (!editor.file_job.valid()) editor.follow_document();
+            editor.recovery.tick(glfwGetTime(), session.document_stamp(), editor.modified(), editor.project_name, editor.project_path);
+            editor.tick_links();
+            updates.poll();
+            if (editor.close_requested && !editor.file_job.valid()) {
+                editor.close_requested = false;
+                editor.request_project(ProjectAction::close);
+            } else if (editor.close_requested) editor.message = "MeshShade will close when " + editor.job_title + " completes";
+            if (glfwGetWindowAttrib(window.get(), GLFW_ICONIFIED)) {
+                editor.activity.drawing = false;
+                continue;
+            }
+            editor.refresh_document_title();
+            const bool settled = smoke && rendered >= smoke;
+            if (settled && glfwGetTime() >= idle_until) break;
+            const int samples = renderer.preview_samples();
+            editor.activity.drawing = editor.needs_frame(
+                path_shown && samples > 0 && samples < VulkanViewport::preview_sample_limit, cyveyl_preview.pending.valid());
+            if ((!smoke || settled) && !editor.activity.drawing) continue;
+            ImGui_ImplVulkan_NewFrame();
+            ImGui_ImplGlfw_NewFrame();
+            while (input_index < replay.size() && replay[input_index].at("frame") == rendered) {
+                const auto& event = replay[input_index++];
+                auto& input = ImGui::GetIO();
+                if (event.contains("mouse")) input.AddMousePosEvent(event["mouse"][0].get<float>(), event["mouse"][1].get<float>());
+                if (event.contains("left")) input.AddMouseButtonEvent(ImGuiMouseButton_Left, event["left"].get<bool>());
+                if (event.contains("ctrl")) input.AddKeyEvent(ImGuiMod_Ctrl, event["ctrl"].get<bool>());
+                if (event.contains("shift")) input.AddKeyEvent(ImGuiMod_Shift, event["shift"].get<bool>());
+                if (event.contains("text")) input.AddInputCharactersUTF8(event["text"].get_ref<const std::string&>().c_str());
+                if (event.contains("key")) {
+                    constexpr std::array accepted{std::pair{"escape", ImGuiKey_Escape}, std::pair{"new", ImGuiKey_N},
+                        std::pair{"save", ImGuiKey_S}, std::pair{"undo", ImGuiKey_Z}, std::pair{"play", ImGuiKey_Space},
+                        std::pair{"search", ImGuiKey_F}, std::pair{"enter", ImGuiKey_Enter},
+                        std::pair{"insert_key", ImGuiKey_I}, std::pair{"rotate", ImGuiKey_R}, std::pair{"face", ImGuiKey_3},
+                        std::pair{"select_box", ImGuiKey_B}};
+                    const auto name = event.at("key").get<std::string>();
+                    const auto key = std::ranges::find_if(accepted, [&](const auto& item) { return item.first == name; });
+                    if (key != accepted.end()) input.AddKeyEvent(key->second, event.value("down", true));
+                }
+            }
+            ImGui::NewFrame();
 #ifdef _WIN32
-        if (ImGui::IsKeyPressed(ImGuiKey_F1, false)) editor.open_documentation();
+            if (ImGui::IsKeyPressed(ImGuiKey_F1, false)) editor.open_documentation();
 #endif
-        const auto& io = ImGui::GetIO();
-        if (io.KeyCtrl && !io.WantTextInput && !ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopupId)) {
-            if (ImGui::IsKeyPressed(ImGuiKey_Z))
-                editor.invoke(io.KeyShift ? "history.redo" : "history.undo", {},
-                              io.KeyShift ? "Redo" : "Undo");
-            if (ImGui::IsKeyPressed(ImGuiKey_S)) editor.save_project(io.KeyShift);
-            if (ImGui::IsKeyPressed(ImGuiKey_O)) editor.request_project(ProjectAction::open);
-            if (ImGui::IsKeyPressed(ImGuiKey_N)) editor.request_project(ProjectAction::fresh);
-            if (io.KeyShift && ImGui::IsKeyPressed(ImGuiKey_F)) editor.open_command_palette = true;
-        }
-        const auto scene = session.snapshot();
-        static_cast<ViewportState&>(editor.orbit) = session.viewport();
-        const auto workspace = std::ranges::find(workspace_ids, editor.orbit.workspace);
-        if (workspace != workspace_ids.end()) editor.mode = static_cast<Mode>(workspace - workspace_ids.begin());
-        editor.tick_simulation(scene);
-        editor.tick_animation(scene);
-        const auto& displayed = editor.mode == Mode::animation ? editor.displayed_animation(scene) :
-            editor.mode == Mode::physics ? editor.displayed_simulation(scene) : editor.displayed_modeling(scene);
-        const auto triangles = count_triangles(displayed);
-        const bool path_available = triangles <= renderer.path_capacity();
-        editor.render_path_available = path_available;
-        const auto selected = std::ranges::find(scene.objects, scene.selected, &Object::id);
-        const auto* object = selected == scene.objects.end() ? nullptr : &*selected;
-        const bool editor_keys = !io.WantTextInput && !io.KeyCtrl && !io.KeyAlt &&
-            !ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopupId);
-        if (editor_keys && (editor.mode == Mode::model || editor.mode == Mode::animation)) {
-            if (ImGui::IsKeyPressed(ImGuiKey_G)) editor.gizmo_tool = GizmoTool::move;
-            if (ImGui::IsKeyPressed(ImGuiKey_R)) editor.gizmo_tool = GizmoTool::rotate;
-            if (ImGui::IsKeyPressed(ImGuiKey_S)) editor.gizmo_tool = GizmoTool::scale;
-        }
-        if (editor_keys && editor.mode == Mode::model) {
-            if (ImGui::IsKeyPressed(ImGuiKey_Tab))
-                editor.workspaces.set_selection_mode(editor.workspaces.selection_mode() ? 0 : 1);
-            if (ImGui::IsKeyPressed(ImGuiKey_1)) editor.workspaces.set_selection_mode(1);
-            if (ImGui::IsKeyPressed(ImGuiKey_2)) editor.workspaces.set_selection_mode(2);
-            if (ImGui::IsKeyPressed(ImGuiKey_3)) editor.workspaces.set_selection_mode(3);
-            if (object && !object->design && !editor.moving && ImGui::IsKeyPressed(ImGuiKey_B)) {
-                if (!editor.workspaces.selection_mode()) editor.workspaces.set_selection_mode(1);
-                editor.box_selecting = true;
+            const auto& io = ImGui::GetIO();
+            if (io.KeyCtrl && !io.WantTextInput && !ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopupId)) {
+                if (ImGui::IsKeyPressed(ImGuiKey_Z))
+                    editor.invoke(io.KeyShift ? "history.redo" : "history.undo", {},
+                                  io.KeyShift ? "Redo" : "Undo");
+                if (ImGui::IsKeyPressed(ImGuiKey_S)) editor.save_project(io.KeyShift);
+                if (ImGui::IsKeyPressed(ImGuiKey_O)) editor.request_project(ProjectAction::open);
+                if (ImGui::IsKeyPressed(ImGuiKey_N)) editor.request_project(ProjectAction::fresh);
+                if (io.KeyShift && ImGui::IsKeyPressed(ImGuiKey_F)) editor.open_command_palette = true;
             }
-            if (object && io.KeyShift && ImGui::IsKeyPressed(ImGuiKey_D))
-                editor.invoke("object.duplicate", {{"id", object->id}}, "Object duplicated");
-        }
-        if (object && editor_keys && !editor.file_job.valid() &&
-            !(editor.mode == Mode::graph && editor.workspaces.graph_has_focus()) && ImGui::IsKeyPressed(ImGuiKey_Delete)) {
-            if (editor.mode == Mode::model && editor.workspaces.selection_mode())
-                editor.workspaces.delete_selection(*object, [&](const char* command, Json args, const char* title) {
-                    editor.start_task(command, std::move(args), title);
-                    return true;
+            // Copying the scene costs a little for every object, so keep it until an edit.
+            if (!document || document->revision != session.revision())
+                document = std::make_shared<const Scene>(session.snapshot());
+            const auto held = document;
+            const auto& scene = *held;
+            static_cast<ViewportState&>(editor.orbit) = session.viewport();
+            const auto workspace = std::ranges::find(workspace_ids, editor.orbit.workspace);
+            if (workspace != workspace_ids.end()) editor.mode = static_cast<Mode>(workspace - workspace_ids.begin());
+            editor.tick_simulation(scene);
+            editor.tick_animation(scene);
+            const auto& displayed = editor.mode == Mode::animation ? editor.displayed_animation(scene) :
+                editor.mode == Mode::physics ? editor.displayed_simulation(scene) : editor.displayed_modeling(scene);
+            const auto triangles = count_triangles(displayed);
+            const bool path_available = triangles <= renderer.path_capacity();
+            editor.render_path_available = path_available;
+            const auto selected = std::ranges::find(scene.objects, scene.selected, &Object::id);
+            const auto* object = selected == scene.objects.end() ? nullptr : &*selected;
+            const bool editor_keys = !io.WantTextInput && !io.KeyCtrl && !io.KeyAlt &&
+                !ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopupId);
+            if (editor_keys && (editor.mode == Mode::model || editor.mode == Mode::animation)) {
+                if (ImGui::IsKeyPressed(ImGuiKey_G)) editor.gizmo_tool = GizmoTool::move;
+                if (ImGui::IsKeyPressed(ImGuiKey_R)) editor.gizmo_tool = GizmoTool::rotate;
+                if (ImGui::IsKeyPressed(ImGuiKey_S)) editor.gizmo_tool = GizmoTool::scale;
+            }
+            if (editor_keys && editor.mode == Mode::model) {
+                if (ImGui::IsKeyPressed(ImGuiKey_Tab))
+                    editor.workspaces.set_selection_mode(editor.workspaces.selection_mode() ? 0 : 1);
+                if (ImGui::IsKeyPressed(ImGuiKey_1)) editor.workspaces.set_selection_mode(1);
+                if (ImGui::IsKeyPressed(ImGuiKey_2)) editor.workspaces.set_selection_mode(2);
+                if (ImGui::IsKeyPressed(ImGuiKey_3)) editor.workspaces.set_selection_mode(3);
+                if (object && !object->design && !editor.moving && ImGui::IsKeyPressed(ImGuiKey_B)) {
+                    if (!editor.workspaces.selection_mode()) editor.workspaces.set_selection_mode(1);
+                    editor.box_selecting = true;
+                }
+                if (object && io.KeyShift && ImGui::IsKeyPressed(ImGuiKey_D))
+                    editor.invoke("object.duplicate", {{"id", object->id}}, "Object duplicated");
+            }
+            if (object && editor_keys && !editor.file_job.valid() &&
+                !(editor.mode == Mode::graph && editor.workspaces.graph_has_focus()) && ImGui::IsKeyPressed(ImGuiKey_Delete)) {
+                if (editor.mode == Mode::model && editor.workspaces.selection_mode())
+                    editor.workspaces.delete_selection(*object, [&](const char* command, Json args, const char* title) {
+                        editor.start_task(command, std::move(args), title);
+                        return true;
+                    });
+                else if (editor.mode != Mode::animation && editor.mode != Mode::retopo)
+                    editor.invoke("object.remove", {{"id", object->id}}, "Object removed");
+            }
+            const float width = io.DisplaySize.x, height = io.DisplaySize.y;
+            editor.header(width, object);
+            editor.reconstruction_panel(object);
+            const bool compact = !editor.welcome && width < compact_chrome_at;
+            if (compact) editor.navigation(width);
+            const float top = header_height + (compact ? workspace_height : 0);
+            const float body = std::max(1.f, height - top - status_height);
+            if (!scene.objects.empty()) editor.welcome = false;
+            const bool welcome = editor.welcome;
+            if (!welcome) editor.tool_rail(top, body, object);
+            const bool has_dock = !welcome && (editor.show_scene || editor.show_inspector);
+            if (!editor.dock_width) editor.dock_width = std::clamp(width * .232f, 268.f, 342.f);
+            const float right = has_dock ? std::clamp(editor.dock_width, 246.f, width - tool_rail_width - 350) : 0.f;
+            const float dock_x = width - right;
+            const bool split_dock = has_dock && editor.show_scene && editor.show_inspector;
+            const bool painting = !welcome && editor.mode == Mode::paint;
+            const bool layer_panel = painting && editor.paint_layers_open;
+            float scene_target = body * editor.scene_fraction;
+            if (editor.scene_fraction == default_scene_fraction && layer_panel)
+                scene_target = std::min(265.f, std::max(136.f, body * .33f));
+            if (editor.scene_fraction == default_scene_fraction && editor.mode == Mode::physics)
+                scene_target = std::min(scene_target, 48.f + 28.f * static_cast<float>(scene.objects.size()));
+            if (editor.scene_fraction == default_scene_fraction &&
+                (editor.mode == Mode::model || editor.mode == Mode::sculpt || editor.mode == Mode::animation || editor.mode == Mode::retopo))
+                scene_target = std::min({scene_target, 196.f, 48.f + 28.f * static_cast<float>(scene.objects.size())});
+            const float scene_height = has_dock && editor.show_scene ?
+                (split_dock ? std::clamp(scene_target, 110.f, body - 175.f) : body) : 0;
+            const float rail = welcome ? 0 : tool_rail_width;
+            const float center_width = dock_x - rail;
+            const float node_height = !welcome && editor.mode == Mode::graph ? std::clamp(body * .36f, 145.f, 330.f) : 0;
+            const float timeline_height = welcome ? 0 : editor.mode == Mode::physics ? 78.f :
+                editor.mode == Mode::animation ? std::clamp(body * .29f, 144.f, 234.f) : 0;
+            const float paint_strip = painting ? 38.f : 0;
+            const float shelf_height = painting && editor.paint_shelf_open ? (compact ? 80.f : 106.f) : 0;
+            const ViewRect canvas{rail, top + paint_strip, center_width,
+                                  std::max(1.f, body - node_height - timeline_height - paint_strip - shelf_height)};
+            if (painting) editor.paint_workbench({rail, top, center_width, paint_strip}, object);
+            const bool uv_only = painting && editor.orbit.paint_layout == "uv";
+            const bool split_uv = painting && editor.orbit.paint_layout == "split" && center_width >= 645;
+            const float model_width = split_uv ? std::round(center_width * .56f) : center_width;
+            const ViewRect rect{canvas.x, canvas.y, uv_only ? 0.f : model_width, canvas.height};
+            if (!painting || io.AppFocusLost || ImGui::IsKeyPressed(ImGuiKey_Escape)) editor.reset_paint_stroke();
+            if (!painting || uv_only) editor.paint_hover_uv.reset();
+            editor.paint_hover_surface.reset();
+            if (has_dock && editor.show_scene) {
+                if (layer_panel) editor.paint_layer_stack({dock_x, top}, {right, scene_height}, object);
+                else editor.outliner({dock_x, top}, {right, scene_height}, scene);
+            }
+            editor.inspector.preview_surface = false;
+            if (has_dock && editor.show_inspector)
+                editor.properties({dock_x, top + scene_height}, {right, body - scene_height}, object, scene);
+            if (split_uv || uv_only) editor.uv_panel({canvas.x + (uv_only ? 0 : model_width), canvas.y,
+                uv_only ? center_width : center_width - model_width, canvas.height}, object, scene, tablet.value());
+            const auto display_selection = std::ranges::find(displayed.objects, scene.selected, &Object::id);
+            const auto camera = welcome || uv_only ? editor.orbit.view(center_width / body) :
+                editor.viewport(rect, displayed, display_selection == displayed.objects.end() ? nullptr : &*display_selection,
+                                tablet.value());
+            if (welcome) editor.welcome_screen(rect);
+            else if (!uv_only) editor.viewport_toolbar(rect, path_available);
+            if (shelf_height > 0) editor.paint_material_shelf({canvas.x, canvas.y + canvas.height, canvas.width, shelf_height});
+            if (timeline_height > 0 && editor.mode == Mode::physics) editor.physics_timeline(rect, timeline_height, scene);
+            if (timeline_height > 0 && editor.mode == Mode::animation)
+                editor.animation_timeline(rect, timeline_height, scene, object);
+            if (node_height > 0) {
+                panel("##nodes", {rect.x, rect.y + rect.height}, {rect.width, node_height},
+                      ImGuiWindowFlags_NoScrollbar);
+                const auto start = ImGui::GetWindowPos();
+                ImGui::GetWindowDrawList()->AddLine(start, {start.x + rect.width, start.y}, cyui::palette().lineStrong);
+                editor.workspaces.graph(object, scene.revision, [&](const char* command, Json params, const char* status) {
+                    return editor.invoke(command, std::move(params), status);
                 });
-            else if (editor.mode != Mode::animation && editor.mode != Mode::retopo)
-                editor.invoke("object.remove", {{"id", object->id}}, "Object removed");
-        }
-        const float width = io.DisplaySize.x, height = io.DisplaySize.y;
-        editor.header(width, object);
-        editor.reconstruction_panel(object);
-        const bool compact = !editor.welcome && width < compact_chrome_at;
-        if (compact) editor.navigation(width);
-        const float top = header_height + (compact ? workspace_height : 0);
-        const float body = std::max(1.f, height - top - status_height);
-        if (!scene.objects.empty()) editor.welcome = false;
-        const bool welcome = editor.welcome;
-        if (!welcome) editor.tool_rail(top, body, object);
-        const bool has_dock = !welcome && (editor.show_scene || editor.show_inspector);
-        if (!editor.dock_width) editor.dock_width = std::clamp(width * .232f, 268.f, 342.f);
-        const float right = has_dock ? std::clamp(editor.dock_width, 246.f, width - tool_rail_width - 350) : 0.f;
-        const float dock_x = width - right;
-        const bool split_dock = has_dock && editor.show_scene && editor.show_inspector;
-        const bool painting = !welcome && editor.mode == Mode::paint;
-        const bool layer_panel = painting && editor.paint_layers_open;
-        float scene_target = body * editor.scene_fraction;
-        if (editor.scene_fraction == default_scene_fraction && layer_panel)
-            scene_target = std::min(265.f, std::max(136.f, body * .33f));
-        if (editor.scene_fraction == default_scene_fraction && editor.mode == Mode::physics)
-            scene_target = std::min(scene_target, 48.f + 28.f * static_cast<float>(scene.objects.size()));
-        if (editor.scene_fraction == default_scene_fraction &&
-            (editor.mode == Mode::model || editor.mode == Mode::sculpt || editor.mode == Mode::animation || editor.mode == Mode::retopo))
-            scene_target = std::min({scene_target, 196.f, 48.f + 28.f * static_cast<float>(scene.objects.size())});
-        const float scene_height = has_dock && editor.show_scene ?
-            (split_dock ? std::clamp(scene_target, 110.f, body - 175.f) : body) : 0;
-        const float rail = welcome ? 0 : tool_rail_width;
-        const float center_width = dock_x - rail;
-        const float node_height = !welcome && editor.mode == Mode::graph ? std::clamp(body * .36f, 145.f, 330.f) : 0;
-        const float timeline_height = welcome ? 0 : editor.mode == Mode::physics ? 78.f :
-            editor.mode == Mode::animation ? std::clamp(body * .29f, 144.f, 234.f) : 0;
-        const float paint_strip = painting ? 38.f : 0;
-        const float shelf_height = painting && editor.paint_shelf_open ? (compact ? 80.f : 106.f) : 0;
-        const ViewRect canvas{rail, top + paint_strip, center_width,
-                              std::max(1.f, body - node_height - timeline_height - paint_strip - shelf_height)};
-        if (painting) editor.paint_workbench({rail, top, center_width, paint_strip}, object);
-        const bool uv_only = painting && editor.orbit.paint_layout == "uv";
-        const bool split_uv = painting && editor.orbit.paint_layout == "split" && center_width >= 645;
-        const float model_width = split_uv ? std::round(center_width * .56f) : center_width;
-        const ViewRect rect{canvas.x, canvas.y, uv_only ? 0.f : model_width, canvas.height};
-        if (!painting || io.AppFocusLost || ImGui::IsKeyPressed(ImGuiKey_Escape)) editor.reset_paint_stroke();
-        if (!painting || uv_only) editor.paint_hover_uv.reset();
-        editor.paint_hover_surface.reset();
-        if (has_dock && editor.show_scene) {
-            if (layer_panel) editor.paint_layer_stack({dock_x, top}, {right, scene_height}, object);
-            else editor.outliner({dock_x, top}, {right, scene_height}, scene);
-        }
-        editor.inspector.preview_surface = false;
-        if (has_dock && editor.show_inspector)
-            editor.properties({dock_x, top + scene_height}, {right, body - scene_height}, object, scene);
-        if (split_uv || uv_only) editor.uv_panel({canvas.x + (uv_only ? 0 : model_width), canvas.y,
-            uv_only ? center_width : center_width - model_width, canvas.height}, object, scene, tablet.value());
-        const auto display_selection = std::ranges::find(displayed.objects, scene.selected, &Object::id);
-        const auto camera = welcome || uv_only ? editor.orbit.view(center_width / body) :
-            editor.viewport(rect, displayed, display_selection == displayed.objects.end() ? nullptr : &*display_selection,
-                            tablet.value());
-        if (welcome) editor.welcome_screen(rect);
-        else if (!uv_only) editor.viewport_toolbar(rect, path_available);
-        if (shelf_height > 0) editor.paint_material_shelf({canvas.x, canvas.y + canvas.height, canvas.width, shelf_height});
-        if (timeline_height > 0 && editor.mode == Mode::physics) editor.physics_timeline(rect, timeline_height, scene);
-        if (timeline_height > 0 && editor.mode == Mode::animation)
-            editor.animation_timeline(rect, timeline_height, scene, object);
-        if (node_height > 0) {
-            panel("##nodes", {rect.x, rect.y + rect.height}, {rect.width, node_height},
-                  ImGuiWindowFlags_NoScrollbar);
-            const auto start = ImGui::GetWindowPos();
-            ImGui::GetWindowDrawList()->AddLine(start, {start.x + rect.width, start.y}, cyui::palette().lineStrong);
-            editor.workspaces.graph(object, scene.revision, [&](const char* command, Json params, const char* status) {
-                return editor.invoke(command, std::move(params), status);
-            });
-            ImGui::End();
-        }
-        if (has_dock) editor.split_control("##dock-resize", {dock_x - 3, top}, {6, body}, false, body, width);
-        if (split_dock)
-            editor.split_control("##scene-resize", {dock_x + 3, top + scene_height - 3}, {right - 3, 6}, true, body,
-                                 width, scene_height / body);
-        const bool show_cyveyl = cyveyl_preview.draw(session,displayed,editor.orbit,rect,
-            editor.cyveyl_available && editor.orbit.cyveyl_preview && !uv_only && !welcome &&
-            !editor.inspector.preview_surface && !editor.move_preview && !editor.simulation_playing &&
-            !editor.animation_playing && !(editor.mode == Mode::animation && editor.rig_preview_bone) &&
-            triangles>0,smoke && rendered+1==smoke,editor.error);
-        editor.cyveyl_view_frames=show_cyveyl?cyveyl_preview.ready:0;
-        const bool path_preview = !show_cyveyl && !uv_only && path_available && !editor.inspector.preview_surface && !editor.move_preview && !editor.simulation_playing &&
-            !editor.animation_playing && !(editor.mode == Mode::animation && editor.rig_preview_bone) &&
-            (smoke && capture.empty() ? rendered % 2 == 1 : editor.orbit.path_preview);
-        editor.footer({0, height - status_height}, width, triangles, renderer.device_name(), port, path_preview,
-                      renderer.hardware_ray_query(), renderer.preview_samples());
-        ImGui::Render();
-        std::optional<Scene> preview;
-        if (editor.move_preview) {
-            preview = displayed;
-            const auto& change = *editor.move_preview;
-            const auto moved = std::ranges::find(preview->objects, change.object, &Object::id);
-            if (moved != preview->objects.end()) {
-                const bool changed = moved->rotation != change.pose.rotation || moved->scale != change.pose.scale || bool(change.mesh);
-                set_object_pose(*moved, change.pose);
-                if (change.mesh) moved->deformed_mesh = change.mesh;
-                if (changed) update_pose_mesh(*moved);
+                ImGui::End();
             }
-        }
-        // Preview the drag in raster without rebuilding the path scene or recording
-        // undo entries for intermediate slider positions. Commit once on release.
-        if (editor.inspector.preview_surface) {
-            if (!preview) preview = displayed;
-            editor.inspector.preview(*preview, rendered);
-        }
-        auto draw_rect=rect;
-        if (show_cyveyl) draw_rect.width=0;
-        const bool presented = renderer.render(ImGui::GetDrawData(), preview ? *preview : displayed, draw_rect, camera, path_preview,
-                                               smoke && rendered + 1 == smoke ? capture : std::filesystem::path{});
-        if (presented) {
-            if (rendered == 0 && !smoke) updates.after_startup();
-            ++rendered;
-            path_frames += path_preview ? 1 : 0;
-        }
-        if (smoke && rendered == smoke) {
-            if (show_cyveyl)
-                std::cout << "Presented Cyveyl viewport on " << renderer.device_name()
-                          << " / " << editor.cyveyl_view_frames << " accumulated frames\n";
-            else std::cout << "Presented " << rendered << " Vulkan frames (" << path_frames
-                      << " path-traced) on " << renderer.device_name()
-                      << " · " << renderer.preview_samples() << " accumulated samples per pixel\n";
-            if (!report_path.empty()) {
-                write_json(report_path, {{"scene", session.tools().invoke("scene.inspect", Json::object())},
-                    {"view", session.tools().invoke("view.inspect", Json::object())}, {"modified", editor.modified()},
-                    {"cyveyl_frames", editor.cyveyl_view_frames},
-                    {"pending_project", editor.deferred_project.has_value()}, {"welcome", editor.welcome}}, 4 * 1024 * 1024);
+            if (has_dock) editor.split_control("##dock-resize", {dock_x - 3, top}, {6, body}, false, body, width);
+            if (split_dock)
+                editor.split_control("##scene-resize", {dock_x + 3, top + scene_height - 3}, {right - 3, 6}, true, body,
+                                     width, scene_height / body);
+            const bool show_cyveyl = cyveyl_preview.draw(session,displayed,editor.orbit,rect,
+                editor.cyveyl_available && editor.orbit.cyveyl_preview && !uv_only && !welcome &&
+                !editor.inspector.preview_surface && !editor.move_preview && !editor.simulation_playing &&
+                !editor.animation_playing && !(editor.mode == Mode::animation && editor.rig_preview_bone) &&
+                triangles>0,smoke && rendered+1==smoke,editor.error);
+            editor.cyveyl_view_frames=show_cyveyl?cyveyl_preview.ready:0;
+            const bool path_preview = !show_cyveyl && !uv_only && path_available && !editor.inspector.preview_surface && !editor.move_preview && !editor.simulation_playing &&
+                !editor.animation_playing && !(editor.mode == Mode::animation && editor.rig_preview_bone) &&
+                (smoke && capture.empty() && !settled ? rendered % 2 == 1 : editor.orbit.path_preview);
+            editor.footer({0, height - status_height}, width, triangles, renderer.device_name(), port, path_preview,
+                          renderer.hardware_ray_query(), renderer.preview_samples());
+            ImGui::Render();
+            std::optional<Scene> preview;
+            if (editor.move_preview) {
+                preview = displayed;
+                const auto& change = *editor.move_preview;
+                const auto moved = std::ranges::find(preview->objects, change.object, &Object::id);
+                if (moved != preview->objects.end()) {
+                    const bool changed = moved->rotation != change.pose.rotation || moved->scale != change.pose.scale || bool(change.mesh);
+                    set_object_pose(*moved, change.pose);
+                    if (change.mesh) moved->deformed_mesh = change.mesh;
+                    if (changed) update_pose_mesh(*moved);
+                }
             }
-            break;
+            // Preview the drag in raster without rebuilding the path scene or recording
+            // undo entries for intermediate slider positions. Commit once on release.
+            if (editor.inspector.preview_surface) {
+                if (!preview) preview = displayed;
+                editor.inspector.preview(*preview, rendered);
+            }
+            auto draw_rect=rect;
+            if (show_cyveyl) draw_rect.width=0;
+            // A scene the GPU refused stays hidden until an edit or a retry two seconds later. The interface
+            // remains usable to undo or save.
+            const auto& requested = preview ? *preview : displayed;
+            const auto view_key = (held->revision << 1 | std::uint64_t{path_preview}) + 1;
+            static const Scene blank;
+            attempted_view = view_key;
+            path_shown = path_preview;
+            const bool presented = renderer.render(ImGui::GetDrawData(), failed_view == view_key && glfwGetTime() < retry_at ? blank : requested, draw_rect,
+                                                   camera, path_preview,
+                                                   smoke && rendered + 1 == smoke ? capture : std::filesystem::path{});
+            if (presented) {
+                failures = 0;
+                if (settled) ++idle_frames;
+                if (rendered == 0 && !smoke) updates.after_startup();
+                ++rendered;
+                path_frames += path_preview ? 1 : 0;
+            }
+            if (smoke && rendered == smoke) {
+                if (show_cyveyl)
+                    std::cout << "Presented Cyveyl viewport on " << renderer.device_name()
+                              << " / " << editor.cyveyl_view_frames << " accumulated frames\n";
+                else std::cout << "Presented " << rendered << " Vulkan frames (" << path_frames
+                          << " path-traced) on " << renderer.device_name()
+                          << " · " << renderer.preview_samples() << " accumulated samples per pixel\n";
+                idle_until = glfwGetTime() + smoke_idle;
+            }
+        } catch (const std::exception& failure) {
+            ++frame_errors;
+            std::cerr << "Frame error: " << failure.what() << std::endl;
+            const auto* gpu = dynamic_cast<const VulkanError*>(&failure);
+            auto& context = *ImGui::GetCurrentContext();
+            const bool interface_failed = context.WithinFrameScope;
+            if (interface_failed) {
+                // Close whatever windows and styles the interrupted interface left open.
+                const auto recover = std::exchange(context.IO.ConfigErrorRecoveryEnableAssert, false);
+                const auto tooltip = std::exchange(context.IO.ConfigErrorRecoveryEnableTooltip, false);
+                ImGui::EndFrame();
+                context.IO.ConfigErrorRecoveryEnableAssert = recover;
+                context.IO.ConfigErrorRecoveryEnableTooltip = tooltip;
+                // The selected object is the usual cause of a panel that keeps failing.
+                if (failures == 3) editor.invoke("object.select", {{"id", 0}});
+            } else if (attempted_view) {
+                failed_view = attempted_view;
+                retry_at = glfwGetTime() + 2;
+            }
+            editor.error = failure.what();
+            if (++failures >= 20 || (gpu && gpu->device_lost())) {
+                std::string kept;
+                try {
+                    if (editor.modified() && editor.recovery.save_now(editor.project_name, editor.project_path))
+                        kept = "\n\nYour unsaved work was kept. MeshShade will offer to restore it at the next start.";
+                } catch (const std::exception&) {}
+                throw std::runtime_error(failure.what() + kept);
+            }
         }
     }
+    if (smoke && !report_path.empty()) {
+        auto offers = Json::array();
+        for (const auto& offer : editor.recovery.offers) offers.push_back(offer.name);
+        write_json(report_path, {{"scene", session.tools().invoke("scene.inspect", Json::object())},
+            {"view", session.tools().invoke("view.inspect", Json::object())}, {"modified", editor.modified()},
+            {"cyveyl_frames", editor.cyveyl_view_frames}, {"project", cymcp::path_utf8(editor.project_path)},
+            {"title", editor.last_window_title}, {"message", editor.message}, {"error", editor.error},
+            {"frame_errors", frame_errors}, {"idle_frames", idle_frames}, {"recovery_offers", offers},
+            {"pending_project", editor.deferred_project.has_value()}, {"welcome", editor.welcome}}, 4 * 1024 * 1024);
+    }
+    editor.recovery.finish();
+    glfwSetWindowRefreshCallback(window.get(), nullptr);
     glfwSetWindowCloseCallback(window.get(), nullptr);
     glfwSetDropCallback(window.get(), nullptr);
     glfwSetWindowUserPointer(window.get(), nullptr);
     editor.store_profile();
-    return 0;
+    return smoke && frame_errors ? 1 : 0;
 }

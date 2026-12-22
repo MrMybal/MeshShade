@@ -8,18 +8,17 @@ import math
 import os
 from pathlib import Path
 import sys
-import tempfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parent / "python-packages"))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 
 def atomic_export(path, writer):
+    """Write in the staging folder MeshShade created beside the target, then replace it."""
     target = Path(path).absolute()
-    with tempfile.TemporaryDirectory(prefix=".meshshade-", dir=target.parent) as directory:
-        result = Path(directory) / target.name
-        writer(str(result))
-        os.replace(result, target)
+    result = Path(sys.argv[3]) / target.name
+    writer(str(result))
+    os.replace(result, target)
 
 
 def dimensions(value, length, positive=False):

@@ -60,6 +60,8 @@ std::vector<JointTransform> evaluate_rig(const Rig& rig, int frame);
 std::vector<SkinWeights> bind_skin(const Mesh& mesh, const Rig& rig, float falloff);
 std::vector<SkinWeights> transfer_skin(const Mesh& before, const Mesh& after, std::span<const SkinWeights> skin,
                                        const SkinTransferOptions& options = {});
+// Skin copies made by modifiers from their rest origins. Reflected copies follow the opposite-named bones.
+std::vector<SkinWeights> transfer_skin_copies(const Mesh& before, std::span<const glm::vec4> origins, const Rig& rig);
 std::shared_ptr<const Mesh> deform_skin(const Mesh& mesh, const Rig& rig, int frame);
 bool paint_skin(const Mesh& mesh, std::vector<SkinWeights>& skin, BoneId bone, BoneId fallback,
                 std::span<const BrushDab> dabs, float radius, float strength, unsigned max_influences = 4);

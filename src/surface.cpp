@@ -230,10 +230,10 @@ std::optional<SurfacePoint> MeshSurface::nearest(vec3 point, float max_distance,
 // The bevel cuts new rings and end caps. Sample the old split surface for
 // auxiliary layers while keeping the bevel generator's own UV0 and normals.
 void project_channels(std::shared_ptr<const Mesh> source, Mesh& target) {
-    if (source->colors.empty() && source->uv1.empty()) return;
+    if (source->colors.empty() && source->uv1.empty()) return; // Later layers require UV1.
     const MeshSurface surface(source);
     if (!source->colors.empty()) target.colors.resize(target.vertices.size());
-    if (!source->uv1.empty()) target.uv1.resize(target.vertices.size());
+    for (const auto layer:Mesh::extra_uvs()) if (!((*source).*layer).empty()) (target.*layer).resize(target.vertices.size());
     for (std::size_t i=0;i<target.vertices.size();++i) {
         const auto hit=surface.nearest(target.vertices[i].position,1e6f);
         if (!hit) throw std::invalid_argument("Cannot reproject vertex attributes");
@@ -243,7 +243,7 @@ void project_channels(std::shared_ptr<const Mesh> source, Mesh& target) {
             return layer[v[0]]*w.x + layer[v[1]]*w.y + layer[v[2]]*w.z;
         };
         if (!source->colors.empty()) target.colors[i]=glm::clamp(sample(source->colors),0.f,1.f);
-        if (!source->uv1.empty()) target.uv1[i]=sample(source->uv1);
+        for (const auto layer:Mesh::extra_uvs()) if (!((*source).*layer).empty()) (target.*layer)[i]=sample((*source).*layer);
     }
 }
 } // namespace meshshade

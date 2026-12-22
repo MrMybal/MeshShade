@@ -68,7 +68,12 @@ struct Evaluator {
             const auto dimensions = graph_vector(parameters.value("dimensions", Json::array({1, 1, 1})));
             if (dimensions.x <= 0 || dimensions.y <= 0 || dimensions.z <= 0)
                 throw Error("InvalidGraph", "Primitive dimensions must be positive");
-            *out = make_primitive({parameters.value("type", std::string("box")), dimensions});
+            const auto type = parameters.value("type", std::string("box"));
+            const auto segments = parameters.value("segments", 0), rings = parameters.value("rings", 0);
+            if (segments < 0 || rings < 0) throw Error("InvalidGraph", "Primitive detail must be positive");
+            try {
+                *out = make_primitive({type, dimensions, static_cast<unsigned>(segments), static_cast<unsigned>(rings)});
+            } catch (const std::invalid_argument& e) { throw Error("InvalidGraph", e.what()); }
         } else {
             const auto input = get(node_id(inputs[0]));
             if (kind == "transform") {

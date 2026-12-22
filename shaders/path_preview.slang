@@ -79,23 +79,12 @@ bool covered(Triangle tri, float2 bary, float threshold, bool shadow) {
     return alpha > threshold;
 }
 
-bool triangleHit(Triangle tri, Ray ray, inout Hit hit, bool material = true, float threshold = 0.0) {
+void surfaceHit(Triangle tri, Ray ray, float distance, float2 bary, inout Hit hit) {
     float3 u = tri.b.xyz - tri.a.xyz;
     float3 v = tri.c.xyz - tri.a.xyz;
-    float3 p = cross(ray.direction, v);
-    float d = dot(u, p);
-    if (abs(d) < 0.0000001) return false;
-    float3 from = ray.origin - tri.a.xyz;
-    float baryU = dot(from, p) / d;
-    if (baryU < 0.0 || baryU > 1.0) return false;
-    float3 q = cross(from, u);
-    float baryV = dot(ray.direction, q) / d;
-    if (baryV < 0.0 || baryU + baryV > 1.0) return false;
-    float distance = dot(v, q) / d;
-    if (distance < 0.0001 || distance >= hit.distance) return false;
-    if (!covered(tri, float2(baryU, baryV), threshold, !material)) return false;
+    float baryU = bary.x, baryV = bary.y;
+    float d = dot(u, cross(ray.direction, v));
     hit.distance = distance;
-    if (!material) return true;
     hit.surfaceNormal = normalize(cross(u, v)) * (d > 0 ? 1.0 : -1.0);
     float3 smooth = tri.normalA.xyz * (1.0 - baryU - baryV) + tri.normalB.xyz * baryU + tri.normalC.xyz * baryV;
     hit.normal = dot(smooth, smooth) > 0.0001 ? normalize(smooth) : hit.surfaceNormal;
@@ -129,6 +118,26 @@ bool triangleHit(Triangle tri, Ray ray, inout Hit hit, bool material = true, flo
         hit.normal = mappedNormal(hit.normal, u, v, tri.uvAB.zw - tri.uvAB.xy,
                                   tri.uvC.xy - tri.uvAB.xy, normalTS);
     }
+}
+
+bool triangleHit(Triangle tri, Ray ray, inout Hit hit, bool material = true, float threshold = 0.0) {
+    float3 u = tri.b.xyz - tri.a.xyz;
+    float3 v = tri.c.xyz - tri.a.xyz;
+    float3 p = cross(ray.direction, v);
+    float d = dot(u, p);
+    // Relative to the edges, so the smallest triangles of a dense mesh stay visible.
+    if (!(abs(d) > 1e-7 * sqrt(dot(u, u)) * sqrt(dot(v, v)))) return false;
+    float3 from = ray.origin - tri.a.xyz;
+    float baryU = dot(from, p) / d;
+    if (baryU < 0.0 || baryU > 1.0) return false;
+    float3 q = cross(from, u);
+    float baryV = dot(ray.direction, q) / d;
+    if (baryV < 0.0 || baryU + baryV > 1.0) return false;
+    float distance = dot(v, q) / d;
+    if (distance < 0.0001 || distance >= hit.distance) return false;
+    if (!covered(tri, float2(baryU, baryV), threshold, !material)) return false;
+    if (material) surfaceHit(tri, ray, distance, float2(baryU, baryV), hit);
+    else hit.distance = distance;
     return true;
 }
 
@@ -165,7 +174,9 @@ bool trace(Ray ray, bool anyHit, out Hit hit, float limit = 10000.0, float thres
     }
     if (query.CommittedStatus() == COMMITTED_TRIANGLE_HIT) {
         if (anyHit) return true;
-        triangleHit(triangles[query.CommittedPrimitiveIndex()], ray, hit, true, threshold);
+        // Testing the triangle again could reject the committed hit on a shared edge.
+        surfaceHit(triangles[query.CommittedPrimitiveIndex()], ray, query.CommittedRayT(),
+                   query.CommittedTriangleBarycentrics(), hit);
     }
 #else
     float3 inverse = ((step(0.0, ray.direction) * 2.0) - 1.0) / max(abs(ray.direction), 0.0000001);
@@ -290,7 +301,8 @@ float4 fragmentMain(Raster input) : SV_Target {
 #endif
     for (uint sample = 0; sample < samples; ++sample) {
         float2 jitter = (float2(random(state), random(state)) - 0.5) * 2.0 / view.viewportSize.xy;
-        float4 far = mul(view.worldFromClip, float4(input.ndc + jitter, 1.0, 1.0));
+        // Depth is reversed: zero is the far plane.
+        float4 far = mul(view.worldFromClip, float4(input.ndc + jitter, 0.0, 1.0));
         float3 eye = view.eyeAndNodeCount.xyz;
         color += radiance(Ray(eye, normalize(far.xyz / far.w - eye)), state);
     }

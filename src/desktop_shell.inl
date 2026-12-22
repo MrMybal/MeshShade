@@ -98,6 +98,7 @@
             command_palette(selected);
             draw.AddLine({0, header_height - 1}, {width, header_height - 1}, p.line);
             project_confirmation();
+            recovery_prompt();
             file_modal(selected);
             ImGui::End();
             return;
@@ -155,6 +156,7 @@
         draw.AddLine({0, header_height - 1}, {width, header_height - 1}, p.line);
         command_palette(selected);
         project_confirmation();
+        recovery_prompt();
         file_modal(selected);
         ImGui::End();
     }

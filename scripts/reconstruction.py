@@ -1,7 +1,10 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """MeshShade reconstruction. Standard library only, even on the SSH receiver."""
+from array import array
 import hashlib
 import json
+import math
+import mmap
 import os
 from pathlib import Path
 import re
@@ -137,24 +140,224 @@ def validate_glb(path, channels=None, profile=None, reference=None):
                     textures=records,primitives=total,matched=counts,errors=errors[:128],error_count=len(errors))
 
 
+# The maps Shaderixel transfers between UV layouts. It reads them on TEXCOORD_0 only.
+TRANSFERRED=("baseColorTexture","normalTexture","metallicRoughnessTexture")
+WRAPS={33071:"CLAMP_TO_EDGE",33648:"MIRRORED_REPEAT",10497:"REPEAT"}
+IDENTITY=(1.,1.,0.,0.,0.)
+
+
+def shaderixel_install():
+    """Installed Shaderixel, located like its batch driver does, and whether it transfers repeated UVs."""
+    local=Path(os.environ.get("LOCALAPPDATA") or os.devnull)
+    root=local/"Programs/Shaderixel"
+    try:
+        receipt=local/"CyInstaller/apps/mrmybal.shaderixel/receipt.json"
+        if receipt.is_file():
+            root=Path(json.loads(receipt.read_text("utf-8-sig"))["install_dir"])
+        with (root/"Shaderixel.exe").open("rb") as f, mmap.mmap(f.fileno(),0,access=mmap.ACCESS_READ) as image:
+            # Both arrived together. The version number did not change.
+            return dict(path=str(root),repeated_uvs=image.find(b"paint3d_check_source")>=0)
+    except (OSError,ValueError,KeyError,TypeError):
+        return None
+
+
+def uv_usage(path):
+    """UV ranges, tiles and samplers per material of a GLB accepted by validate_glb. Streams UVs and indices only."""
+    with Path(path).open("rb") as f:
+        length=struct.unpack("<4sIII4s",f.read(20))[3]
+        doc=json.loads(f.read(length))
+        start=f.tell()+8
+        def read(i,scalar):
+            a=doc["accessors"][i]
+            code,scale={5121:("B",255.),5123:("H",65535.),5125:("I",1.),5126:("f",1.)}[a["componentType"]]
+            view=doc["bufferViews"][a["bufferView"]]
+            f.seek(start+view.get("byteOffset",0)+a.get("byteOffset",0))
+            if scalar:
+                values=array(code)
+                values.frombytes(f.read(values.itemsize*a["count"]))
+                return values
+            size=2*struct.calcsize(code)
+            pad=view.get("byteStride",size)-size
+            data=f.read((size+pad)*a["count"]-pad)+bytes(pad)
+            return [(u/scale,v/scale) for u,v in struct.iter_unpack(f"<2{code}{pad}x",data)]
+        table=doc.get("materials",[])
+        rows=[]
+        for i,mat in enumerate(table+[{"name":"(no material)"}]):
+            pbr=mat.get("pbrMetallicRoughness",{})
+            found={k:t for k,t in ((k,(pbr if k in CHANNELS[:2] else mat).get(k)) for k in (*CHANNELS,"emissiveTexture")) if t}
+            row=dict(index=i,name=mat.get("name") or f"material {i}",triangles=0,uv_min=[math.inf]*2,uv_max=[-math.inf]*2,
+                     crossing_triangles=0,outside_triangles=0,wrap=["REPEAT","REPEAT"],maps=list(found))
+            work=dict(transforms=[],uv_sets={},images={},cells=set(),bad=0,found=found,
+                      factors=[*pbr.get("baseColorFactor",[1]*4)[:3],pbr.get("roughnessFactor",1),pbr.get("metallicFactor",1)])
+            for key in TRANSFERRED:
+                if key not in found:
+                    continue
+                t=found[key].get("extensions",{}).get("KHR_texture_transform",{})
+                work["uv_sets"][key]=t.get("texCoord",found[key].get("texCoord",0))
+                move=(*t.get("scale",(1.,1.)),*t.get("offset",(0.,0.)),t.get("rotation",0.))
+                if move not in work["transforms"]:
+                    work["transforms"].append(move)
+                texture=doc["textures"][found[key]["index"]]
+                work["images"][key]=texture.get("source")
+                sampler=doc["samplers"][texture["sampler"]] if "sampler" in texture else {}
+                for axis,name in enumerate(("wrapS","wrapT")):
+                    wrap=WRAPS.get(sampler.get(name,10497),"REPEAT")
+                    if wrap!="REPEAT":
+                        row["wrap"][axis]=wrap
+            work["transforms"]=work["transforms"] or [IDENTITY]
+            rows.append((row,work))
+        e=1e-5  # Shaderixel's own tolerance
+        for prim in (p for mesh in doc["meshes"] for p in mesh["primitives"]):
+            row,work=rows[prim.get("material",len(table))]
+            count=doc["accessors"][prim["indices"] if "indices" in prim else prim["attributes"]["POSITION"]]["count"]
+            row["triangles"]+=count//3
+            if "TEXCOORD_0" not in prim["attributes"]:
+                work["no_uv"]=True
+                continue
+            points=read(prim["attributes"]["TEXCOORD_0"],False)
+            order=read(prim["indices"],True) if "indices" in prim else range(count)
+            if not all(math.isfinite(u) and math.isfinite(v) for u,v in points):
+                work["invalid"]=True
+                continue
+            best=[0,0]
+            for sx,sy,ox,oy,_ in work["transforms"]:  # rotated maps are refused whatever their range
+                uv=points if (sx,sy,ox,oy)==IDENTITY[:4] else [(ox+sx*u,oy+sy*v) for u,v in points]
+                crossing=outside=0
+                corners=iter(order)
+                for i,j,k in zip(corners,corners,corners):
+                    (au,av),(bu,bv),(cu,cv)=uv[i],uv[j],uv[k]
+                    u0,u1,v0,v1=min(au,bu,cu),max(au,bu,cu),min(av,bv,cv),max(av,bv,cv)
+                    if u0<row["uv_min"][0]: row["uv_min"][0]=u0
+                    if v0<row["uv_min"][1]: row["uv_min"][1]=v0
+                    if u1>row["uv_max"][0]: row["uv_max"][0]=u1
+                    if v1>row["uv_max"][1]: row["uv_max"][1]=v1
+                    if u0>=-e and v0>=-e and u1<=1+e and v1<=1+e:
+                        work["cells"].add(0)
+                        continue
+                    outside+=1
+                    x,y=math.floor(u0+e),math.floor(v0+e)
+                    if x<math.floor(u1-e) or y<math.floor(v1-e):
+                        crossing+=1
+                    elif 0<=x<10 and -99<y<=0:
+                        work["cells"].add(x-10*y)
+                    else:
+                        work["bad"]+=1
+                best=[max(best[0],crossing),max(best[1],outside)]
+            row["crossing_triangles"]+=best[0]
+            row["outside_triangles"]+=best[1]
+        headers={}
+        for i in {i for _,work in rows for i in work["images"].values() if i is not None}:
+            f.seek(start+doc["bufferViews"][doc["images"][i]["bufferView"]].get("byteOffset",0))
+            header=f.read(24)
+            headers[i]=struct.unpack(">II",header[16:]) if header.startswith(b"\x89PNG") else (0,0)
+    if not rows[-1][0]["triangles"]:
+        rows.pop()
+    for row,work in rows:
+        if not math.isfinite(row["uv_min"][0]):
+            row["uv_min"]=row["uv_max"]=None
+        moves=[t for t in work["transforms"] if t!=IDENTITY]
+        if moves:
+            row["transforms"]=[dict(scale=list(t[:2]),offset=list(t[2:4]),rotation=t[4]) for t in moves]
+    return rows,headers
+
+
+def preflight(path,install):
+    """Apply the acceptance rules of paint3d.import_maps and paint3d.reproject before writing a recipe for them."""
+    rows,headers=uv_usage(path)
+    used=[(row,work) for row,work in rows if row["triangles"]]
+    direct,blocked,release,notes=[],[],[],[]
+    def names(items):
+        items=[f"{row['name']} ({row['crossing_triangles']} of {row['triangles']} triangles cross a tile, "
+               f"{row['outside_triangles']} leave 0-1)" for row in items]
+        return ", ".join(items[:8])+(f" and {len(items)-8} more" if len(items)>8 else "")
+    if len(rows)>1:
+        direct.append(f"{len(rows)} materials, direct import reads one")
+    for row,work in used:
+        label=row["name"]
+        if work.get("no_uv") or work.get("invalid"):
+            blocked.append(f"{label} has missing or non-finite UVs")
+        lost=[key for key,uv in work["uv_sets"].items() if uv]
+        if lost:
+            blocked.append(f"{label} reads {', '.join(lost)} on another UV set, Shaderixel reads TEXCOORD_0 only")
+        if any(t[4] for t in work["transforms"]):
+            blocked.append(f"{label} rotates its textures (KHR_texture_transform)")
+        if "transforms" in row:
+            direct.append(f"{label} repeats or moves its textures (KHR_texture_transform)")
+        if row["outside_triangles"] and row["wrap"]!=["REPEAT","REPEAT"]:
+            notes.append(f"{label} uses {'/'.join(row['wrap'])} outside 0-1, Shaderixel repeats the texture")
+    if not any(work["images"] for _,work in used):
+        blocked.append("no color, normal or metal-rough map")
+    if len(used)>128:
+        blocked.append(f"{len(used)} materials in use, reprojection accepts 128")
+    megabytes=lambda images: sum(4*headers[i][0]*headers[i][1] for i in images)/rc.MIB
+    if megabytes({i for _,w in used for i in w["images"].values() if i is not None})>1024:
+        blocked.append("source maps exceed 1 GiB once decoded")
+    repeated=[row for row,work in used if row["crossing_triangles"] or work["bad"] or "transforms" in row]
+    if repeated:
+        release.append("repeated UVs in "+names(repeated))
+    if len({tuple(sorted(work["images"])) for _,work in used})>1:
+        release.append("materials with different sets of maps")
+    if sum(len(work["cells"]) for _,work in used)>128:
+        release.append("more than 128 material tiles")
+    if megabytes(i for _,w in used for i in w["images"].values() for _ in w["cells"] if i is not None)>1024:
+        release.append("source maps above 1 GiB once decoded for each material")
+    report=dict(route="direct",triangles=sum(row["triangles"] for row,_ in rows),
+                crossing_triangles=sum(row["crossing_triangles"] for row,_ in rows),
+                outside_triangles=sum(row["outside_triangles"] for row,_ in rows),
+                materials=[row for row,_ in rows],shaderixel=install)
+    old=install is not None and not install["repeated_uvs"]
+    if direct:
+        report["route"]="reproject"
+        if old and release:
+            blocked.append(f"The installed Shaderixel ({install['path']}) cannot reproject "+"; ".join(release)+
+                           ". Newer builds with paint3d.check_source can")
+        elif release and install is None:
+            notes.append("Needs a Shaderixel with paint3d.check_source: "+"; ".join(release))
+        if old and any(v!=1 for _,work in used for v in work["factors"]):
+            notes.append("The installed Shaderixel ignores the color, roughness and metallic factors of the materials")
+        if any("emissiveTexture" in w["found"] for _,w in used):
+            notes.append("Emissive maps are not reprojected")
+        if any("occlusionTexture" in w["found"] and w["found"]["occlusionTexture"]["index"]!=
+               w["found"].get("metallicRoughnessTexture",{}).get("index") for _,w in used):
+            notes.append("Separate occlusion maps are not reprojected")
+    elif old and any(size!=(4096,4096) for size in headers.values()):
+        notes.append("The installed Shaderixel only imports maps at the recipe resolution, 4096 x 4096")
+    if blocked:
+        report["route"]="none"
+    return dict(report,refused=direct,blocked=blocked,notes=notes)
+
+
 def exchange(args,out):
     audit=validate_glb(args["input"],args.get("channels"),args.get("profile"))
     if not audit["valid"]:
         raise ValueError("Incomplete material: "+str(audit["errors"][0]))
+    names=args.get("semantics",{})
+    if "mask" in args and (not names or set(names)-{"r","g","b","a"} or
+                           not all(isinstance(s,str) and s.strip() for s in names.values())):
+        raise ValueError("Provide mask meanings keyed by r, g, b or a")
+    check=preflight(args["input"],shaderixel_install())
+    rc.write(out/"channels.json",dict(mask=names,profile=audit["profile"],bindings=audit["textures"],
+             normal="OpenGL" if "normalTexture" in audit["matched"] else None,preflight=check))
+    if check["route"]=="none":
+        raise ValueError("Shaderixel would refuse this GLB, no recipe written. "+
+            ". ".join(check["blocked"]+check["refused"])+
+            ". Instead, on a copy of the object: mesh.unwrap, material.remove for every extra slot, "
+            "material.bake_high_to_low from the original with transfer_material=true, resolution=4096 and attach=true. "
+            f"Then export and exchange that copy. Figures per material: {out/'channels.json'}")
     glb=out/"asset.glb"
     shutil.copyfile(args["input"],glb)
     maps=dict(embedded=True)
-    names=args.get("semantics",{})
     if "mask" in args:
-        if not names or set(names)-{"r","g","b","a"} or not all(isinstance(s,str) and s.strip() for s in names.values()):
-            raise ValueError("Provide mask meanings keyed by r, g, b or a")
         shutil.copyfile(args["mask"],out/"regions.png")
         maps["masks"]=str(out/"regions.png")
-    rc.write(out/"paint3d.json",[dict(id="asset_"+out.name[:12],source=str(glb),resolution=4096,
-                                     preserveUvs=True,maps=maps,project=True)])
-    rc.write(out/"channels.json",dict(mask=names,profile=audit["profile"],bindings=audit["textures"],
-             normal="OpenGL" if "normalTexture" in audit["matched"] else None))
-    return dict(output="paint3d.json",validation=audit)
+    job=dict(id="asset_"+out.name[:12],source=str(glb),resolution=4096,preserveUvs=True,maps=maps,project=True)
+    if check["route"]=="reproject":
+        # Shaderixel unwraps the model, then reads each material through the original UVs. Same surface: short rays.
+        del job["maps"]
+        job.update(preserveUvs=False,autoUv=True,timeout=1800,
+                   reproject=dict(sourceMesh=str(glb),front=.002,back=.002,minDot=.25,padding=8,**maps))
+    rc.write(out/"paint3d.json",[job])
+    return dict(output="paint3d.json",validation=audit,preflight=check)
 
 
 def crop_suggestions(text):
@@ -477,7 +680,8 @@ def execute(op,p):
     if component=="qwen":
         recipe["review_version"]=5 if op=="ai.quality.describe" else 2
     if component=="exchange":
-        recipe["exchange_version"]=2
+        recipe["exchange_version"]=3
+        recipe["shaderixel"]=shaderixel_install()  # the route depends on it
     if op=="ai.mesh.texture":
         recipe["texture_version"]=2
     if op=="ai.mesh.finish":

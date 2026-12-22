@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-    add("mesh.transfer_attributes","Measure or transfer linear RGBA, sculpt masks, UV1 and polygon materials onto a static mesh. Retains the target UV0.",
+    add("mesh.transfer_attributes","Measure or transfer linear RGBA, sculpt masks, UV1 to UV3 and polygon materials onto a static mesh. Retains the target UV0.",
         false,{{"source",id_schema},{"target",id_schema},{"fit_bounds",{{"type","boolean"}}},{"colors",{{"type","boolean"}}},{"mask",{{"type","boolean"}}},
                {"uv1",{{"type","boolean"}}},{"materials",{{"enum",{"none","atlas","copy"}}}},
                {"max_distance",numeric(0,4000000)},{"apply",{{"type","boolean"}}},
@@ -33,7 +33,7 @@
             const bool apply=p.value("apply",false);
             auto mesh=apply?std::make_shared<Mesh>(*target.mesh):nullptr;
             if (mesh && colors) mesh->colors.resize(to.vertices.size());
-            if (mesh && uv1) mesh->uv1.resize(to.vertices.size());
+            if (mesh && uv1) for (const auto layer:Mesh::extra_uvs()) ((*mesh).*layer).assign(((*from).*layer).empty()?0:to.vertices.size(),{});
             const float distance=p.value("max_distance",4000000.f);
             auto samples=Json::array();
             double sum=0, maximum=0;
@@ -44,7 +44,7 @@
                 if (exact) {
                     reversed+=glm::dot(v.normal,from->vertices[i].normal)<0;
                     if (mesh && colors) mesh->colors[i]=from->colors[i];
-                    if (mesh && uv1) mesh->uv1[i]=from->uv1[i];
+                    if (mesh && uv1) for (const auto layer:Mesh::extra_uvs()) if (!((*from).*layer).empty()) ((*mesh).*layer)[i]=((*from).*layer)[i];
                     if (mesh && mask) mesh->vertices[i].mask=from->vertices[i].mask;
                     continue;
                 }
@@ -64,7 +64,7 @@
                     return layer[idx[0]]*w.x+layer[idx[1]]*w.y+layer[idx[2]]*w.z;
                 };
                 if (colors) mesh->colors[i]=glm::clamp(sample(from->colors),0.f,1.f);
-                if (uv1) mesh->uv1[i]=sample(from->uv1);
+                if (uv1) for (const auto layer:Mesh::extra_uvs()) if (!((*from).*layer).empty()) ((*mesh).*layer)[i]=sample((*from).*layer);
                 if (mask) mesh->vertices[i].mask=glm::clamp(from->vertices[idx[0]].mask*w.x+
                     from->vertices[idx[1]].mask*w.y+from->vertices[idx[2]].mask*w.z,0.f,1.f);
             }
@@ -148,7 +148,7 @@
                     unique+=triangles;
                     bytes+=m.vertices.size()*sizeof(Vertex)+m.indices.size()*sizeof(std::uint32_t)+
                         m.face_sizes.size()+m.face_materials.size()*sizeof(std::uint32_t)+
-                        m.uv1.size()*sizeof(glm::vec2)+m.colors.size()*sizeof(glm::vec4);
+                        (m.uv1.size()+m.uv2.size()+m.uv3.size())*sizeof(glm::vec2)+m.colors.size()*sizeof(glm::vec4);
                 }
                 for (std::size_t s=0;s<obj.material_count();++s) if (const auto& maps=obj.material_at(s).textures)
                     for (const auto& image:maps->images) if (image && images.emplace(image.get(),true).second) pixels+=image->rgba.size();

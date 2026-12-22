@@ -95,6 +95,7 @@ MeshShade is licensed under [GPL-3.0-or-later](LICENSE). The Windows package inc
 | GLFW and Vulkan Volk | zlib and MIT, respectively | Windowing and Vulkan loading |
 | [Vulkan-Headers](https://github.com/KhronosGroup/Vulkan-Headers) | Per-file notices in the package | Vulkan API declarations |
 | stb, cpp-httplib, PicoSHA2 and libcurl | See the bundled notices | Image I/O, transport and hashes |
+| [xatlas](https://github.com/jpcy/xatlas) | MIT | UV unwrapping |
 | Open CASCADE, IfcOpenShell and Python dependencies | See the packaged license files and wheel metadata | CAD, building exchange and sketch solving |
 | Blender | GPL, see Blender’s license | Separate optional process |
 | [CyInstaller](https://github.com/MrMybal/CyInstaller) and [CyDoc](https://github.com/MrMybal/CyDoc) | MIT | Windows setup and offline manual |
