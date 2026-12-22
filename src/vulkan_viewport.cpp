@@ -20,6 +20,10 @@
 #include <cmath>
 #include <cstring>
 #include <fstream>
+#include <chrono>
+#include <optional>
+#include <tuple>
+#include <utility>
 #include <limits>
 #include <stdexcept>
 #include <stb_image_write.h>
@@ -30,10 +34,9 @@ namespace {
 constexpr auto api_version = VK_API_VERSION_1_1;
 constexpr auto depth_format = VK_FORMAT_D32_SFLOAT;
 constexpr std::uint32_t min_images = 2;
-constexpr int preview_sample_limit = 64;
 
 void check(VkResult result) {
-    if (result < 0) throw std::runtime_error("Vulkan error " + std::to_string(result));
+    if (result < 0) throw VulkanError(result);
 }
 
 bool has_extension(const std::vector<VkExtensionProperties>& extensions, std::string_view name) {
@@ -55,6 +58,7 @@ struct Buffer {
     VkDeviceMemory memory{};
     VkDeviceSize capacity{};
     std::byte* mapped{};
+    bool coherent = true;
 };
 
 struct Image {
@@ -63,26 +67,52 @@ struct Image {
     VkImageView view{};
 };
 
+enum class Residency { upload, device, readback };
+
 struct Range {
     std::uint32_t first, count;
     std::int32_t vertex;
 };
 
+// Meshes are immutable, so one device-local copy serves every frame in flight.
+struct GpuMesh {
+    std::shared_ptr<const Mesh> source;
+    std::size_t block{};
+    VkDeviceSize offset{}, size{};
+    std::vector<Range> ranges;
+    std::uint64_t used{};
+};
+
+struct GeometryBlock {
+    Buffer buffer;
+    VkDeviceSize size{};
+    std::map<VkDeviceSize, VkDeviceSize> free;
+};
+
 struct Frame {
     VkFramebuffer framebuffer{};
     Image depth, color;
-    Buffer geometry, instances, path_data, lights, texture_upload;
+    Buffer instances, lights, texture_upload, staging;
+    VkDeviceSize staged{};
+    std::uint64_t submission{};
     std::uint64_t raster_triangles{}, raster_draws{};
     std::uint64_t lights_revision = std::numeric_limits<std::uint64_t>::max();
     std::uint64_t material_revision = std::numeric_limits<std::uint64_t>::max();
     VkDescriptorSet path_set{};
     std::uint64_t atlas_version{};
     std::uint64_t history_version{};
-    std::uint64_t ray_revision = std::numeric_limits<std::uint64_t>::max();
-    std::uint64_t path_revision = std::numeric_limits<std::uint64_t>::max();
-    VkDeviceSize index_offset{};
-    std::vector<std::shared_ptr<const Mesh>> uploaded;
-    std::vector<std::vector<Range>> ranges;
+    std::uint64_t ray_version{};
+    std::uint64_t path_version{};
+};
+
+// Resources replaced while earlier frames may still read them.
+struct Retired {
+    std::uint64_t submission{};
+    Buffer buffer;
+    Image image;
+    VkAccelerationStructureKHR acceleration{};
+    std::size_t block{};
+    VkDeviceSize offset{}, size{};
 };
 
 struct PathHistory {
@@ -90,7 +120,7 @@ struct PathHistory {
     VkExtent2D extent{};
     glm::mat4 clip{};
     glm::vec3 eye{};
-    std::uint64_t revision{};
+    std::uint64_t revision{}, surface{};
     std::uint64_t version{};
     int samples{};
     bool hardware{};
@@ -130,7 +160,7 @@ struct VulkanViewport::Impl {
     VkDeviceSize storage_alignment = 1;
     Image atlas;
     VkSampler atlas_sampler{};
-    std::uint64_t atlas_version{};
+    std::uint64_t atlas_version{}, atlas_layout{};
     std::vector<std::shared_ptr<const TextureSet>> atlas_contents;
     std::vector<std::vector<int>> smart_slots;
     std::unordered_map<const TextureSet*, std::size_t> atlas_indices;
@@ -142,13 +172,16 @@ struct VulkanViewport::Impl {
     std::uint64_t smart_revision = std::numeric_limits<std::uint64_t>::max();
     bool ray_query{};
     bool progressive{};
+    bool mipmaps = true;
     VkDeviceSize max_storage_range{};
     PathHistory history;
     std::uint32_t instance_api = api_version;
     VkDeviceSize ray_scratch_alignment = 1;
-    std::uint64_t ray_revision = std::numeric_limits<std::uint64_t>::max();
+    std::uint64_t ray_version{}, ray_content{};
     VkAccelerationStructureKHR top_level{}, bottom_level{};
-    Buffer ray_vertices, ray_instances, ray_scratch, bottom_storage, top_storage;
+    VkDeviceSize bottom_size{}, top_size{};
+    std::size_t ray_pattern{};
+    Buffer ray_indices, ray_instances, ray_scratch, bottom_storage, top_storage;
     Image render_target;
     Buffer readback;
     bool capture_enabled{};
@@ -158,7 +191,17 @@ struct VulkanViewport::Impl {
     VkPipeline denoise_pipeline{};
     VkDescriptorPool denoise_pool{};
     PathScene path;
-    std::uint64_t path_revision = std::numeric_limits<std::uint64_t>::max();
+    Buffer path_nodes, path_triangles;
+    std::array<std::uint64_t, 2> path_key{std::numeric_limits<std::uint64_t>::max(), 0};
+    // The version follows the buffers and their bindings, the content their data.
+    std::uint64_t path_version{}, path_content{};
+    std::vector<GeometryBlock> geometry;
+    std::unordered_map<const Mesh*, GpuMesh> meshes;
+    std::vector<const GpuMesh*> drawn;
+    std::shared_ptr<const Mesh> ground_mesh;
+    std::uint64_t geometry_tick{};
+    std::vector<Retired> retired;
+    std::uint64_t submissions{}, completed{};
     ImGui_ImplVulkanH_Window swap;
     std::vector<Frame> frames;
     std::vector<VkFence> acquire_fences;
@@ -180,8 +223,15 @@ struct VulkanViewport::Impl {
             release(render_target);
             release(readback);
             release(history.buffer);
-            if (render_pool) vkDestroyCommandPool(device, render_pool, nullptr);
+            release(path_nodes);
+            release(path_triangles);
+            for (auto& block : geometry) release(block.buffer);
             clear_acceleration();
+            completed = std::numeric_limits<std::uint64_t>::max();
+            meshes.clear();
+            std::erase_if(retired, [](const Retired& entry) { return entry.size != 0; });
+            collect_retired();
+            if (render_pool) vkDestroyCommandPool(device, render_pool, nullptr);
             release(atlas);
             if (atlas_sampler) vkDestroySampler(device, atlas_sampler, nullptr);
             if (path_pool) vkDestroyDescriptorPool(device, path_pool, nullptr);
@@ -204,11 +254,10 @@ struct VulkanViewport::Impl {
 
     void clear_frames() {
         for (auto& frame : frames) {
-            release(frame.geometry);
             release(frame.instances);
-            release(frame.path_data);
             release(frame.lights);
             release(frame.texture_upload);
+            release(frame.staging);
             if (frame.framebuffer) vkDestroyFramebuffer(device, frame.framebuffer, nullptr);
             release(frame.depth);
             release(frame.color);
@@ -228,6 +277,38 @@ struct VulkanViewport::Impl {
         if (image.handle) vkDestroyImage(device, image.handle, nullptr);
         if (image.memory) vkFreeMemory(device, image.memory, nullptr);
         image = {};
+    }
+
+    void retire(Buffer& buffer) {
+        if (!buffer.handle) return;
+        Retired entry{.submission = submissions + 1};
+        entry.buffer = std::exchange(buffer, {});
+        retired.push_back(entry);
+    }
+
+    void retire(Image& image) {
+        if (!image.handle) return;
+        Retired entry{.submission = submissions + 1};
+        entry.image = std::exchange(image, {});
+        retired.push_back(entry);
+    }
+
+    void retire(VkAccelerationStructureKHR& acceleration) {
+        if (!acceleration) return;
+        Retired entry{.submission = submissions + 1};
+        entry.acceleration = std::exchange(acceleration, VK_NULL_HANDLE);
+        retired.push_back(entry);
+    }
+
+    void collect_retired() {
+        std::erase_if(retired, [&](Retired& entry) {
+            if (entry.submission > completed) return false;
+            if (entry.acceleration) vkDestroyAccelerationStructureKHR(device, entry.acceleration, nullptr);
+            release(entry.buffer);
+            release(entry.image);
+            if (entry.size) free_geometry(entry.block, entry.offset, entry.size);
+            return true;
+        });
     }
 
     void create_image(Image& image, VkExtent2D size, VkFormat format, VkImageUsageFlags usage,
@@ -270,10 +351,16 @@ struct VulkanViewport::Impl {
         check(vkCreateImageView(device, &view, nullptr, &image.view));
     }
 
-    std::uint32_t memory_type(std::uint32_t types, VkMemoryPropertyFlags flags) const {
+    std::optional<std::uint32_t> find_memory(std::uint32_t types, VkMemoryPropertyFlags flags) const {
         for (std::uint32_t i = 0; i < memory.memoryTypeCount; ++i)
             if ((types & (1u << i)) && (memory.memoryTypes[i].propertyFlags & flags) == flags) return i;
-        throw std::runtime_error("No compatible Vulkan memory type");
+        return {};
+    }
+
+    std::uint32_t memory_type(std::uint32_t types, VkMemoryPropertyFlags flags) const {
+        const auto found = find_memory(types, flags);
+        if (!found) throw std::runtime_error("No compatible Vulkan memory type");
+        return *found;
     }
 
     void create_instance() {
@@ -399,6 +486,15 @@ struct VulkanViewport::Impl {
         address.pNext = &acceleration;
         address.bufferDeviceAddress = VK_TRUE;
         if (ray_query) info.pNext = &address;
+        // Slang derives SV_VertexID from the draw parameters.
+        VkPhysicalDeviceShaderDrawParametersFeatures parameters{};
+        parameters.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_DRAW_PARAMETERS_FEATURES;
+        VkPhysicalDeviceFeatures2 supported{};
+        supported.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+        supported.pNext = &parameters;
+        vkGetPhysicalDeviceFeatures2(physical, &supported);
+        parameters.pNext = const_cast<void*>(info.pNext);
+        info.pNext = &parameters;
         check(vkCreateDevice(physical, &info, nullptr, &device));
         volkLoadDevice(device);
         vkGetDeviceQueue(device, family, 0, &queue);
@@ -456,7 +552,8 @@ struct VulkanViewport::Impl {
         dependency.srcStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT |
                                   VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT;
         dependency.dstStageMask = dependency.srcStageMask;
-        dependency.dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT |
+        dependency.srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+        dependency.dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT |
                                    VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
         VkRenderPassCreateInfo info{};
         info.sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO;
@@ -585,7 +682,8 @@ struct VulkanViewport::Impl {
         depth.sType = VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO;
         depth.depthTestEnable = !use_path;
         depth.depthWriteEnable = !use_path && !decals;
-        depth.depthCompareOp = VK_COMPARE_OP_LESS;
+        // Reversed depth keeps float precision over large scenes.
+        depth.depthCompareOp = VK_COMPARE_OP_GREATER;
         VkPipelineColorBlendAttachmentState attachment{};
         if (decals) {
             attachment.blendEnable = true;
@@ -625,6 +723,8 @@ struct VulkanViewport::Impl {
     void resize(int width, int height) {
         check(vkDeviceWaitIdle(device));
         history.samples = 0;
+        completed = submissions;
+        collect_retired();
         clear_frames();
         if (path_pool) {
             vkDestroyDescriptorPool(device, path_pool, nullptr);
@@ -740,120 +840,97 @@ struct VulkanViewport::Impl {
         setup_backend();
     }
 
-    void reserve(Buffer& buffer, VkDeviceSize size, VkBufferUsageFlags usage, bool host = true) {
-        if (size <= buffer.capacity) return;
-        release(buffer);
+    // A larger buffer replaces the old one, which frames in flight may still read.
+    bool reserve(Buffer& buffer, VkDeviceSize size, VkBufferUsageFlags usage,
+                 Residency residency = Residency::upload, bool exact = false) {
+        if (size <= buffer.capacity) return false;
+        retire(buffer);
         VkBufferCreateInfo info{};
         info.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
-        info.size = size + std::min<VkDeviceSize>(size / 2, 4 * 1024 * 1024);
+        info.size = exact ? size : size + std::min<VkDeviceSize>(size / 2, 4 * 1024 * 1024);
         info.usage = usage;
-        check(vkCreateBuffer(device, &info, nullptr, &buffer.handle));
-        VkMemoryRequirements requirements;
-        vkGetBufferMemoryRequirements(device, buffer.handle, &requirements);
-        VkMemoryAllocateInfo allocate{};
-        allocate.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
-        allocate.allocationSize = requirements.size;
-        allocate.memoryTypeIndex = memory_type(requirements.memoryTypeBits,
-            host ? VK_MEMORY_PROPERTY_HOST_COHERENT_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT :
-                   VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
-        VkMemoryAllocateFlagsInfo flags{};
-        flags.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO;
-        flags.flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT;
-        if (usage & VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT) allocate.pNext = &flags;
-        check(vkAllocateMemory(device, &allocate, nullptr, &buffer.memory));
-        check(vkBindBufferMemory(device, buffer.handle, buffer.memory, 0));
-        if (host) {
-            void* mapped{};
-            check(vkMapMemory(device, buffer.memory, 0, VK_WHOLE_SIZE, 0, &mapped));
-            buffer.mapped = static_cast<std::byte*>(mapped);
+        Buffer next;
+        try {
+            check(vkCreateBuffer(device, &info, nullptr, &next.handle));
+            VkMemoryRequirements requirements;
+            vkGetBufferMemoryRequirements(device, next.handle, &requirements);
+            VkMemoryAllocateInfo allocate{};
+            allocate.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+            allocate.allocationSize = requirements.size;
+            constexpr VkMemoryPropertyFlags visible = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT;
+            if (residency == Residency::device)
+                allocate.memoryTypeIndex = memory_type(requirements.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+            else {
+                // Reading uncached memory from the CPU is tens of times slower than a copy.
+                std::optional<std::uint32_t> type;
+                if (residency == Residency::readback) {
+                    type = find_memory(requirements.memoryTypeBits, visible | VK_MEMORY_PROPERTY_HOST_CACHED_BIT |
+                                                                    VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+                    if (!type) type = find_memory(requirements.memoryTypeBits, visible | VK_MEMORY_PROPERTY_HOST_CACHED_BIT);
+                }
+                allocate.memoryTypeIndex = type ? *type :
+                    memory_type(requirements.memoryTypeBits, visible | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+                next.coherent = memory.memoryTypes[allocate.memoryTypeIndex].propertyFlags &
+                                VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+            }
+            VkMemoryAllocateFlagsInfo flags{};
+            flags.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO;
+            flags.flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT;
+            if (usage & VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT) allocate.pNext = &flags;
+            check(vkAllocateMemory(device, &allocate, nullptr, &next.memory));
+            check(vkBindBufferMemory(device, next.handle, next.memory, 0));
+            if (residency != Residency::device) {
+                void* mapped{};
+                check(vkMapMemory(device, next.memory, 0, VK_WHOLE_SIZE, 0, &mapped));
+                next.mapped = static_cast<std::byte*>(mapped);
+            }
+        } catch (...) {
+            release(next);
+            throw;
         }
-        buffer.capacity = info.size;
+        next.capacity = info.size;
+        buffer = next;
+        return true;
     }
 
+    // Copy through cached memory before any byte-by-byte use.
+    std::vector<std::byte> read_back(std::size_t size) const {
+        if (!readback.coherent) {
+            const VkMappedMemoryRange range{VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE, nullptr, readback.memory, 0, VK_WHOLE_SIZE};
+            check(vkInvalidateMappedMemoryRanges(device, 1, &range));
+        }
+        std::vector<std::byte> pixels(size);
+        std::memcpy(pixels.data(), readback.mapped, size);
+        return pixels;
+    }
+
+    // Copies collected for one frame, then recorded together.
+    struct StagedCopy {
+        VkBuffer target;
+        VkBufferCopy region;
+    };
+
+    void begin_staging(Frame& frame, VkDeviceSize bytes) {
+        if (frame.staged + bytes > frame.staging.capacity) {
+            retire(frame.staging);
+            frame.staged = 0;
+        }
+        reserve(frame.staging, bytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
+    }
+
+    std::byte* stage(Frame& frame, std::vector<StagedCopy>& copies, VkBuffer target, VkDeviceSize offset, VkDeviceSize size) {
+        copies.push_back({target, {frame.staged, offset, size}});
+        auto* at = frame.staging.mapped + frame.staged;
+        frame.staged += (size + 15) / 16 * 16;
+        return at;
+    }
+
+    void record_copies(VkCommandBuffer command, Frame& frame, const std::vector<StagedCopy>& copies) const {
+        for (const auto& copy : copies) vkCmdCopyBuffer(command, frame.staging.handle, copy.target, 1, &copy.region);
+    }
+
+#include "vulkan_geometry.inl"
 #include "vulkan_ray_query.inl"
-
-    void upload(Frame& frame, const Scene& scene,glm::vec3 eye) {
-        // Only raster rendering substitutes hidden distance levels. Never change the editable scene.
-        std::vector<std::shared_ptr<const Mesh>> visible;
-        std::map<const Mesh*,std::size_t> shared;
-        std::size_t vertices=ground.size(),indices=ground_indices.size();
-        for (const auto& obj:scene.objects) {
-            if (!obj.visible) {visible.push_back(nullptr);continue;}
-            const bool local=render_mesh(obj)==effective_mesh(obj);
-            auto mesh=local?local_mesh(obj):render_mesh(obj);
-            if (local && !obj.decal && !obj.rig && !obj.lod_of) {
-                const auto distance=glm::distance(obj.position,eye);
-                float best=0;
-                for (const auto& level:scene.objects) {
-                    if (!level.lod_of || level.visible || level.lod_distance>distance || level.lod_distance<=best ||
-                        (level.lod_of!=obj.id && level.lod_of!=obj.instance_of) || level.material_count()>obj.material_count()) continue;
-                    mesh=modified_mesh(level);
-                    best=level.lod_distance;
-                }
-            }
-            visible.push_back(mesh);
-            if (shared.emplace(mesh.get(),0).second) {
-                vertices+=mesh->vertices.size();
-                indices+=mesh->indices.size();
-            }
-        }
-        if (frame.geometry.handle && frame.uploaded==visible) return;
-        if (vertices>INT32_MAX || indices>UINT32_MAX) throw std::runtime_error("Raster index capacity exceeded");
-        shared.clear();
-        const auto bytes = vertices * sizeof(Vertex) + indices * sizeof(std::uint32_t);
-        reserve(frame.geometry, bytes, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT);
-        frame.index_offset = vertices * sizeof(Vertex);
-        auto* vertex_data = frame.geometry.mapped;
-        auto* index_data = frame.geometry.mapped + frame.index_offset;
-        std::memcpy(vertex_data, ground.data(), sizeof(ground));
-        std::memcpy(index_data, ground_indices.data(), sizeof(ground_indices));
-        vertices = ground.size();
-        indices = ground_indices.size();
-        frame.uploaded=std::move(visible);
-        frame.ranges.clear();
-        frame.ranges.reserve(frame.uploaded.size());
-        for (const auto& ptr:frame.uploaded) {
-            if (!ptr || ptr->indices.empty()) {frame.ranges.emplace_back();continue;}
-            const auto [it,first_mesh]=shared.emplace(ptr.get(),frame.ranges.size());
-            if (!first_mesh) {
-                frame.ranges.push_back(frame.ranges[it->second]);
-                continue;
-            }
-            const auto& mesh=*ptr;
-            std::memcpy(vertex_data + vertices * sizeof(Vertex), mesh.vertices.data(),
-                        mesh.vertices.size() * sizeof(Vertex));
-            // Group polygon indices by material without changing the editable mesh or vertex order.
-            auto& ranges = frame.ranges.emplace_back();
-            if (mesh.face_materials.empty()) {
-                std::memcpy(index_data + indices * sizeof(std::uint32_t), mesh.indices.data(),
-                            mesh.indices.size() * sizeof(std::uint32_t));
-                ranges.push_back({static_cast<std::uint32_t>(indices),
-                    static_cast<std::uint32_t>(mesh.indices.size()), static_cast<std::int32_t>(vertices)});
-            } else {
-                ranges.resize(*std::ranges::max_element(mesh.face_materials) + 1);
-                for (std::size_t f = 0; f < mesh.face_count(); ++f)
-                    ranges[mesh.slot(f)].count += static_cast<std::uint32_t>(mesh.face_width(f));
-                auto first = static_cast<std::uint32_t>(indices);
-                for (auto& range : ranges) {
-                    range.first = first;
-                    range.vertex = static_cast<std::int32_t>(vertices);
-                    first += range.count;
-                    range.count = 0;
-                }
-                std::size_t source = 0;
-                for (std::size_t f = 0; f < mesh.face_count(); ++f) {
-                    auto& range = ranges[mesh.slot(f)];
-                    const auto width = mesh.face_width(f);
-                    std::memcpy(index_data + (range.first + range.count) * sizeof(std::uint32_t),
-                                mesh.indices.data() + source, width * sizeof(std::uint32_t));
-                    range.count += static_cast<std::uint32_t>(width);
-                    source += width;
-                }
-            }
-            vertices += mesh.vertices.size();
-            indices += mesh.indices.size();
-        }
-    }
 
     void prepare_atlas(const Scene& scene, VkCommandBuffer command, Frame& frame) {
         std::vector<std::shared_ptr<const TextureSet>> textures;
@@ -874,7 +951,9 @@ struct VulkanViewport::Impl {
             // Pack distinct images by height, retaining each map's own size and UV repeat boundary.
             struct Region {
                 const TextureImage* image;
-                std::uint32_t x{}, y{}, page{};
+                std::uint32_t levels = 1, x{}, y{}, page{};
+                // Smaller levels are stacked in a column to the right of the full image.
+                std::uint32_t width() const { return image->width + (levels > 1 ? image->width / 2 : 0); }
             };
             std::vector<Region> regions;
             std::unordered_map<const TextureImage*, std::size_t> lookup;
@@ -887,12 +966,15 @@ struct VulkanViewport::Impl {
             });
             std::uint32_t width = 1, height = 1;
             std::size_t area = 0;
-            for (const auto& region : regions) {
-                width = std::max(width, region.image->width);
-                if (width > max_texture_side || region.image->height > max_texture_side)
+            for (auto& region : regions) {
+                // Halve until the short side is one texel. Images too wide for the column keep one level.
+                if (mipmaps && region.image->width + region.image->width / 2 <= max_texture_side)
+                    region.levels = std::bit_width(std::min(region.image->width, region.image->height));
+                if (region.image->width > max_texture_side || region.image->height > max_texture_side)
                     throw std::length_error("Texture exceeds Vulkan maxImageDimension2D (" +
                                             std::to_string(max_texture_side) + ")");
-                area += region.image->rgba.size() / 4;
+                width = std::max(width, region.width());
+                area += std::size_t(region.width()) * region.image->height;
             }
             // Widen short shelves for many small source maps before starting another page.
             while (width < max_texture_side && area > std::size_t(width) * max_texture_side)
@@ -902,7 +984,7 @@ struct VulkanViewport::Impl {
                 auto& region = regions[i];
                 const auto& image = *region.image;
                 lookup[&image] = i;
-                if (x + image.width > width) { x = 0; y += row; row = 0; }
+                if (x + region.width() > width) { x = 0; y += row; row = 0; }
                 if (y + image.height > max_texture_side) {
                     x = y = row = 0;
                     if (++page >= max_texture_layers)
@@ -911,18 +993,17 @@ struct VulkanViewport::Impl {
                 region.x = x;
                 region.y = y;
                 region.page = page;
-                x += image.width;
+                x += region.width();
                 row = std::max(row, image.height);
                 height = std::max(height, y + row);
             }
             const bool recreate = !atlas.handle || width != atlas_extent.width || height != atlas_extent.height ||
                                   page + 1 != atlas_extent.depth;
             if (recreate) {
-                check(vkDeviceWaitIdle(device));
-                release(atlas);
+                retire(atlas);
                 atlas_extent = {width, height, page + 1};
                 create_image(atlas, {width, height}, VK_FORMAT_R8G8B8A8_UNORM,
-                    VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, page + 1, VK_IMAGE_VIEW_TYPE_2D_ARRAY);
+                    VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, page + 1, VK_IMAGE_VIEW_TYPE_2D_ARRAY);
                 ++atlas_version;
             }
             std::vector<glm::vec4> metadata;
@@ -931,7 +1012,7 @@ struct VulkanViewport::Impl {
                 const auto index = lookup.at(image.get());
                 const auto& region = regions[index];
                 const glm::vec4 rect(region.x, region.y, image->width, image->height);
-                const glm::vec4 info(region.page, 1.f / float(width), 1.f / float(height), 0);
+                const glm::vec4 info(region.page, 1.f / float(width), 1.f / float(height), region.levels);
                 const auto pos = metadata.size();
                 if (!recreate && pos + 1 < atlas_regions.size() && atlas_regions[pos] == rect &&
                     atlas_regions[pos + 1] == info && image == atlas_contents[pos / (2 * TextureSet::layers)]
@@ -970,9 +1051,40 @@ struct VulkanViewport::Impl {
                                      VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &barrier);
                 vkCmdCopyBufferToImage(command, frame.texture_upload.handle, atlas.handle,
                                        VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, static_cast<std::uint32_t>(copies.size()), copies.data());
+                auto layout_now = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+                for (std::uint32_t level = 1;; ++level) {
+                    std::vector<VkImageBlit> blits;
+                    for (std::size_t i = 0; i < regions.size(); ++i) {
+                        const auto& r = regions[i];
+                        if (resident[i] || level >= r.levels) continue;
+                        const auto w = static_cast<int>(r.image->width), h = static_cast<int>(r.image->height);
+                        const auto rect = [&](std::uint32_t at, VkOffset3D (&box)[2]) {
+                            int left = static_cast<int>(r.x), top = static_cast<int>(r.y);
+                            if (at) left += w;
+                            for (std::uint32_t k = 1; k < at; ++k) top += h >> k;
+                            box[0] = {left, top, 0};
+                            box[1] = {left + (w >> at), top + (h >> at), 1};
+                        };
+                        VkImageBlit blit{};
+                        blit.srcSubresource = blit.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, r.page, 1};
+                        rect(level - 1, blit.srcOffsets);
+                        rect(level, blit.dstOffsets);
+                        blits.push_back(blit);
+                    }
+                    if (blits.empty()) break;
+                    // Both sides of the copy are in one image, so each level waits for the previous one.
+                    barrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+                    barrier.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+                    barrier.oldLayout = layout_now;
+                    barrier.newLayout = layout_now = VK_IMAGE_LAYOUT_GENERAL;
+                    vkCmdPipelineBarrier(command, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                         0, 0, nullptr, 0, nullptr, 1, &barrier);
+                    vkCmdBlitImage(command, atlas.handle, VK_IMAGE_LAYOUT_GENERAL, atlas.handle, VK_IMAGE_LAYOUT_GENERAL,
+                                   static_cast<std::uint32_t>(blits.size()), blits.data(), VK_FILTER_LINEAR);
+                }
                 barrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
                 barrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
-                barrier.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+                barrier.oldLayout = layout_now;
                 barrier.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
                 vkCmdPipelineBarrier(command, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
                                      0, 0, nullptr, 0, nullptr, 1, &barrier);
@@ -980,6 +1092,7 @@ struct VulkanViewport::Impl {
             if (metadata != atlas_regions)
                 for (auto& f : frames) f.lights_revision = std::numeric_limits<std::uint64_t>::max();
             atlas_regions = std::move(metadata);
+            ++atlas_layout;
             atlas_contents = std::move(textures);
         }
         // Aliases can change even when no new atlas upload is needed.
@@ -1014,31 +1127,65 @@ struct VulkanViewport::Impl {
         return hardware ? std::min<std::uint64_t>(capacity, max_primitives) : capacity;
     }
 
-    void upload_path(Frame& frame, const Scene& scene, bool hardware) {
+    void upload_path(VkCommandBuffer command, Frame& frame, const Scene& scene, bool hardware) {
         const auto revision = scene.display_revision ? scene.display_revision : scene.content_revision;
-        if (path_revision != revision) {
+        const std::array<std::uint64_t, 2> key{revision, atlas_layout};
+        if (path_key != key) {
             const auto count = count_triangles(scene);
             if (count > path_capacity(hardware))
                 throw std::length_error("Scene has " + std::to_string(count) +
                     " triangles. This Vulkan device supports " + std::to_string(path_capacity(hardware)) +
                     " in the path buffer. Hide objects or use raster rendering.");
-            path = {};
-            path = build_path_scene(scene, atlas_indices, smart_slots, hardware);
-            path_revision = revision;
+            const auto old_nodes = path.nodes.size(), old_triangles = path.triangles.size();
+            auto changes = update_path_scene(path, scene, atlas_indices, smart_slots, hardware);
+            path_key = key;
+            const auto nodes_size = std::max<std::size_t>(1, path.nodes.size()) * sizeof(PathNode);
+            const auto triangle_size = std::max<std::size_t>(1, path.triangles.size()) * sizeof(PathTriangle);
+            bool rebind = !path_version || old_nodes != path.nodes.size() || old_triangles != path.triangles.size();
+            rebind |= reserve(path_nodes, nodes_size, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
+                                                      VK_BUFFER_USAGE_TRANSFER_DST_BIT, Residency::device);
+            VkBufferUsageFlags usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+            if (hardware) usage |= VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR |
+                                   VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
+            if (reserve(path_triangles, triangle_size, usage, Residency::device)) {
+                rebind = true;
+                changes.triangles.clear();
+                if (!path.triangles.empty()) changes.triangles.push_back({0, path.triangles.size()});
+                changes.geometry = true;
+            }
+            if (rebind) ++path_version;
+            if (changes.geometry) ++path_content;
+            VkDeviceSize bytes = path.nodes.size() * sizeof(PathNode);
+            for (const auto& [first, size] : changes.triangles) bytes += size * sizeof(PathTriangle);
+            if (bytes) {
+                begin_staging(frame, bytes);
+                std::vector<StagedCopy> copies;
+                if (!path.nodes.empty()) {
+                    const auto size = path.nodes.size() * sizeof(PathNode);
+                    std::memcpy(stage(frame, copies, path_nodes.handle, 0, size), path.nodes.data(), size);
+                }
+                for (const auto& [first, size] : changes.triangles)
+                    std::memcpy(stage(frame, copies, path_triangles.handle, first * sizeof(PathTriangle),
+                                      size * sizeof(PathTriangle)), path.triangles.data() + first, size * sizeof(PathTriangle));
+                // Frames in flight share these buffers. Wait for their reads, then expose the new data.
+                VkPipelineStageFlags readers = VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
+                VkAccessFlags reads = VK_ACCESS_SHADER_READ_BIT;
+                if (hardware) {
+                    readers |= VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR;
+                    reads |= VK_ACCESS_ACCELERATION_STRUCTURE_READ_BIT_KHR;
+                }
+                VkMemoryBarrier barrier{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr, 0, VK_ACCESS_TRANSFER_WRITE_BIT};
+                vkCmdPipelineBarrier(command, readers, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &barrier, 0, nullptr, 0, nullptr);
+                record_copies(command, frame, copies);
+                barrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+                barrier.dstAccessMask = reads;
+                vkCmdPipelineBarrier(command, VK_PIPELINE_STAGE_TRANSFER_BIT, readers, 0, 1, &barrier, 0, nullptr, 0, nullptr);
+            }
         }
-        if (frame.path_revision == path_revision) return;
-
-        const auto nodes_size = std::max<std::size_t>(1, path.nodes.size()) * sizeof(PathNode);
-        const auto triangle_size = std::max<std::size_t>(1, path.triangles.size()) * sizeof(PathTriangle);
-        const auto triangle_offset = (nodes_size + storage_alignment - 1) / storage_alignment * storage_alignment;
-        reserve(frame.path_data, triangle_offset + triangle_size, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
-        if (!path.nodes.empty()) {
-            std::memcpy(frame.path_data.mapped, path.nodes.data(), nodes_size);
-        }
-        if (!path.triangles.empty())
-            std::memcpy(frame.path_data.mapped + triangle_offset, path.triangles.data(), triangle_size);
-        const std::array buffers{VkDescriptorBufferInfo{frame.path_data.handle, 0, nodes_size},
-                                  VkDescriptorBufferInfo{frame.path_data.handle, triangle_offset, triangle_size}};
+        if (frame.path_version == path_version) return;
+        const std::array buffers{
+            VkDescriptorBufferInfo{path_nodes.handle, 0, std::max<std::size_t>(1, path.nodes.size()) * sizeof(PathNode)},
+            VkDescriptorBufferInfo{path_triangles.handle, 0, std::max<std::size_t>(1, path.triangles.size()) * sizeof(PathTriangle)}};
         std::array<VkWriteDescriptorSet, 2> writes{};
         for (std::uint32_t slot = 0; slot < writes.size(); ++slot) {
             auto& write = writes[slot];
@@ -1050,7 +1197,7 @@ struct VulkanViewport::Impl {
             write.pBufferInfo = &buffers[slot];
         }
         vkUpdateDescriptorSets(device, static_cast<std::uint32_t>(writes.size()), writes.data(), 0, nullptr);
-        frame.path_revision = path_revision;
+        frame.path_version = path_version;
     }
 
     void prepare_smart_layers(const Scene& scene) {
@@ -1062,7 +1209,7 @@ struct VulkanViewport::Impl {
         for (std::size_t i = 0; i < scene.objects.size(); ++i) {
             const auto& object = scene.objects[i];
             smart_slots[i].assign(object.material_count(), -1);
-            if (!object.visible || object.mesh->vertices.empty()) continue;
+            if (!object.visible || object.mesh->vertices.empty() || render_mesh(object)->vertices.empty()) continue;
             for (std::size_t slot = 0; slot < object.material_count(); ++slot) {
                 const auto& mat = object.material_at(slot);
                 const bool pom = mat.parallax.depth > 0 && mat.unpainted_textures && mat.texture_files &&
@@ -1177,15 +1324,14 @@ struct VulkanViewport::Impl {
     }
 
     bool prepare_history(VkCommandBuffer command, Frame& frame, VkExtent2D extent, const ViewCamera& camera,
-                         std::uint64_t revision, bool hardware) {
+                         std::uint64_t revision, std::uint64_t display, bool hardware) {
         const VkDeviceSize bytes = static_cast<VkDeviceSize>(extent.width) * extent.height * sizeof(glm::vec4);
         if (!progressive || !bytes || bytes > max_storage_range) {
             history.samples = 0;
             return false;
         }
         if (bytes > history.buffer.capacity) {
-            if (history.buffer.handle) check(vkDeviceWaitIdle(device));
-            reserve(history.buffer, bytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, false);
+            reserve(history.buffer, bytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, Residency::device);
             ++history.version;
             history.samples = 0;
         } else {
@@ -1204,24 +1350,27 @@ struct VulkanViewport::Impl {
         }
         if (history.extent.width != extent.width || history.extent.height != extent.height ||
             history.clip != camera.clip || history.eye != camera.eye ||
-            history.revision != revision || history.hardware != hardware)
+            history.revision != revision || history.surface != display || history.hardware != hardware)
             history.samples = 0;
         history.extent = extent;
         history.clip = camera.clip;
         history.eye = camera.eye;
         history.revision = revision;
+        history.surface = display;
         history.hardware = hardware;
         return true;
     }
 
+    bool hide_grid = false;
+
     void draw_scene(VkCommandBuffer cmd, Frame& frame, const Scene& scene, const VkRect2D& scissor,
                     const ViewCamera& camera, bool use_path, bool hardware, int samples = 3,
-                    bool accumulate = false) {
+                    bool accumulate = false, const VkRect2D* tile = nullptr) {
         if (!scissor.extent.width || !scissor.extent.height) return;
         const VkViewport viewport{static_cast<float>(scissor.offset.x), static_cast<float>(scissor.offset.y),
             static_cast<float>(scissor.extent.width), static_cast<float>(scissor.extent.height), 0, 1};
         vkCmdSetViewport(cmd, 0, 1, &viewport);
-        vkCmdSetScissor(cmd, 0, 1, &scissor);
+        vkCmdSetScissor(cmd, 0, 1, tile ? tile : &scissor);
         if (use_path) {
             const PushConstants push{glm::inverse(camera.clip), {camera.eye, std::bit_cast<float>(static_cast<std::uint32_t>(path.nodes.size()))},
                                      {viewport.width, viewport.height, viewport.x, viewport.y}, {},
@@ -1242,17 +1391,20 @@ struct VulkanViewport::Impl {
             glm::vec4 x{1,0,0,1},y{0,1,0,1},z{0,0,1,1};
         };
         struct Batch {
+            const GpuMesh* mesh;
             Range range;
             PushConstants constants;
             std::vector<Instance> transforms;
         };
         std::vector<Batch> batches;
-        std::map<std::pair<std::uint32_t,std::array<std::uint32_t,32>>,std::size_t> identical;
+        std::map<std::tuple<const GpuMesh*,std::uint32_t,std::array<std::uint32_t,32>>,std::size_t> identical;
         frame.raster_triangles=frame.raster_draws=0;
         PushConstants push{camera.clip, {0, 0, 0, 2}, {}, {camera.eye, 0}, {-1, -1, 0, 0}};
-        batches.push_back({{0,6,0},push,{Instance{}}});
+        batches.push_back({drawn[0],drawn[0]->ranges[0],push,{Instance{}}});
         const auto append=[&](std::size_t i) {
             const auto& object=scene.objects[i];
+            const auto* mesh=drawn[i+1];
+            if (!mesh) return;
             Instance transform;
             if (render_mesh(object)==effective_mesh(object)) {
                 const auto rotation=object_orientation(object.rotation);
@@ -1262,8 +1414,8 @@ struct VulkanViewport::Impl {
             }
             push.extra.z=object.decal?1.f+object.decal->opacity:0.f;
             push.offset_and_mode.w=object.show_skin_weights?3.f:object.id==scene.selected?1.f:0.f;
-            for (std::size_t slot=0;slot<frame.ranges[i].size();++slot) {
-                const auto& range=frame.ranges[i][slot];
+            for (std::size_t slot=0;slot<mesh->ranges.size();++slot) {
+                const auto& range=mesh->ranges[slot];
                 if (!range.count) continue;
                 const auto& mat=object.material_at(slot);
                 push.color_and_roughness={mat.render_color(),mat.render_roughness()};
@@ -1272,10 +1424,10 @@ struct VulkanViewport::Impl {
                 push.extra.y=static_cast<float>(smart_slots[i][slot]);
                 auto index=batches.size();
                 if (!object.decal) {
-                    const auto key=std::make_pair(range.first,std::bit_cast<std::array<std::uint32_t,32>>(push));
+                    const auto key=std::make_tuple(mesh,range.first,std::bit_cast<std::array<std::uint32_t,32>>(push));
                     index=identical.try_emplace(key,index).first->second;
                 }
-                if (index==batches.size()) batches.push_back({range,push,{}});
+                if (index==batches.size()) batches.push_back({mesh,range,push,{}});
                 for (std::uint32_t copy=0;copy<object.array_count;++copy) {
                     transform.offset={object.position+object.array_step*float(copy),0};
                     batches[index].transforms.push_back(transform);
@@ -1297,19 +1449,23 @@ struct VulkanViewport::Impl {
         for (const auto& batch:batches) count+=batch.transforms.size();
         if (count>UINT32_MAX) throw std::runtime_error("Too many raster instances");
         reserve(frame.instances,count*sizeof(Instance),VK_BUFFER_USAGE_VERTEX_BUFFER_BIT);
-        const VkDeviceSize starts[]{0,0};
-        const VkBuffer bindings[]{frame.geometry.handle,frame.instances.handle};
-        vkCmdBindVertexBuffers(cmd,0,2,bindings,starts);
-        vkCmdBindIndexBuffer(cmd,frame.geometry.handle,frame.index_offset,VK_INDEX_TYPE_UINT32);
+        const VkDeviceSize start=0;
+        vkCmdBindVertexBuffers(cmd,1,1,&frame.instances.handle,&start);
+        VkBuffer bound{};
         std::uint32_t first=0;
         for (std::size_t i=0;i<batches.size();++i) {
             // Batch zero is the editor grid. From below it would depth-occlude
             // the entire underside, including in isolated inspection captures.
-            if (i==0 && camera.eye.z<ground[0].position.z) continue;
+            if (i==0 && (hide_grid || camera.eye.z<ground[0].position.z)) continue;
             if (i==first_overlay) vkCmdBindPipeline(cmd,VK_PIPELINE_BIND_POINT_GRAPHICS,decal_pipeline);
             const auto& batch=batches[i];
             const auto& range=batch.range;
             const auto size=static_cast<std::uint32_t>(batch.transforms.size());
+            if (const auto buffer=geometry[batch.mesh->block].buffer.handle; buffer!=bound) {
+                bound=buffer;
+                vkCmdBindVertexBuffers(cmd,0,1,&bound,&start);
+                vkCmdBindIndexBuffer(cmd,bound,0,VK_INDEX_TYPE_UINT32);
+            }
             std::memcpy(frame.instances.mapped+first*sizeof(Instance),batch.transforms.data(),size*sizeof(Instance));
             vkCmdPushConstants(cmd,layout,VK_SHADER_STAGE_VERTEX_BIT|VK_SHADER_STAGE_FRAGMENT_BIT,0,sizeof(push),&batch.constants);
             vkCmdDrawIndexed(cmd,range.count,size,range.first,range.vertex,first);
@@ -1323,7 +1479,8 @@ struct VulkanViewport::Impl {
 
     void record_capture(VkCommandBuffer command, VkImage image) {
         const VkExtent2D size{static_cast<std::uint32_t>(swap.Width), static_cast<std::uint32_t>(swap.Height)};
-        reserve(readback, static_cast<VkDeviceSize>(size.width) * size.height * 4, VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+        reserve(readback, static_cast<VkDeviceSize>(size.width) * size.height * 4, VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                Residency::readback);
         VkImageMemoryBarrier barrier{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, nullptr,
             VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT,
             VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_QUEUE_FAMILY_IGNORED,
@@ -1347,7 +1504,7 @@ struct VulkanViewport::Impl {
 
     void write_capture(const std::filesystem::path& output) const {
         const auto size = static_cast<std::size_t>(swap.Width) * swap.Height * 4;
-        std::vector<std::byte> pixels(readback.mapped, readback.mapped + size);
+        auto pixels = read_back(size);
         if (swap.SurfaceFormat.format == VK_FORMAT_B8G8R8A8_UNORM ||
             swap.SurfaceFormat.format == VK_FORMAT_B8G8R8A8_SRGB)
             for (std::size_t i = 0; i < size; i += 4) std::swap(pixels[i], pixels[i + 2]);
@@ -1357,6 +1514,29 @@ struct VulkanViewport::Impl {
         std::ofstream file(output, std::ios::binary | std::ios::trunc);
         if (!stbi_write_png_to_func(write, &file, swap.Width, swap.Height, 4, pixels.data(), swap.Width * 4) || !file)
             throw std::runtime_error("Could not save the editor capture");
+    }
+
+    // Recording stopped midway: uploads noted as resident never reached the GPU, and the acquired image is lost.
+    void abandon_frame() {
+        rebuild = true;
+        if (vkDeviceWaitIdle(device) != VK_SUCCESS) return;
+        completed = submissions;
+        meshes.clear();
+        drawn.clear();
+        std::erase_if(retired, [&](Retired& entry) { return entry.size != 0; });
+        for (auto& block : geometry) release(block.buffer);
+        geometry.clear();
+        release(atlas);
+        atlas_contents.clear();
+        atlas_regions.clear();
+        smart_revision = std::numeric_limits<std::uint64_t>::max();
+        path = {};
+        path_key = {std::numeric_limits<std::uint64_t>::max(), 0};
+        release(path_nodes);
+        release(path_triangles);
+        clear_acceleration();
+        release(history.buffer);
+        history.samples = 0;
     }
 
     bool render(ImDrawData* ui, const Scene& scene, const ViewRect& view, const ViewCamera& camera, bool use_path,
@@ -1386,7 +1566,11 @@ struct VulkanViewport::Impl {
         auto& swap_frame = swap.Frames[swap.FrameIndex];
         auto& frame = frames[swap.FrameIndex];
         check(vkWaitForFences(device, 1, &swap_frame.Fence, VK_TRUE, UINT64_MAX));
-        if (!use_path) upload(frame, scene,camera.eye);
+        completed = std::max(completed, frame.submission);
+        collect_retired();
+        // A single large upload should not hold memory for the rest of the session.
+        if (frame.staging.capacity > 64 * 1024 * 1024 && !frame.staged) release(frame.staging);
+        frame.staged = 0;
         check(vkResetCommandPool(device, swap_frame.CommandPool, 0));
         const auto cmd = swap_frame.CommandBuffer;
         VkCommandBufferBeginInfo begin{};
@@ -1395,15 +1579,17 @@ struct VulkanViewport::Impl {
         check(vkBeginCommandBuffer(cmd, &begin));
         prepare_atlas(scene, cmd, frame);
         upload_lights(frame, scene);
-        if (use_path) upload_path(frame, scene, ray_query);
+        if (use_path) upload_path(cmd, frame, scene, ray_query);
+        else prepare_geometry(cmd, frame, scene, camera.eye);
         const bool hardware = use_path && ray_query && !path.triangles.empty();
         if (hardware) prepare_acceleration(cmd, frame);
         const auto rect = framebuffer_rect(view, *ui);
-        const bool accumulate = use_path && prepare_history(cmd, frame, rect.extent, camera, scene.revision, hardware);
+        const bool accumulate = use_path && prepare_history(cmd, frame, rect.extent, camera, scene.revision,
+            scene.display_revision ? scene.display_revision : scene.content_revision, hardware);
         const int samples = accumulate ? std::min(2, preview_sample_limit - history.samples) : 3;
         VkClearValue clear[2]{};
         clear[0].color = {{0.094f, 0.099f, 0.101f, 1.0f}};
-        clear[1].depthStencil = {1.0f, 0};
+        clear[1].depthStencil = {0.0f, 0};
         VkRenderPassBeginInfo render{};
         render.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
         render.renderPass = pass;
@@ -1431,6 +1617,7 @@ struct VulkanViewport::Impl {
         submit.pSignalSemaphores = &complete;
         check(vkResetFences(device, 1, &swap_frame.Fence));
         check(vkQueueSubmit(queue, 1, &submit, swap_frame.Fence));
+        frame.submission = ++submissions;
         if (accumulate) history.samples += samples;
         acquire_fences[slot] = swap_frame.Fence;
         VkPresentInfoKHR present{};
@@ -1461,7 +1648,12 @@ VulkanViewport::~VulkanViewport() = default;
 
 bool VulkanViewport::render(ImDrawData* ui, const Scene& scene, const ViewRect& view,
                             const ViewCamera& camera, bool path_preview, const std::filesystem::path& capture) {
-    return impl_->render(ui, scene, view, camera, path_preview, capture);
+    try {
+        return impl_->render(ui, scene, view, camera, path_preview, capture);
+    } catch (...) {
+        impl_->abandon_frame();
+        throw;
+    }
 }
 
 const std::string& VulkanViewport::device_name() const { return impl_->gpu; }

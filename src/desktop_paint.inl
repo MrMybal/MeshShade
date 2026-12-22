@@ -182,11 +182,73 @@
         paint_stroke_layer = 0;
         paint_capture_source = 0;
         paint_dabs.clear();
+        paint_end.reset();
+        paint_mesh.reset();
         paint_preview.clear();
     }
 
-    bool painting_pointer(int source) const {
-        return !file_job.valid() && (paint_capture_source == 0 || paint_capture_source == source) &&
+    bool paint_running() const {
+        return file_job.valid() && (job_tool == "paint.stroke" || job_tool == "paint.contact");
+    }
+
+    // Other clients may edit the scene between strokes. A stroke stays valid while its surface does.
+    bool same_paint_surface(const Object& object, const std::shared_ptr<const Mesh>& mesh, const ObjectPose& pose) const {
+        return object.mesh == mesh && object_pose(object) == pose;
+    }
+
+    void queue_paint(const Object& object, bool contact) {
+        auto args = paint_parameters(paint_target);
+        if (paint_stroke_layer) args["layer_id"] = paint_stroke_layer;
+        args["slot"] = inspector.id == object.id ? inspector.slot : 0;
+        if (contact) {
+            args.erase("brush");
+            args["path"] = Json::array();
+            for (const auto& dab : paint_dabs)
+                args["path"].push_back(coordinates(object.position + local_to_object(object, dab.center) + vec3(0, 0, paint_reach * .25f)));
+            args["reach"] = paint_reach;
+            args["steps"] = paint_steps;
+            args["flow"] = paint_flow;
+            args["drying"] = paint_drying;
+            args["runoff"] = paint_runoff;
+        } else {
+            args["symmetry"] = paint_symmetry;
+            args["dabs"] = Json::array();
+            for (const auto& dab : paint_dabs)
+                args["dabs"].push_back({{"center", coordinates(dab.center)}, {"normal", coordinates(dab.normal)},
+                                         {"pressure", dab.pressure}});
+            if (paint_material_brush && paint_tool == 0 && paint_brush.channel == PaintChannel::color)
+                args["channels"] = brush_material_channels();
+        }
+        paint_queue.push_back({contact ? "paint.contact" : "paint.stroke", contact ? "Contact paint" : "Paint stroke",
+                               std::move(args), paint_target, paint_mesh, paint_pose});
+        paint_dabs.clear();
+        dispatch_paint();
+    }
+
+    void dispatch_paint(bool keep_error = false) {
+        while (!paint_queue.empty() && !file_job.valid()) {
+            auto next = std::move(paint_queue.front());
+            paint_queue.pop_front();
+            const auto scene = session.snapshot();
+            const auto object = std::ranges::find(scene.objects, next.target, &Object::id);
+            if (object == scene.objects.end() || !same_paint_surface(*object, next.mesh, next.pose)) {
+                error = "The surface changed before the paint stroke was applied";
+                keep_error = true;
+                continue;
+            }
+            next.args["expected_content_revision"] = scene.content_revision;
+            const auto failure = keep_error ? error : std::string{};
+            start_task(next.tool, std::move(next.args), next.title.c_str());
+            job_error = failure;
+        }
+    }
+
+    bool painting_pointer(int source) {
+        if (file_job.valid() && !paint_running()) {
+            if (ImGui::IsMouseClicked(ImGuiMouseButton_Left)) message = "Painting resumes when " + job_title + " completes";
+            return false;
+        }
+        return (paint_capture_source == 0 || paint_capture_source == source) &&
             (ImGui::IsMouseClicked(ImGuiMouseButton_Left) ||
                 (paint_target && ImGui::IsMouseDown(ImGuiMouseButton_Left) &&
                  (ImGui::GetIO().MouseDelta.x || ImGui::GetIO().MouseDelta.y)));
@@ -194,66 +256,50 @@
 
     void record_paint(const Scene& scene, const Object& object, PaintDab dab, int source, ImVec2 cursor) {
         if (paint_target && (paint_target != object.id || paint_capture_source != source)) return;
-        const auto limit = std::min<std::size_t>(256, 512u >> std::popcount(paint_symmetry));
-        if (paint_dabs.size() >= limit) return;
+        const bool contact = paint_contact && paint_tool == 0;
+        const auto limit = std::min<std::size_t>(stroke_limit, 16384u >> std::popcount(paint_symmetry));
         if (!paint_target) {
             if (scene.selected != object.id) invoke("object.select", {{"id", object.id}});
             const auto* layer = active_paint_layer(object);
             if (layer && layer->locked) { error = "Unlock the selected paint layer"; return; }
             paint_target = object.id;
             paint_stroke_layer = layer ? layer->id : 0;
-            paint_revision = scene.content_revision;
+            paint_mesh = object.mesh;
+            paint_pose = object_pose(object);
             paint_capture_source = source;
         }
-        if (paint_dabs.empty()) paint_dabs.push_back(dab);
+        const auto place = [&](const PaintDab& next) {
+            if (paint_dabs.size() >= limit) {
+                queue_paint(object, contact);
+                // Contact paint follows a path, so the next part starts where this one ends.
+                if (contact && paint_end) paint_dabs.push_back(*paint_end);
+            }
+            paint_dabs.push_back(next);
+            paint_end = next;
+        };
+        if (!paint_end) place(dab);
         else {
-            const auto previous = paint_dabs.back();
+            const auto previous = *paint_end;
             const float distance = glm::distance(dab.center, previous.center);
             if (distance <= paint_brush.radius * .1f) return;
             if (distance <= paint_brush.radius * 1.75f && glm::dot(dab.normal, previous.normal) > .25f) {
-                const auto available = static_cast<int>(limit - paint_dabs.size());
-                const int count = std::min(available, std::max(1, int(std::ceil(distance / (paint_brush.radius * .33f)))));
+                const int count = std::max(1, int(std::ceil(distance / (paint_brush.radius * .33f))));
                 for (int i = 1; i <= count; ++i) {
                     const float t = float(i) / float(count);
-                    paint_dabs.push_back({glm::mix(previous.center, dab.center, t),
+                    place({glm::mix(previous.center, dab.center, t),
                         glm::normalize(glm::mix(previous.normal, dab.normal, t)), std::lerp(previous.pressure, dab.pressure, t)});
                 }
-            } else paint_dabs.push_back(dab);
+            } else place(dab);
         }
         paint_preview.push_back(cursor);
     }
 
     void finish_paint(const Scene& scene, int source) {
         if (paint_capture_source != source || ImGui::IsMouseDown(ImGuiMouseButton_Left)) return;
-        if (scene.content_revision == paint_revision && !file_job.valid()) {
-            auto args = paint_parameters(paint_target);
-            if (paint_stroke_layer) args["layer_id"] = paint_stroke_layer;
-            args["expected_content_revision"] = paint_revision;
-            if (paint_contact && paint_tool == 0) {
-                const auto object = std::ranges::find(scene.objects, paint_target, &Object::id);
-                if (object != scene.objects.end()) {
-                    args.erase("brush");
-                    args["path"] = Json::array();
-                    for (const auto& dab : paint_dabs)
-                        args["path"].push_back(coordinates(object->position + local_to_object(*object, dab.center) + vec3(0, 0, paint_reach * .25f)));
-                    args["reach"] = paint_reach;
-                    args["steps"] = paint_steps;
-                    args["flow"] = paint_flow;
-                    args["drying"] = paint_drying;
-                    args["runoff"] = paint_runoff;
-                    start_task("paint.contact", std::move(args), "Contact paint");
-                }
-            } else {
-                args["symmetry"] = paint_symmetry;
-                args["dabs"] = Json::array();
-                for (const auto& dab : paint_dabs)
-                    args["dabs"].push_back({{"center", coordinates(dab.center)}, {"normal", coordinates(dab.normal)},
-                                             {"pressure", dab.pressure}});
-                if (paint_material_brush && paint_tool == 0 && paint_brush.channel == PaintChannel::color)
-                    args["channels"] = brush_material_channels();
-                start_task("paint.stroke", std::move(args), "Paint stroke");
-            }
-        } else if (scene.content_revision != paint_revision) error = "The scene changed during the paint stroke";
+        const auto object = std::ranges::find(scene.objects, paint_target, &Object::id);
+        if (object == scene.objects.end() || !same_paint_surface(*object, paint_mesh, paint_pose))
+            error = "The surface changed during the paint stroke";
+        else if (!paint_dabs.empty()) queue_paint(*object, paint_contact && paint_tool == 0);
         reset_paint_stroke();
     }
 

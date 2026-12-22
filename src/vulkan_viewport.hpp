@@ -5,6 +5,7 @@
 #include <glm/mat4x4.hpp>
 #include <filesystem>
 #include <memory>
+#include <stdexcept>
 #include <string>
 
 struct GLFWwindow;
@@ -27,10 +28,18 @@ struct RenderRequest {
     bool path_trace = true;
     bool software = false;
     bool denoise = false;
+    bool grid = true;
+};
+
+struct VulkanError : std::runtime_error {
+    explicit VulkanError(int result) : std::runtime_error("Vulkan error " + std::to_string(result)), result(result) {}
+    bool device_lost() const { return result == -4; }
+    int result;
 };
 
 class VulkanViewport {
 public:
+    static constexpr int preview_sample_limit = 64;
     VulkanViewport(GLFWwindow* window, const std::filesystem::path& resources, bool capture = false);
     ~VulkanViewport();
     bool render(ImDrawData* ui, const Scene& scene, const ViewRect& view,

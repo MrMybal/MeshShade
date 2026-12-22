@@ -23,8 +23,16 @@ inline constexpr std::array paint_blends{"normal", "multiply", "screen", "overla
 inline constexpr std::size_t max_paint_layers = 16;
 using PaintPixels = std::vector<std::uint8_t>;
 
+// Canvas pixels inside the UV islands, and the island pixel each surrounding one repeats at composition.
+struct PaintCoverage {
+    struct Pad { std::uint32_t pixel, source; };
+    std::vector<bool> covered;
+    std::vector<Pad> padding; // Sorted by pixel.
+};
+
 struct PaintLayers {
     std::array<std::shared_ptr<const PaintPixels>, paint_names.size()> planes;
+    std::shared_ptr<const PaintCoverage> coverage;
     bool has(PaintChannel channel) const { return bool(planes[static_cast<std::size_t>(channel)]); }
 };
 
@@ -59,6 +67,8 @@ struct PaintUvHit {
 };
 
 std::vector<int> index_paint_uv(const Mesh& mesh, const cymcp::Cancellation& cancellation, PaintTarget target = {});
+// Shared meshes reuse their rasterized layout between calls.
+std::vector<int> index_paint_uv(const std::shared_ptr<const Mesh>& mesh, const cymcp::Cancellation& cancellation, PaintTarget target = {});
 std::optional<PaintUvHit> pick_paint_uv(const Mesh& mesh, std::span<const int> index, glm::vec2 uv);
 std::optional<glm::vec2> project_paint_uv(const Mesh& mesh, std::uint32_t triangle, glm::vec3 local);
 
@@ -84,11 +94,11 @@ struct BrushMaterialPreset {
 std::span<const BrushMaterialPreset> brush_material_presets();
 
 PaintChannel paint_channel(std::string_view name);
-std::shared_ptr<const PaintLayers> paint_surface(const Mesh& mesh, const PaintLayers* old,
+std::shared_ptr<const PaintLayers> paint_surface(const std::shared_ptr<const Mesh>& mesh, const PaintLayers* old,
     std::span<const PaintDab> dabs, const PaintStroke& stroke, const cymcp::Cancellation& cancellation, PaintTarget target = {});
-std::shared_ptr<const PaintLayers> fill_paint(const Mesh& mesh, const PaintLayers* old, PaintChannel channel,
+std::shared_ptr<const PaintLayers> fill_paint(const std::shared_ptr<const Mesh>& mesh, const PaintLayers* old, PaintChannel channel,
     glm::vec3 value, float opacity, const cymcp::Cancellation& cancellation, PaintTarget target = {});
-std::shared_ptr<const PaintLayers> spread_paint(const Mesh& mesh, const PaintLayers& old, PaintChannel channel,
+std::shared_ptr<const PaintLayers> spread_paint(const std::shared_ptr<const Mesh>& mesh, const PaintLayers& old, PaintChannel channel,
     const WetPaint& settings, const cymcp::Cancellation& cancellation, PaintTarget target = {});
 cymcp::Json encode_paint(const PaintLayers& layers, int side);
 std::shared_ptr<const PaintLayers> decode_paint(const cymcp::Json& data, int side = default_paint_side);

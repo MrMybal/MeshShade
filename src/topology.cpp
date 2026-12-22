@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "meshshade/geometry.hpp"
 #include "organic.hpp"
+#include "parallel.hpp"
 #include <stb_image_write.h>
 #include <fstream>
 #include <tuple>
@@ -8,6 +9,7 @@
 #include <glm/common.hpp>
 #include <glm/geometric.hpp>
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <limits>
 #include <map>
@@ -123,8 +125,31 @@ bool intersect(const T& a, const T& b, bool uv) {
     return true;
 }
 
-template<class Triangle, class Pair>
-void candidate_pairs(I count, Triangle triangle, Pair visit, const cymcp::Cancellation& cancellation) {
+// Middle of the segment shared by two crossing triangles, or the middle of both when they only graze.
+P crossing_point(const T& a, const T& b) {
+    P sum(0);
+    int count=0;
+    const auto pierce=[&](const T& s, const T& t) {
+        const auto n=glm::cross(t[1]-t[0],t[2]-t[0]);
+        for (int i=0;i<3;++i) {
+            const auto p=s[i], q=s[(i+1)%3];
+            const auto u=glm::dot(p-t[0],n), v=glm::dot(q-t[0],n);
+            if (u*v>0 || u==v) continue;
+            const auto x=p+(q-p)*(u/(u-v));
+            bool inside=true;
+            for (int k=0;k<3;++k) inside=inside && glm::dot(glm::cross(t[(k+1)%3]-t[k],x-t[k]),n)>=0;
+            if (inside) { sum+=x; ++count; }
+        }
+    };
+    pierce(a,b);
+    pierce(b,a);
+    return count?sum/double(count):(a[0]+a[1]+a[2]+b[0]+b[1]+b[2])/6.;
+}
+
+struct AnyPair { bool operator()(I,I) const { return true; } };
+// Visit the pairs accepted by test, in ascending order. Only the pure test runs on several threads.
+template<class Triangle, class Test, class Pair>
+void candidate_pairs(I count, Triangle triangle, Test test, Pair visit, const cymcp::Cancellation& cancellation) {
     struct Box { glm::vec3 lo, hi; };
     struct Node { Box box; I start, end, left{}, right{}; };
     std::vector<Node> tree;
@@ -157,8 +182,7 @@ void candidate_pairs(I count, Triangle triangle, Pair visit, const cymcp::Cancel
         return id;
     };
     build(build,0,count);
-    for (I a=0; a<count; ++a) {
-        if (!(a%2048)) cancellation.check();
+    const auto scan = [&](I a, auto&& accept) {
         const auto apart = [&](const Box& b) {
             return glm::any(glm::lessThan(boxes[a].hi,b.lo)) || glm::any(glm::lessThan(b.hi,boxes[a].lo));
         };
@@ -169,10 +193,46 @@ void candidate_pairs(I count, Triangle triangle, Pair visit, const cymcp::Cancel
                 recurse(recurse,node.left);
                 recurse(recurse,node.right);
             } else for (I j=node.start; j<node.end; ++j)
-                if (a < ids[j] && !apart(boxes[ids[j]])) visit(a,ids[j]);
+                if (a < ids[j] && !apart(boxes[ids[j]]) && test(a,ids[j])) accept(a,ids[j]);
         };
         query(query,0);
+    };
+    if constexpr (std::is_same_v<Test,AnyPair>) {
+        for (I a=0; a<count; ++a) {
+            if (!(a%2048)) cancellation.check();
+            scan(a,visit);
+        }
+    } else {
+        // Work through windows sized by their yield, stacked triangles would otherwise fill the memory with pairs.
+        std::size_t window=1024;
+        for (std::size_t start=0; start<count;) {
+            const auto end=std::min<std::size_t>(count,start+window);
+            constexpr std::size_t step=64;
+            std::vector<std::vector<std::array<I,2>>> found((end-start+step-1)/step);
+            // Dense areas are uneven, so threads pick small blocks instead of equal shares.
+            std::atomic_size_t cursor{};
+            parallel_blocks(found.size(),2,[&](std::size_t,std::size_t) {
+                for (std::size_t block; (block=cursor++)<found.size();) {
+                    cancellation.check();
+                    for (auto a=start+block*step; a<std::min(end,start+(block+1)*step); ++a)
+                        scan(I(a),[&](I x,I y) { found[block].push_back({x,y}); });
+                }
+            });
+            std::size_t total=0;
+            for (const auto& pairs : found) {
+                total+=pairs.size();
+                for (auto [a,b] : pairs) visit(a,b);
+            }
+            start=end;
+            if (total<500000) window=std::min<std::size_t>(window*4,1u<<20);
+            else window=std::max<std::size_t>(64,window/4);
+        }
     }
+}
+
+template<class Triangle, class Pair>
+void candidate_pairs(I count, Triangle triangle, Pair visit, const cymcp::Cancellation& cancellation) {
+    candidate_pairs(count,triangle,AnyPair{},visit,cancellation);
 }
 
 Json audit(const Mesh& mesh, const std::vector<I>& alias, const Json& options, bool detailed,
@@ -202,8 +262,18 @@ Json audit(const Mesh& mesh, const std::vector<I>& alias, const Json& options, b
     const auto record = [&](const char* issue, I corner, I other=invalid) {
         auto& list = samples[issue];
         if (list.size() >= limit) return;
-        Json item{{"triangle",corner/3},{"face",face_id[corner/3]},
+        const auto t=corner/3;
+        Json item{{"triangle",t},{"face",face_id[t]},{"slot",mesh.slot(face_id[t])},
                   {"vertices",{mesh.indices[corner],mesh.indices[next(corner)]}}};
+        const auto a=P(mesh.vertices[mesh.indices[corner]].position), b=P(mesh.vertices[mesh.indices[next(corner)]].position);
+        const std::string_view kind(issue);
+        auto at=kind=="disconnected_fan"?a:(a+b)*.5;
+        if (kind=="self_intersection" || kind=="uv_overlap" || kind.starts_with("zero")) {
+            const auto p=geometry(t);
+            at=(p[0]+p[1]+p[2])/3.;
+            if (kind=="self_intersection") at=crossing_point(p,geometry(other/3));
+        }
+        item["position"]={at.x,at.y,at.z};
         if (other != invalid) {
             item["other_triangle"] = other/3;
             item["other_face"] = face_id[other/3];
@@ -291,8 +361,9 @@ Json audit(const Mesh& mesh, const std::vector<I>& alias, const Json& options, b
             std::size_t crossings=0;
             candidate_pairs(count,geometry,[&](I a,I b) {
                 for (I j=0;j<3;++j) for (I k=0;k<3;++k)
-                    if (id(3*a+j)==id(3*b+k)) return;
-                if (!intersect(geometry(a),geometry(b),false)) return;
+                    if (id(3*a+j)==id(3*b+k)) return false;
+                return intersect(geometry(a),geometry(b),false);
+            },[&](I a,I b) {
                 auto u=pieces.root(a), v=pieces.root(b);
                 if (u==v) { ++crossings; record("self_intersection",3*a,3*b); }
                 else {
@@ -316,7 +387,8 @@ Json audit(const Mesh& mesh, const std::vector<I>& alias, const Json& options, b
             if (options.value("uv_overlaps",false)) {
                 std::size_t overlaps=0;
                 candidate_pairs(count,texcoords,[&](I a,I b) {
-                    if (!intersect(texcoords(a),texcoords(b),true)) return;
+                    return intersect(texcoords(a),texcoords(b),true);
+                },[&](I a,I b) {
                     ++overlaps;
                     record("uv_overlap",3*a,3*b);
                     ++charts[islands.root(a)].issues;
@@ -335,6 +407,27 @@ Json audit(const Mesh& mesh, const std::vector<I>& alias, const Json& options, b
             }
         }
     }
+    if (detailed) {
+        // A null counter used to pass for a clean result. Name what ran and what did not.
+        auto checks=Json{{"passed",Json::array()},{"failed",Json::array()},{"not_run",Json::array()},{"no_data",Json::array()}};
+        const auto judge=[&](const char* name, const Json& count) {
+            checks[count==0?"passed":"failed"].push_back(name);
+        };
+        judge("openings",boundary);
+        judge("non_manifold_edges",multiple);
+        judge("singular_vertices",singular);
+        judge("winding",winding);
+        judge("degenerate_triangles",collapsed);
+        if (options.value("intersections",false)) judge("self_intersections",out.at("self_intersections"));
+        else checks["not_run"].push_back("self_intersections");
+        if (!uv) for (const auto* name:{"zero_uv_triangles","uv_overlaps"}) checks["no_data"].push_back(name);
+        else {
+            judge("zero_uv_triangles",flat_uv);
+            if (options.value("uv_overlaps",false)) judge("uv_overlaps",out.at("uv_overlap_pairs"));
+            else checks["not_run"].push_back("uv_overlaps");
+        }
+        out["checks"]=std::move(checks);
+    }
     out["samples"]=std::move(samples);
     return out;
 }
@@ -345,7 +438,8 @@ cymcp::Json analyze_topology(const Mesh& mesh, const cymcp::Json& options, const
     const auto tolerance=options.value("tolerance",0.);
     if (tolerance<0 || (tolerance>0 && tolerance<1e-12))
         throw cymcp::Error("Tolerance","Use zero for exact welding or a tolerance of at least 1e-12 m");
-    auto raw=audit(mesh,Groups(mesh.vertices.size()).parent,options,false,cancellation);
+    Json raw;
+    if (options.value("raw",true)) raw=audit(mesh,Groups(mesh.vertices.size()).parent,options,false,cancellation);
     auto welded=audit(mesh,weld_positions(mesh,tolerance).parent,options,true,cancellation);
     return {{"units","metre"},{"tolerance",tolerance},{"space","object_local"},
             {"raw",std::move(raw)},{"welded",std::move(welded)}};

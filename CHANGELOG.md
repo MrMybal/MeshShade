@@ -1,5 +1,44 @@
 # Changelog
 
+## [Non publié]
+
+### Ajouts pour les clients IA et les scripts
+
+- `render.sheet` réunit plusieurs vues cadrées dans une image. `render.sheet` et `render.image` peuvent renvoyer l’image directement au client MCP, sans fichier.
+- Les outils de création et d’édition renvoient les dimensions, l’aire, le volume et les bords ouverts. `mesh.measure` complète ces mesures.
+- `scene.batch` exécute une liste d’outils en une seule étape d’annulation et ne change rien en cas d’échec.
+- `mesh.boolean` calcule des opérations booléennes exactes sans Blender. `mesh.revolve`, les groupes, la sélection de sommets par zone et les réglages `segments` et `rings` complètent la modélisation.
+- `mesh.unwrap` et `mesh.export` créent des UV et écrivent GLB, OBJ, STL et PLY sans Blender. `scene.export_file` utilise cet export pour les objets statiques si Blender est absent.
+- `scene.check_contacts` mesure les écarts, les pénétrations, les joints ouverts, les faces doublées et les pièces flottantes d’un assemblage, avec leur position. `support.set` relie une fixation à son support et `support.follow` la replace après une modification.
+- `focus` dans `render.sheet` et `render.image` cadre un défaut et peint ses faces en rouge. `mesh.analyze_topology` donne la position et le matériau des défauts et nomme les contrôles non lancés.
+- `uv.stretch` mesure l’étirement des textures par matériau. `material.clean_borders` redresse les frontières de matériaux en dents de scie.
+- Les maillages acceptent quatre canaux UV, conservés à l’édition et dans les échanges GLB et FBX.
+- `export_unreal_assembly` transmet la hauteur et le relief POM, et nomme les fichiers d’après les objets. Les textures ne sont plus copiées en double dans le paquet.
+- `shaderixel.exchange` refuse un modèle incompatible avant de préparer le lot et explique la correction.
+- `--tools` pour la CLI et `--mcp-tools` pour l’éditeur réduisent le catalogue annoncé. `tools.find` et `tools.invoke` donnent accès aux autres outils.
+
+### Corrections
+
+- Les projets utilisant une triangulation suivie d’un bake se rouvrent.
+- Ctrl+S enregistre toujours le projet affiché, même si un client MCP en a ouvert un autre. Remplacer un travail non enregistré par MCP demande `discard_changes=true`.
+- Un décalque vide ou une scène refusée par le GPU ne ferme plus l’éditeur. Des copies de récupération sont proposées après un arrêt imprévu.
+- Les brosses, le déplacement, le lissage et l’édition de sommets n’ouvrent plus les arêtes vives. Le modificateur de lissage agit donc davantage sur les maillages à arêtes vives.
+- La reconstruction volumétrique garde les volumes qui se chevauchent et signale les parties perdues.
+- L’épaisseur des coques est exacte, les coudes des balayages gardent leur section, le miroir et la subdivision conservent normales, couleurs, UV et quads.
+- Les sphères et les nœuds ont une couture UV correcte. Les anciens fichiers se rouvrent.
+- Les échanges FBX et OBJ conservent textures et peinture. L’import GLB n’ajoute plus d’Icosphere. Blender est détecté dans les bibliothèques Steam et dans les chemins accentués.
+- Les cartes de normales restent visibles de près et les faces arrière sont éclairées correctement.
+- La grille du sol ne cache plus la géométrie située sous le niveau zéro dans les vues cadrées.
+- `meshshade-cli` et l’éditeur retrouvent leurs ressources lorsqu’ils sont lancés depuis le PATH sous Windows.
+
+### Performances
+
+- Les rendus PNG de grande taille, la peinture sur grandes toiles, la sculpture et la sélection sur maillages denses sont nettement plus rapides.
+- L’éditeur se met en veille quand rien ne change et reste utilisable pendant une opération longue lancée par un client.
+- Blender reste prêt entre deux opérations (`MESHSHADE_WARM_BLENDER=0` pour désactiver). Les instances liées partagent leur maillage dans les fichiers exportés.
+
+Les projets qui utilisent les groupes, les supports, plus de deux canaux UV ou une finesse de primitive personnalisée sont enregistrés au format 11, que les versions antérieures ne lisent pas.
+
 ## [0.15.0] - 2026-12-16
 <!-- cyinstaller: severity=recommended -->
 

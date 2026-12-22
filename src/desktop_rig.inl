@@ -69,7 +69,7 @@
             head = parent->tail;
             tail = head + (parent->tail - parent->head) * .76f;
         } else {
-            auto low = object.mesh->vertices.front().position, high = low;
+            auto low = object.mesh->vertices.empty() ? vec3(0) : object.mesh->vertices.front().position, high = low;
             for (const auto& vertex : object.mesh->vertices) {
                 low = glm::min(low, vertex.position);
                 high = glm::max(high, vertex.position);
@@ -392,25 +392,31 @@
             draw.AddCircle(io.MousePos, radius, p.accentHover, 48, 1.3f);
             if (ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
                 rig_dabs.clear();
+                rig_last_dab.reset();
                 rig_stroking = true;
                 rig_stroke_stamp = scene.document_stamp;
             }
-            if (rig_stroking && ImGui::IsMouseDown(ImGuiMouseButton_Left) && rig_dabs.size() < 256) {
+            if (rig_stroking && ImGui::IsMouseDown(ImGuiMouseButton_Left)) {
                 const auto hit = pick(scene, rect, view, io.MousePos);
-                if (hit.id == selected->id && (rig_dabs.empty() ||
-                    glm::length(rig_dabs.back().center - hit.local) > rig_radius * .2f))
+                if (hit.id == selected->id && (!rig_last_dab ||
+                    glm::length(*rig_last_dab - hit.local) > rig_radius * .2f)) {
                     rig_dabs.push_back({hit.local, pressure});
+                    rig_last_dab = hit.local;
+                }
             }
         }
-        if (rig_stroking && !ImGui::IsMouseDown(ImGuiMouseButton_Left)) {
+        if (const bool released = !ImGui::IsMouseDown(ImGuiMouseButton_Left);
+            rig_stroking && (released || rig_dabs.size() >= stroke_limit)) {
             if (!rig_dabs.empty()) {
                 auto dabs = Json::array();
                 for (const auto& dab : rig_dabs) dabs.push_back({{"center", coordinates(dab.center)}, {"pressure", dab.pressure}});
                 invoke("rig.weight_stroke", {{"id", selected->id}, {"bone", bone->id}, {"radius", rig_radius},
                     {"strength", (rig_erase != io.KeyAlt ? -1.f : 1.f) * rig_strength}, {"dabs", std::move(dabs)},
                     {"expected_document_stamp", rig_stroke_stamp}}, "Weights painted");
+                // Another client's edit in between must still stop the stroke.
+                rig_stroke_stamp = std::min(rig_stroke_stamp + 1, session.document_stamp());
             }
-            rig_stroking = false;
+            if (released) rig_stroking = false;
             rig_dabs.clear();
         }
         return over || rig_stroking;

@@ -21,7 +21,7 @@
         }
         if (handle_mesh != effective_mesh(*selected)) {
             handle_mesh = effective_mesh(*selected);
-            auto low = handle_mesh->vertices.front().position, high = low;
+            auto low = handle_mesh->vertices.empty() ? vec3(0) : handle_mesh->vertices.front().position, high = low;
             for (const auto& vertex : handle_mesh->vertices) {
                 low = glm::min(low, vertex.position);
                 high = glm::max(high, vertex.position);

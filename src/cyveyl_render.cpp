@@ -81,7 +81,7 @@ struct Bridge {
         const auto& p=m.parallax;
         const bool pom=p.depth>0 && m.textures && m.texture_files && m.texture_files->contains("height");
         const bool smart=m.shaderixel && m.shaderixel->at("layers").size()>1;
-        if (!pom && !smart) return;
+        if ((!pom && !smart) || mesh.vertices.empty()) return;
         auto lo=mesh.vertices.front().position, hi=lo;
         for (const auto& v:mesh.vertices) {
             lo=glm::min(lo,v.position);
@@ -415,14 +415,16 @@ Json render(std::unique_ptr<Engine>& engine, const fs::path& resources, const Js
     region.textureExtent = color.extent;
     cmd->copyTextureToBuffer(target, rhi::TextureLayout::TransferSrc, buffer, region);
     check(device->submitAndWait(std::move(cmd)));
-    const void* pixels = take(device->bufferInfo(buffer)).mappedData;
-    if (!pixels) throw std::runtime_error("Cannot map Cyveyl framebuffer");
+    const auto* mapped = static_cast<const std::byte*>(take(device->bufferInfo(buffer)).mappedData);
+    if (!mapped) throw std::runtime_error("Cannot map Cyveyl framebuffer");
+    // Mapped memory can be uncached. Encoding straight from it is tens of times slower.
+    const std::vector<std::byte> pixels(mapped, mapped + read.size);
     if (viewport) {
         std::ofstream out(path,std::ios::binary|std::ios::trunc);
-        out.write(static_cast<const char*>(pixels),read.size);
+        out.write(reinterpret_cast<const char*>(pixels.data()),read.size);
         out.close();
         if (!out) throw std::runtime_error("Cannot transfer Cyveyl viewport frame");
-    } else save_png(path, width, height, pixels);
+    } else save_png(path, width, height, pixels.data());
     device->destroyBuffer(buffer);
     device->destroyTexture(target);
     auto elapsed = [](auto a, auto b) { return std::chrono::duration<double, std::milli>(b - a).count(); };

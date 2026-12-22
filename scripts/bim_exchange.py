@@ -127,11 +127,15 @@ def import_ifc(request):
     unit = calculate_unit_scale(source)
     settings = ifcopenshell.geom.settings()
     settings.set("use-world-coords", True)
-    entries = []
+    entries, warnings = [], []
     for obj in source.by_type("IfcElement"):
         if not obj.Representation or obj.is_a("IfcOpeningElement"):
             continue
-        shape = ifcopenshell.geom.create_shape(settings, obj)
+        try:
+            shape = ifcopenshell.geom.create_shape(settings, obj)
+        except RuntimeError as error:
+            warnings.append(f"{obj.is_a()} {obj.Name or obj.GlobalId} was skipped: {error}")
+            continue
         geometry = shape.geometry
         vertices = list(geometry.verts)
         triangles = list(geometry.faces)
@@ -169,7 +173,7 @@ def import_ifc(request):
         entries.append(entry)
         if len(entries) > 512:
             raise ValueError("IFC import exceeds the document object limit")
-    return {"objects": entries}
+    return {"objects": entries, **({"warnings": warnings} if warnings else {})}
 
 
 def export_plan(request, atomic_export):

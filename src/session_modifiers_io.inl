@@ -57,9 +57,19 @@ void refresh_modifiers(Object& object, const Object* old = nullptr) {
     if (object.mesh->vertices.size() == object.modifier_mesh->vertices.size() &&
         object.mesh->indices == object.modifier_mesh->indices) return;
     auto evaluated = std::make_shared<Rig>(*object.rig);
+    const auto same_name = [](const Bone& a, const Bone& b) { return a.id == b.id && a.name == b.name; };
     if (old && old->rig && old->modifier_rig && old->rig->skin == object.rig->skin &&
-        old->modifier_mesh == object.modifier_mesh && old->mesh == object.mesh)
+        old->modifier_mesh == object.modifier_mesh && old->mesh == object.mesh &&
+        std::ranges::equal(old->rig->bones, object.rig->bones, same_name))
         evaluated->skin = old->modifier_rig->skin;
+    else if (std::ranges::any_of(*object.modifiers, [](const Modifier& m) {
+        return m.enabled && (m.type == "mirror" || m.type == "array" || m.type == "radial_array");
+    })) {
+        // The nearest rest point of a copy belongs to an unrelated body part.
+        std::vector<glm::vec4> origins;
+        evaluate_modifiers(input, *object.modifiers, &origins);
+        evaluated->skin = std::make_shared<std::vector<SkinWeights>>(transfer_skin_copies(*input, origins, *object.rig));
+    }
     else evaluated->skin = std::make_shared<std::vector<SkinWeights>>(
         transfer_skin(*input, *object.modifier_mesh, *object.rig->skin, {object.rig->max_influences}));
     object.modifier_rig = std::move(evaluated);

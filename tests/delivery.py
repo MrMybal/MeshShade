@@ -73,4 +73,48 @@ with tempfile.TemporaryDirectory() as tmp, Client(str(cli)) as c:
     assert result["bake"]["attached"] and result["audit"]["passed"]
     assert (folder / "Asset/surface.glb").is_file() and (folder / "Asset/report.json").is_file()
     assert c.audit_asset(result["target"], triangles=1)["issues"] == ["triangles"]
-    print("Transfer, cage fallback, coverage guard, CSG, bevel, instancing, LODs and delivery passed")
+    # Unreal package: stable names, relief data, nothing written when the request is invalid.
+    call("scene.new", reset_history=True)
+    maps = {}
+    for role, color in dict(base_color=(200, 90, 40), normal=(128, 128, 255), orm=(255, 180, 0), height=(90, 90, 90)).items():
+        maps[role] = folder / f"{role}.png"
+        Image.new("RGB", (16, 16), color).save(maps[role])
+    labels = ("Dalle été n°4", "SM_dalle_ete n 4", "Œuvre SM_", "漢字")
+    ids = [call("mesh.create", **dict(quad, name=label), position=[i*2, 0, 0])["id"] for i, label in enumerate(labels)]
+    for obj in ids[:2]:
+        call("material.shaderixel_textures", id=obj, maps={k: str(maps[k]) for k in ("base_color", "normal", "orm")})
+        c.parallax(obj, .02 if obj == ids[0] else 0, height=maps["height"], min_steps=6, max_steps=20)
+    kit = folder / "Kit"
+    for bad in ({ids[0]: "MN_004"}, {ids[0]: "SM_SM_A"}, {ids[0]: "SM_é"}, {ids[0]: "SM_"}, {ids[0]: "SM_a/b"}, {ids[0]: "SM_" + "a" * 49}, {999: "SM_A"},
+                {ids[0]: "SM_Same", ids[1]: "SM_SAME"}):
+        try:
+            c.export_unreal_assembly(kit, names=bad)
+        except ValueError:
+            assert not kit.exists()
+        else:
+            raise AssertionError(f"Accepted {bad}")
+    hidden = maps["height"].rename(folder / "moved.png")
+    try:
+        c.export_unreal_assembly(kit)
+    except ValueError as error:
+        assert "missing height" in str(error) and not kit.exists()
+    else:
+        raise AssertionError("Exported without its height map")
+    hidden.rename(maps["height"])
+    package = c.export_unreal_assembly(kit)
+    assert [s["name"] for s in package["sources"]] == ["SM_Dalle_ete_n_4", "SM_dalle_ete_n_4_2", "SM_OEuvre_SM", f"SM_Mesh_{ids[3]}"]
+    assert [s["label"] for s in package["sources"]] == list(labels)
+    assert all((kit / (s["name"] + ".fbx")).is_file() for s in package["sources"])
+    slots = [group["materials"][0] for group in package["groups"]]
+    assert abs(slots[0]["parallax"]["depth"] - .02) < 1e-6
+    assert (slots[0]["parallax"]["min_steps"], slots[0]["parallax"]["max_steps"]) == (6, 20)
+    assert (kit / slots[0]["height"]).read_bytes() == maps["height"].read_bytes()
+    assert slots[1]["height"] == slots[0]["height"] and slots[1]["parallax"]["depth"] == 0
+    assert "parallax" not in slots[2] and "height" not in slots[2]
+    assert len(package["warnings"]) == 1 and "relief stays disabled" in package["warnings"][0]
+    package = c.export_unreal_assembly(folder / "Named", objects=ids[:2], names={ids[0]: "SM_" + "a" * 48, ids[1]: "SM_MN_004"},
+                                       ucx={ids[0]: [{"centre": [0, 0, 0], "size": [1, 1, 1]}]})
+    assert [s["name"] for s in package["sources"]] == ["SM_" + "a" * 48, "SM_MN_004"]
+    # Unreal reads the shared maps only, so nothing is embedded or copied beside the meshes.
+    assert all(p.name.startswith("T_") for p in (folder / "Named").glob("*.png"))
+    print("Transfer, cage fallback, coverage guard, CSG, bevel, instancing, LODs, delivery and Unreal package passed")

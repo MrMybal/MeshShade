@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "graph_operators.hpp"
+#include "weld.hpp"
 
 #include <glm/geometric.hpp>
 #include <glm/gtc/matrix_transform.hpp>
@@ -68,7 +69,7 @@ void append(Mesh& destination, const Mesh& mesh, glm::vec3 offset, glm::mat3 bas
         else dest.insert(dest.end(), source.begin(), source.end());
     };
     append_layer(mesh.colors, destination.colors, glm::vec4(1));
-    append_layer(mesh.uv1, destination.uv1, glm::vec2(0));
+    for (const auto layer : Mesh::extra_uvs()) append_layer(mesh.*layer, destination.*layer, glm::vec2(0));
     const auto start = static_cast<std::uint32_t>(destination.vertices.size());
     for (auto vertex : mesh.vertices) {
         vertex.position = basis * vertex.position + offset;
@@ -126,13 +127,51 @@ void radial_array(Mesh& out, const Mesh& input, const Json& params) {
     }
 }
 
+std::vector<std::uint32_t> smooth_groups(const Mesh& mesh) {
+    auto groups = coincident_vertices(mesh);
+    // Chain the distinct normals of each position, starting at its first vertex.
+    std::vector<std::uint32_t> next(groups.size(), UINT32_MAX);
+    for (std::uint32_t i = 0; i < groups.size(); ++i) {
+        auto current = groups[i];
+        while (current != i) {
+            const auto change = mesh.vertices[current].normal - mesh.vertices[i].normal;
+            if (glm::dot(change, change) < 1e-6f) break;
+            if (next[current] == UINT32_MAX) next[current] = i;
+            current = next[current];
+        }
+        groups[i] = current;
+    }
+    return groups;
+}
+
+void calculate_normals(Mesh& mesh, std::span<const std::uint32_t> groups) {
+    meshshade::calculate_normals(mesh);
+    std::vector<glm::vec3> sums(groups.size(), glm::vec3(0));
+    for (std::size_t i = 0; i < groups.size(); ++i) sums[groups[i]] += mesh.vertices[i].normal;
+    for (std::size_t i = 0; i < groups.size(); ++i) {
+        const auto sum = sums[groups[i]];
+        if (glm::dot(sum, sum) > 1e-10f) mesh.vertices[i].normal = glm::normalize(sum);
+    }
+}
+
 void displace(Mesh& out, const Json& params) {
     const auto amplitude = scalar(params, "amplitude", 0.24f, -1000, 1000);
     const auto frequency = scalar(params, "frequency", 1.5f, 0.00001f, 1000);
     const auto octaves = integer(params, "octaves", 3, 1, 6);
     auto rng = generator(params);
     const glm::vec3 origin{unit_random(rng) * 1024, unit_random(rng) * 1024, unit_random(rng) * 1024};
-    for (auto& vertex : out.vertices) {
+    // Every corner at a point takes one direction, otherwise hard edges and seams tear open.
+    const auto points = coincident_vertices(out);
+    const auto groups = smooth_groups(out);
+    std::vector<glm::vec3> directions(points.size(), glm::vec3(0));
+    for (std::size_t i = 0; i < groups.size(); ++i)
+        if (groups[i] == i) directions[points[i]] += out.vertices[i].normal;
+    for (std::size_t i = 0; i < points.size(); ++i) if (points[i] == i) {
+        auto& direction = directions[i];
+        direction = glm::dot(direction, direction) > 1e-6f ? glm::normalize(direction) : out.vertices[i].normal;
+    }
+    for (std::size_t i = 0; i < points.size(); ++i) {
+        auto& vertex = out.vertices[i];
         auto p = vertex.position * frequency;
         float sample = 0, strength = 1, total = 0;
         for (std::uint32_t octave = 0; octave < octaves; ++octave) {
@@ -141,14 +180,15 @@ void displace(Mesh& out, const Json& params) {
             strength *= 0.5f;
             p *= 2.f;
         }
-        vertex.position += vertex.normal * (amplitude * sample / total);
+        vertex.position += directions[points[i]] * (amplitude * sample / total);
     }
-    calculate_normals(out);
+    calculate_normals(out, groups);
 }
 
 void twist(Mesh& out, const Json& params) {
     const auto angle = glm::radians(scalar(params, "degrees_per_metre", 70, -3600, 3600));
     const int axis = axis_of(params), a = (axis + 1) % 3, b = (axis + 2) % 3;
+    const auto groups = smooth_groups(out);
     for (auto& vertex : out.vertices) {
         auto& p = vertex.position;
         const auto sine = std::sin(p[axis] * angle), cosine = std::cos(p[axis] * angle);
@@ -156,7 +196,7 @@ void twist(Mesh& out, const Json& params) {
         p[a] = cosine * x - sine * y;
         p[b] = sine * x + cosine * y;
     }
-    calculate_normals(out);
+    calculate_normals(out, groups);
 }
 
 void mirror(Mesh& out, const Mesh& input, const Json& params) {

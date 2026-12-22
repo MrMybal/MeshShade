@@ -178,19 +178,17 @@
                 if (std::string_view(k)=="original_uv") ImGui::SameLine();
             }
         }
-        for (auto& [key,im]:quality_views) {
-            if (key!=quality_views.front().first) ImGui::SameLine();
+        for (std::size_t i=0;i<quality_views.size();++i) {
+            const auto& [key,im]=quality_views[i];
+            if (i) ImGui::SameLine();
             ImGui::BeginGroup();
             ImGui::TextUnformatted(key=="input"?"Current":key.c_str());
             const auto o=ImGui::GetCursorScreenPos();
-            const float factor=80.f/std::max(im->width,im->height);
-            const int w=std::max(1,int(factor*im->width)),h=std::max(1,int(factor*im->height));
+            const float factor=120.f/std::max(im->width,im->height);
+            const float w=factor*im->width,h=factor*im->height;
+            const ImVec2 low{o.x+(120-w)*.5f,o.y+(120-h)*.5f};
             ImGui::Dummy({120,120});
-            for (int y=0;y<h;++y) for (int x=0;x<w;++x) {
-                const auto* p=im->rgba.data()+4*((y*im->height/h)*im->width+x*im->width/w);
-                const float a=o.x+(40-w*.5f+x)*1.5f,b=o.y+(40-h*.5f+y)*1.5f;
-                draw->AddRectFilled({a,b},{a+1.5f,b+1.5f},IM_COL32(p[0],p[1],p[2],p[3]));
-            }
+            if (i<3) draw_picture(i+1,im,low,{low.x+w,low.y+h});
             ImGui::EndGroup();
         }
     }

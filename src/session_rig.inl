@@ -145,7 +145,7 @@ void Session::register_rig() {
                    {"required", {"center"}}, {"additionalProperties", false}};
     edit("rig.weight_stroke", "Paint a normalized bone influence on the rest mesh as one undoable stroke.",
         {{"bone", bone_id_schema}, {"radius", numeric(.001f, 10000.f)}, {"strength", numeric(-1.f, 1.f)},
-         {"dabs", {{"type", "array"}, {"minItems", 1}, {"maxItems", 256}, {"items", dab}}},
+         {"dabs", {{"type", "array"}, {"minItems", 1}, {"maxItems", 4096}, {"items", dab}}},
          {"expected_document_stamp", {{"type", "integer"}, {"minimum", 0}}}},
         {"bone", "radius", "strength", "dabs"},
         [require_rig](Object& object, const Json& args, const auto&) {

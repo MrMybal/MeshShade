@@ -1,10 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "meshshade/rig.hpp"
 #include "meshshade/surface.hpp"
+#include "weld.hpp"
 
 #include <glm/gtc/matrix_transform.hpp>
 #include <glm/gtc/matrix_inverse.hpp>
 #include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <limits>
 #include <numeric>
@@ -197,10 +199,12 @@ std::vector<SkinWeights> transfer_skin(const Mesh& before, const Mesh& after, st
         result[i] = normalize();
     }
     if (!options.smoothing_iterations || !options.smoothing_strength) return result;
+    // Split corners share one ring and one value, so smoothing cannot open a seam.
+    const auto points = coincident_vertices(after);
     std::vector<std::vector<std::uint32_t>> neighbors(result.size());
     for (const auto& face : mesh_faces(after)) {
         for (int i = 0; i < face.size; ++i) {
-            const auto a = face.vertices[i], b = face.vertices[(i + 1) % face.size];
+            const auto a = points[face.vertices[i]], b = points[face.vertices[(i + 1) % face.size]];
             if (a == b) continue;
             neighbors[a].push_back(b);
             neighbors[b].push_back(a);
@@ -220,6 +224,78 @@ std::vector<SkinWeights> transfer_skin(const Mesh& before, const Mesh& after, st
             next[i] = normalize();
         }
         result.swap(next);
+    }
+    // Corners filtered to different surfaces keep their own weights where no smoothing applies.
+    for (std::size_t i = 0; i < result.size(); ++i) if (!neighbors[points[i]].empty()) result[i] = result[points[i]];
+    return result;
+}
+
+namespace {
+// Swap the side markers of a bone name: arm.L, l_arm, armL, LArm, LeftArm.
+std::string opposite_name(const std::string& name) {
+    for (const auto& [left, right] : {std::pair<std::string_view, std::string_view>{"Left", "Right"}, {"left", "right"}, {"LEFT", "RIGHT"}}) {
+        std::string result;
+        for (std::size_t i = 0; i < name.size();) {
+            const auto rest = std::string_view(name).substr(i);
+            if (rest.starts_with(left)) { result += right; i += left.size(); }
+            else if (rest.starts_with(right)) { result += left; i += right.size(); }
+            else result += name[i++];
+        }
+        if (result != name) return result;
+    }
+    const auto is = [&](std::size_t i, int (*kind)(int)) { return i < name.size() && kind(static_cast<unsigned char>(name[i])); };
+    auto result = name;
+    for (std::size_t i = 0; i < name.size(); ++i) {
+        const auto found = std::string_view("LRlr").find(name[i]);
+        if (found == std::string_view::npos) continue;
+        const bool isolated = !is(i - 1, std::isalnum) && !is(i + 1, std::isalnum);
+        const bool suffix = found < 2 && i && i + 1 == name.size() && !is(i - 1, std::isupper);
+        const bool prefix = found < 2 && !i && is(1, std::isupper);
+        if (isolated || suffix || prefix) result[i] = "RLrl"[found];
+    }
+    return result;
+}
+} // namespace
+
+std::vector<SkinWeights> transfer_skin_copies(const Mesh& before, std::span<const glm::vec4> origins, const Rig& rig) {
+    Mesh rest;
+    rest.vertices.reserve(origins.size());
+    for (const auto& origin : origins) rest.vertices.push_back({vec3(origin)});
+    auto result = transfer_skin(before, rest, *rig.skin, {rig.max_influences});
+    std::unordered_map<std::string_view, BoneId> names;
+    for (const auto& bone : rig.bones) names.emplace(bone.name, bone.id);
+    std::unordered_map<BoneId, BoneId> opposite;
+    for (const auto& bone : rig.bones) {
+        const auto found = names.find(opposite_name(bone.name));
+        if (found != names.end() && found->second != bone.id) opposite.emplace(bone.id, found->second);
+    }
+    if (opposite.empty()) return result;
+    for (std::size_t i = 0; i < origins.size(); ++i) {
+        const float reflected = std::clamp(origins[i].w, 0.f, 1.f);
+        if (reflected < 1e-4f) continue;
+        // The border belongs to both halves and blends their bones evenly.
+        std::array<Influence, 16> blend{};
+        std::size_t count = 0;
+        const auto add = [&](BoneId bone, float weight) {
+            if (!bone || weight <= 0) return;
+            const auto prior = std::find_if(blend.begin(), blend.begin() + count, [&](const Influence& v) { return v.bone == bone; });
+            if (prior == blend.begin() + count) blend[count++] = {bone, weight};
+            else prior->weight += weight;
+        };
+        for (const auto [bone, weight] : result[i]) {
+            const auto other = opposite.find(bone);
+            add(bone, weight * (1.f - reflected));
+            add(other == opposite.end() ? bone : other->second, weight * reflected);
+        }
+        std::sort(blend.begin(), blend.begin() + count, [](Influence a, Influence b) {
+            return a.weight == b.weight ? a.bone < b.bone : a.weight > b.weight;
+        });
+        count = std::min<std::size_t>(count, rig.max_influences);
+        float sum = 0;
+        for (std::size_t k = 0; k < count; ++k) sum += blend[k].weight;
+        SkinWeights row{};
+        for (std::size_t k = 0; k < count; ++k) row[k] = {blend[k].bone, blend[k].weight / sum};
+        result[i] = row;
     }
     return result;
 }

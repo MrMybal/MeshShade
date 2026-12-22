@@ -145,19 +145,45 @@
         }
         ImGui::EndDisabled();
     }
-    void display_comparison() const {
+    // Region zero shows the comparison, the next three show review thumbnails.
+    static constexpr int canvas_width=1120,canvas_height=480,thumbnail_side=240;
+
+    // Average the source into a texture once instead of drawing one rectangle per pixel every frame.
+    void draw_picture(std::size_t region,const std::shared_ptr<const TextureImage>& image,ImVec2 low,ImVec2 high) {
+        const int left=region?thumbnail_side*int(region-1):0,top=region?canvas_height:0;
+        const int width=region?thumbnail_side:canvas_width,height=region?thumbnail_side:canvas_height;
+        auto& texture=comparison_canvas.texture;
+        if (comparison_shown[region]!=image) {
+            comparison_canvas.attach(canvas_width,canvas_height+thumbnail_side);
+            const auto& im=*image;
+            for (int y=0;y<height;++y) {
+                auto* out=static_cast<std::uint8_t*>(texture.GetPixelsAt(left,top+y));
+                const auto y0=std::size_t(y)*im.height/height,y1=std::max(y0+1,std::size_t(y+1)*im.height/height);
+                for (int x=0;x<width;++x,out+=4) {
+                    const auto x0=std::size_t(x)*im.width/width,x1=std::max(x0+1,std::size_t(x+1)*im.width/width);
+                    std::array<std::uint64_t,4> sum{};
+                    for (auto j=y0;j<y1;++j) for (auto i=x0;i<x1;++i)
+                        for (int c=0;c<4;++c) sum[c]+=im.rgba[4*(j*im.width+i)+c];
+                    for (int c=0;c<4;++c) out[c]=std::uint8_t(sum[c]/((x1-x0)*(y1-y0)));
+                }
+            }
+            if (texture.Status==ImTextureStatus_Destroyed) texture.SetStatus(ImTextureStatus_WantCreate);
+            if (texture.Status!=ImTextureStatus_WantCreate) ImTextureDataQueueUpload(&texture,left,top,width,height);
+            comparison_shown[region]=image;
+        }
+        // Half a texel inside each region keeps its neighbours out of the filter.
+        const float u=1.f/canvas_width,v=1.f/(canvas_height+thumbnail_side);
+        ImGui::GetWindowDrawList()->AddImage(texture.GetTexRef(),low,high,{(left+.5f)*u,(top+.5f)*v},
+            {(left+width-.5f)*u,(top+height-.5f)*v});
+    }
+
+    void display_comparison() {
         if (!comparison_image) return;
         ImGui::TextWrapped("Source / edit / difference     Red lost, cyan gained");
         ImGui::TextWrapped("Front, right, back, left, top, bottom, oblique");
-        auto o=ImGui::GetCursorScreenPos();
-        auto draw=ImGui::GetWindowDrawList();
+        const auto o=ImGui::GetCursorScreenPos();
         constexpr int w=280,h=120;
         const float k=std::max(.1f,std::min(2.5f,ImGui::GetContentRegionAvail().x/w));
         ImGui::Dummy({w*k,h*k});
-        const auto& im=*comparison_image;
-        for (int j=0;j<h;++j) for (int i=0;i<w;++i) {
-            const auto idx=(j*im.height/h*im.width+i*im.width/w)*4;
-            const auto* color=im.rgba.data()+idx;
-            draw->AddRectFilled({o.x+k*i,o.y+k*j},{o.x+k*(i+1),o.y+k*(j+1)},IM_COL32(color[0],color[1],color[2],255));
-        }
+        draw_picture(0,comparison_image,o,{o.x+w*k,o.y+h*k});
     }

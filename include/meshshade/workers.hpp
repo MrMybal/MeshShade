@@ -36,6 +36,9 @@ std::filesystem::path path_of(const cymcp::Json& value);
 cymcp::Json read_json(const std::filesystem::path& path, std::size_t limit);
 void write_bytes(const std::filesystem::path& path, std::string_view data, std::size_t limit);
 void write_json(const std::filesystem::path& path, const cymcp::Json& value, std::size_t limit);
+// Search PATH, then the places where Blender is usually installed (empty when missing).
+std::filesystem::path find_program(const std::string& name);
+std::filesystem::path find_blender();
 cymcp::Json run_worker(const std::filesystem::path& resources, const std::filesystem::path& script,
                        const cymcp::Json& request, const cymcp::CallContext& context,
                        const std::filesystem::path& blender = {});

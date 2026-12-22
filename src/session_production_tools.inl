@@ -75,7 +75,7 @@
             return Json{{"levels",std::move(entries)},{"unique_sources",cache.size()},{"skipped",std::move(skipped)}};
         });
     const auto box=arguments({{"min",vec_schema()},{"max",vec_schema()}},{"min","max"});
-    add("mesh.reconstruct_volume","Preview a voxel reconstruction in local metres. Apply creates a separate untextured mesh and hides the original.",
+    add("mesh.reconstruct_volume","Preview a voxel reconstruction in local metres. Read warnings and lost_surface for parts too thin for the grid. Apply creates a separate untextured mesh and hides the original.",
         false,{{"id",id_schema},{"operand",id_schema},{"mode",{{"enum",{"solid","base","envelope","union","intersection","difference"}}}},
                {"resolution",{{"type","integer"},{"minimum",12},{"maximum",256}}},
                {"strength",numeric(0,1)},{"dimensions",vec_schema(.0001f,10000)},{"smooth",{{"type","integer"},{"minimum",0},{"maximum",20}}},
@@ -105,7 +105,7 @@
                 report["operand"]=other->id;
             }
             auto surface=std::make_shared<Mesh>(volume_surface(*modified_mesh(obj),p,report,context.cancellation,operand.get()));
-            Json check=analyze_topology(*surface,Json{{"limit",16},{"intersections",true}},context.cancellation);
+            Json check=analyze_topology(*surface,Json{{"limit",16},{"intersections",true},{"raw",false}},context.cancellation);
             report["topology"]=std::move(check["welded"]);
             if (!p.value("apply",false)) return report;
             if (next.objects.size()>=max_objects) throw Error("SceneLimit","No room for reconstructed surface");

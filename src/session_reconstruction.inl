@@ -283,11 +283,14 @@
             try {
                 std::ofstream out(tmp,std::ios::binary);
                 const bool keep=p.value("keep_uv",false) && m.uv_present;
-                std::uint32_t h[]={0x3146534d,keep?2u:1u,std::uint32_t(m.vertices.size()),std::uint32_t(m.indices.size()/3)};
+                // Version 1 is the bare surface. Add 1 for UV0 and 2 for authored normals.
+                const bool shading=p.value("keep_uv",false) && m.custom_normals;
+                std::uint32_t h[]={0x3146534d,1u+keep+2u*shading,std::uint32_t(m.vertices.size()),std::uint32_t(m.indices.size()/3)};
                 out.write(reinterpret_cast<const char*>(h),16);
                 for (auto& v:m.vertices) out.write(reinterpret_cast<const char*>(&v.position),12);
                 out.write(reinterpret_cast<const char*>(m.indices.data()),m.indices.size()*4);
                 if (keep) for (const auto& v:m.vertices) out.write(reinterpret_cast<const char*>(&v.uv),8);
+                if (shading) for (const auto& v:m.vertices) out.write(reinterpret_cast<const char*>(&v.normal),12);
                 out.close();
                 if (!out) throw Error("Surface","Could not write surface");
                 c.cancellation.check();
@@ -306,8 +309,9 @@
             std::uint32_t h[4]{};
             in.read(reinterpret_cast<char*>(h),16);
             const auto count=std::size_t(h[2]), indices=std::size_t(h[3])*3;
-            if (!in || h[0]!=0x3146534d || (h[1]!=1 && h[1]!=2) || !count || !indices ||
-                !fits_generation(count,indices) || bytes!=std::streamoff(16+count*(h[1]==2?20:12)+indices*4))
+            const bool uv=h[1]==2 || h[1]==4, shading=h[1]==3 || h[1]==4;
+            if (!in || h[0]!=0x3146534d || h[1]<1 || h[1]>4 || !count || !indices ||
+                !fits_generation(count,indices) || bytes!=std::streamoff(16+count*(12+8*uv+12*shading)+indices*4))
                 throw Error("Surface","Invalid MSF1 surface header or size");
             Mesh m; m.vertices.resize(count);m.indices.resize(indices);
             for (auto& v:m.vertices) {
@@ -316,7 +320,7 @@
                     throw Error("Surface","Invalid vertex");
             }
             in.read(reinterpret_cast<char*>(m.indices.data()),indices*4);
-            if (h[1]==2) {
+            if (uv) {
                 m.uv_present=true;
                 for (auto& v:m.vertices) {
                     in.read(reinterpret_cast<char*>(&v.uv),8);
@@ -326,6 +330,16 @@
             if (!in || std::ranges::any_of(m.indices,[count](auto i){return i>=count;}))
                 throw Error("Surface","Invalid surface indices");
             calculate_normals(m);
+            if (shading) {
+                for (auto& v:m.vertices) {
+                    vec3 normal;
+                    in.read(reinterpret_cast<char*>(&normal),12);
+                    const float squared=glm::dot(normal,normal);
+                    if (!in || !std::isfinite(squared)) throw Error("Surface","Invalid normals");
+                    if (squared>1e-16f) v.normal=normal/std::sqrt(squared);
+                }
+                m.custom_normals=true;
+            }
             return m;
     };
     change("mesh.surface.load","Load a decoded MSF1 surface in metres without Blender or JSON vertex arrays.",

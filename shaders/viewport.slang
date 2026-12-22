@@ -81,6 +81,13 @@ float4 fragmentMain(Surface surface) : SV_Target {
         return float4(hot * (0.81 + 0.19 * abs(n.z)), 1.0);
     }
     float3 v = normalize(eye - surface.world);
+    // Shade the side that faces the camera, as path tracing does, whatever the winding or custom normals.
+    const float3 authored = n;
+    float3 face = cross(ddx(surface.world), ddy(surface.world));
+    if (dot(face, v) < 0.0) face = -face;
+    if (dot(n, face) < 0.0) n = -n;
+    mapGradientX = ddx(surface.uv);
+    mapGradientY = ddy(surface.uv);
     float roughness = view.colorAndRoughness.w;
     float metallic = view.eyeAndMetallic.w;
     float3 base = view.colorAndRoughness.rgb;
@@ -90,7 +97,7 @@ float4 fragmentMain(Surface surface) : SV_Target {
     float2 uv = parallaxUV(int(view.extra.y), int(view.extra.x), surface.uv, n, v,
                            ddx(surface.world), ddy(surface.world), ddx(surface.uv), ddy(surface.uv));
     smartMaterial(int(view.extra.y), int(view.extra.x), uv, surface.localPosition,
-                  n, base, roughness, metallic);
+                  authored, base, roughness, metallic);
     if (view.extra.x >= 0.0) {
         int layer = int(view.extra.x);
         float4 texel = mapSample4(uv, layer);

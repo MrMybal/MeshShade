@@ -37,7 +37,10 @@ int start_windows(int count, wchar_t** values) {
     std::vector<std::string> arguments;
     arguments.reserve(static_cast<std::size_t>(count - 1));
     for (int i = 1; i < count; ++i) arguments.push_back(cymcp::path_utf8(values[i]));
-    return start(arguments, values[0]);
+    // The first argument has no folder when the editor is found through PATH.
+    std::wstring executable(32768, L'\0');
+    executable.resize(GetModuleFileNameW(nullptr, executable.data(), static_cast<DWORD>(executable.size())));
+    return start(arguments, executable.empty() ? std::filesystem::path(values[0]) : std::filesystem::path(executable));
 }
 #endif
 

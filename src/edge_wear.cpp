@@ -96,7 +96,7 @@ Mesh edge_wear_mesh(const Mesh& source, bool support_edges) {
     out.vertices = verts;
     out.uv_present = source.uv_present;
     out.colors = source.colors;
-    out.uv1 = source.uv1;
+    for (const auto layer : Mesh::extra_uvs()) out.*layer = source.*layer;
     out.indices.reserve(indices);
     for (std::size_t i = 0; i < faces.size(); ++i) {
         const auto& f = faces[i];
@@ -127,7 +127,7 @@ Mesh edge_wear_mesh(const Mesh& source, bool support_edges) {
                 for (unsigned k = 1; k < f.size; ++k) mean += layer[f.vertices[k]];
                 dest.push_back(glm::mix(layer[f.vertices[j]], mean / float(f.size), .12f));
             };
-            inner_point(source.uv1, out.uv1);
+            for (const auto layer : Mesh::extra_uvs()) inner_point(source.*layer, out.*layer);
             inner_point(source.colors, out.colors);
         }
         append_face(out, inner);

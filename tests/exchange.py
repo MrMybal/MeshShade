@@ -15,6 +15,7 @@ from meshshade_exchange import read_gltf, write_glb
 QUAD = dict(name="Test", positions=[[0,0,0],[1,0,0],[1,1,0],[0,1,0]],
             indices=[0,1,2,0,2,3], uv=[[0,0],[1,0],[1,1],[0,1]])
 UV1 = [[.1,.2],[.4,.2],[.4,.7],[.1,.7]]
+UV2 = [[-3,0],[7.5,0],[7.5,12],[-3,12]]
 RGBA = [[0,.5,1,.25],[.5,.75,.3,.1],[.7,0,0,1],[1,.3,0,.2],[0,.4,.7,.33],[1,1,1,0]]
 
 
@@ -100,7 +101,7 @@ def glb_roundtrip(root):
     native, source, after = root/"test.meshshade", root/"source.glb", root/"after.glb"
     with Client(str(cli)) as c:
         assert c.invoke("scene.exchange_info")["available"]
-        obj=c.invoke("mesh.create",**QUAD,uv1=UV1,corner_colors=RGBA,
+        obj=c.invoke("mesh.create",**QUAD,uv1=UV1,uv2=UV2,corner_colors=RGBA,
                      corner_normals=[[0,0,1]]*3+[[0,.6,.8]]*3,
                      materials=[dict(name="Same"),dict(name="Same")],face_materials=[0,1])["id"]
         for slot in (0,1):
@@ -114,7 +115,7 @@ def glb_roundtrip(root):
     assert image(doc,data,doc["materials"][0]["normalTexture"]).getpixel((0,0))==(111,255,30,17)
     assert Image.open(root/"mesh_maps.png").getpixel((0,0))==(111,0,30,17)
     for p in doc["meshes"][0]["primitives"]:
-        assert {"TANGENT","COLOR_0","TEXCOORD_0","TEXCOORD_1"} <= p["attributes"].keys()
+        assert {"TANGENT","COLOR_0","TEXCOORD_0","TEXCOORD_1","TEXCOORD_2"} <= p["attributes"].keys()
     # Independent AO supplied externally, shared across slots. Duplicate names must not alias slot parameters.
     Image.new("L",(9,3),78).save(root/"own ao.png")
     doc["images"].append({"uri":"own%20ao.png"})
@@ -137,7 +138,7 @@ def glb_roundtrip(root):
     (root/"own ao.png").unlink()
     source.unlink()
     assert len(list(native.with_suffix(".assets").iterdir()))==4
-    assert json.loads(native.read_bytes())["version"]==8
+    assert json.loads(native.read_bytes())["version"]==11
     with Client(str(cli)) as c:
         c.invoke("scene.open",path=str(native))
         obj=c.invoke("scene.inspect")["objects"][0]
@@ -146,6 +147,7 @@ def glb_roundtrip(root):
         for j,index in enumerate(mesh["indices"]):
             close(mesh["colors"][index],RGBA[j],1/255)
             close(mesh["uv1"][index],UV1[QUAD["indices"][j]])
+            close(mesh["uv2"][index],UV2[QUAD["indices"][j]])
         c.invoke("modifier.add",id=obj["id"],type="weld")
         result=c.invoke("scene.export_file",path=str(after))
         assert not result["exchange"]["directx_conversions"]

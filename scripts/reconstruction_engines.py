@@ -104,6 +104,17 @@ def embedded_mesh(path,plan):
         return trimesh.load(stream,file_type="glb",force="mesh",process=False)
 
 
+def authored_normals(v,f,normal):
+    """Whether the normals differ from the area-weighted ones that MeshShade computes."""
+    import numpy as np
+    p=v[f].astype(np.float64)
+    area=np.repeat(np.cross(p[:,1]-p[:,0],p[:,2]-p[:,0]),3,axis=0)
+    plain=np.column_stack([np.bincount(f.ravel(),area[:,i],len(v)) for i in range(3)])
+    length=np.linalg.norm(plain,axis=1)*np.linalg.norm(normal,axis=1)
+    valid=length>1e-20
+    return bool(((plain*normal).sum(1)[valid]<np.cos(np.radians(.5))*length[valid]).any())
+
+
 def unpack_asset(args,out,plan):
     """Keep triangle order and split vertices. Only static, untransformed GLB meshes."""
     import numpy as np
@@ -151,8 +162,15 @@ def unpack_asset(args,out,plan):
     if (40*len(v)+12*len(f)>1024**3 or f.max()>=len(v) or not np.isfinite(v).all() or
             (uv is not None and (len(uv)!=len(v) or not np.isfinite(uv).all()))):
         raise ValueError("Invalid surface data")
+    normal=array(attrs["NORMAL"],"VEC3") if "NORMAL" in attrs else None
+    if normal is not None:
+        if len(normal)!=len(v) or not np.isfinite(normal).all():
+            raise ValueError("Invalid normals")
+        if not authored_normals(v,f,normal):
+            normal=None
     with (out/"asset.msf").open("xb") as file:
-        file.write(struct.pack("<4sIII",b"MSF1",2 if uv is not None else 1,len(v),len(f)))
+        # Version 1 is the bare surface. Add 1 for UV0 and 2 for authored normals.
+        file.write(struct.pack("<4sIII",b"MSF1",1+(uv is not None)+2*(normal is not None),len(v),len(f)))
         xyz=v[:,[0,2,1]].copy()
         xyz[:,1]*=-1
         xyz.tofile(file)
@@ -161,6 +179,10 @@ def unpack_asset(args,out,plan):
             st=uv.copy()
             st[:,1]=1-st[:,1]
             st.tofile(file)
+        if normal is not None:
+            xyz=normal[:,[0,2,1]].copy()
+            xyz[:,1]*=-1
+            xyz.tofile(file)
     maps={}
     surface=dict(color=[1,1,1],metallic=1,roughness=1)
     if args.get("maps",False) and "material" in prim:
@@ -213,7 +235,7 @@ def pack_asset(args,out,plan):
         raise ValueError("Use scene export for additional texture channels")
     with src.open("rb") as file:
         magic,version,n,t=struct.unpack("<4sIII",file.read(16))
-        if magic!=b"MSF1" or version!=2 or 16+20*n+12*t!=src.stat().st_size:
+        if magic!=b"MSF1" or version not in (2,4) or 16+(20 if version==2 else 32)*n+12*t!=src.stat().st_size:
             raise ValueError("Expected a UV0 surface")
         if 160*n+320*t+sum(Path(v).stat().st_size*4 for v in maps.values() if isinstance(v,str))>plan["ram_budget_mb"]*rc.MIB:
             raise MemoryError("Insufficient memory budget for static export")
@@ -222,6 +244,9 @@ def pack_asset(args,out,plan):
         f=np.fromfile(file,dtype="<u4",count=t*3).reshape(-1,3)
         uv=np.fromfile(file,dtype="<f4",count=n*2).reshape(-1,2)
         uv[:,1]=1-uv[:,1]
+        authored=np.fromfile(file,dtype="<f4",count=n*3).reshape(-1,3)[:,[0,2,1]].copy() if version==4 else None
+        if authored is not None:
+            authored[:,2]*=-1
     d1,d2=(v[f[:,k]]-v[f[:,0]] for k in (1,2))
     def accumulate(vec):
         result=np.zeros_like(v,dtype=np.float64)
@@ -237,7 +262,7 @@ def pack_asset(args,out,plan):
         return a
     used=np.zeros(n,dtype=bool)
     used[f]=True
-    normal=unit(accumulate(np.cross(d1,d2)))
+    normal=unit(accumulate(np.cross(d1,d2)) if authored is None else authored.astype(np.float64))
     arrays={"POSITION":v,"NORMAL":normal,"TEXCOORD_0":uv}
     if "normal" in maps:
         a,b=(uv[f[:,k]]-uv[f[:,0]] for k in (1,2))
@@ -324,7 +349,7 @@ def retopology(args,out,plan):
     if path.suffix==".msf":
         with path.open("rb") as file:
             magic,version,n,t=struct.unpack("<4sIII",file.read(16))
-            if magic!=b"MSF1" or version not in (1,2) or 16+n*(20 if version==2 else 12)+t*12!=path.stat().st_size:
+            if magic!=b"MSF1" or version not in (1,2,3,4) or 16+n*(12+8*(version in (2,4))+12*(version>2))+t*12!=path.stat().st_size:
                 raise ValueError("Invalid MSF1 header")
             v=np.fromfile(file,dtype="<f4",count=n*3).reshape(-1,3)
             f=np.fromfile(file,dtype="<u4",count=t*3).reshape(-1,3)
