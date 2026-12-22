@@ -156,4 +156,3 @@
         vkCmdPipelineBarrier(command, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_VERTEX_INPUT_BIT,
                              0, 1, &ready, 0, nullptr, 0, nullptr);
     }
-

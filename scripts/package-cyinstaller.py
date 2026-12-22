@@ -113,7 +113,7 @@ def merge(args):
     if merged.get("signing") != {"mode": "github"} or set(merged["assets"]) != platforms:
         raise ValueError("Combined metadata differs from the native releases.")
     for platform, assets in merged["assets"].items():
-        expected = {"payload", "engine", "portable", "portable_payload"}
+        expected = {"payload", "engine", "setup", "portable", "portable_payload"}
         if platform == "linux-x64":
             expected.add("deb")
         if not expected <= assets.keys():

@@ -290,22 +290,28 @@ def strokes(client, folder):
     project = folder / "Sculpt.meshshade"
     client.invoke("scene.save", path=str(project))
 
+    def wait_for_strokes(editor, count):
+        # Opening the project sets content_revision to 1. Wait for each edit
+        # to publish before reading the result or undoing a pending stroke.
+        assert wait_for(lambda: editor.invoke("scene.inspect")["content_revision"] >= 1 + count), (
+            "Unfinished strokes", count, editor.invoke("scene.inspect")["content_revision"])
+
     def sweep(frame, passes, step=1):
         x0, x1, y0, y1 = 380, 760, 260, 640
         path = [[x0 + (x1 - x0) * (k / 9 if row % 2 == 0 else 1 - k / 9), y0 + (y1 - y0) * row / max(1, passes - 1)]
                 for row in range(passes) for k in range(10)]
         events = [dict(frame=frame, mouse=path[0]), dict(frame=frame + 1, left=True)]
         events += [dict(frame=frame + 2 + i * step, mouse=point) for i, point in enumerate(path[1:])]
-        return events + [dict(frame=frame + 4 + len(path) * step, left=False)], frame + 6 + len(path) * step
+        return events + [dict(frame=frame + 4 + len(path) * step, left=False)]
 
-    events, end = sweep(5, 14)
+    events = sweep(5, 14)
     flat = [p[2] for p in client.invoke("mesh.read", id=sheet)["positions"]]
     with live_editor(folder, project, events=events) as (editor, _, _):
-        time.sleep(end / 60 + 4)
+        wait_for_strokes(editor, 1)
         sculpted = editor.invoke("mesh.read", id=sheet)["positions"]
         raised = [p for p, z in zip(sculpted, flat) if abs(p[2] - z) > 1e-3]
         # The first and last passes are both there.
-        assert min(p[1] for p in raised) < -1.2 and max(p[1] for p in raised) > 1.2, len(raised)
+        assert raised and min(p[1] for p in raised) < -1.2 and max(p[1] for p in raised) > 1.2, len(raised)
         assert undo_count(editor) == 1, "One gesture is one undo step"
 
     client.invoke("view.set", workspace="paint", paint_layout="model")
@@ -319,8 +325,9 @@ def strokes(client, folder):
                    dict(frame=frame + 3, mouse=[640, y]), dict(frame=frame + 4, left=False)]
         frame += 6
     with live_editor(folder, project, events=events) as (editor, _, _):
-        time.sleep(frame / 60 + 5)
-        assert undo_count(editor) == 3
+        wait_for_strokes(editor, 3)
+        count = undo_count(editor)
+        assert count == 3, count
     print("Long sculpt strokes and queued paint strokes verified.")
 
 

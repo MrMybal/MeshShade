@@ -5,7 +5,7 @@ description: Automate mesh creation and connect tooling to a document.
 section: MeshShade manual
 parent: overview
 order: 6
-revision: 10
+revision: 11
 ---
 
 # CLI, SDK and MCP
@@ -118,14 +118,31 @@ with Client("meshshade-cli.exe") as c:
     screw = c.invoke("mesh.add", type="cylinder", dimensions=[.04, .04, .02])["id"]
     c.attach(screw, wing, position=[.5, 0, .2], seat=[0, 0, -.01], offset=-.002)
     c.invoke("mesh.transform_vertices", id=wing, operation="scale", value=[1, 1, 1.5])
-    print(c.follow()["moved"])
+    print(c.preview_follow([screw])["moved"])
+    print(c.follow([screw])["moved"])
     report = c.check_contacts(max_overlap=.005, max_opening=.001)
     for i, issue in enumerate(report["issues"][:5]):
         print(issue["kind"], issue["position"])
         c.show(f"Defect{i}.png", issue["position"], radius=.1)
 ```
 
+In the SDK, `c.clear_support([screw])` removes the link without moving the part. Use `c.clean_borders(obj)` to inspect material borders, then `c.clean_borders(obj, apply=True)` to straighten them.
+
 `focus` in `render.sheet` and `render.image` frames a defect. Give `position` and `radius`, or `id` and `faces` to paint those faces red. Geometry farther away is left out of the picture, the project does not change.
+
+## Export an expression for CyDNA {#cydna}
+
+In a Python session `c`, `neutral` and `target` are the IDs of a resting face and an edited copy. They must have matching topology and vertex order. A weight of 0.5 previews the blend halfway. Use the `.json` extension to inspect the deltas as text.
+
+```python
+report = c.verify_canonical(neutral, target)
+if report["valid"]:
+    c.morph_extract_delta(neutral, target, "JawOpen", category="FacsExpression")
+    c.morph_apply(neutral, "JawOpen", 0.5)
+    c.morph_export_cydna(neutral, "Jaw.cydnapack", name="JawOpen", part="Head")
+else:
+    print(report)
+```
 
 ## Profiles and decals {#decals}
 

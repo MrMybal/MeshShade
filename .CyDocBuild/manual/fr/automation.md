@@ -5,7 +5,7 @@ description: Automatiser la création de maillages et connecter des outils au do
 section: Manuel MeshShade
 parent: overview
 order: 6
-sourceRevision: 10
+sourceRevision: 11
 ---
 
 # CLI, SDK et MCP
@@ -118,14 +118,31 @@ with Client("meshshade-cli.exe") as c:
     screw = c.invoke("mesh.add", type="cylinder", dimensions=[.04, .04, .02])["id"]
     c.attach(screw, wing, position=[.5, 0, .2], seat=[0, 0, -.01], offset=-.002)
     c.invoke("mesh.transform_vertices", id=wing, operation="scale", value=[1, 1, 1.5])
-    print(c.follow()["moved"])
+    print(c.preview_follow([screw])["moved"])
+    print(c.follow([screw])["moved"])
     report = c.check_contacts(max_overlap=.005, max_opening=.001)
     for i, issue in enumerate(report["issues"][:5]):
         print(issue["kind"], issue["position"])
         c.show(f"Defaut{i}.png", issue["position"], radius=.1)
 ```
 
+Avec le SDK, `c.clear_support([screw])` supprime le lien sans déplacer la pièce. `c.clean_borders(obj)` examine les frontières de matériaux avant toute correction. Pour les redresser, utilisez `c.clean_borders(obj, apply=True)`.
+
 `focus` dans `render.sheet` et `render.image` cadre un défaut. Donner `position` et `radius`, ou `id` et `faces` pour peindre ces faces en rouge. La géométrie plus éloignée est retirée de l’image, le projet ne change pas.
+
+## Exporter une expression pour CyDNA {#cydna}
+
+Dans une session Python `c`, `neutral` et `target` sont les identifiants du visage au repos et du visage modifié. Ils doivent avoir la même topologie et le même ordre de sommets. Le poids de 0,5 permet de contrôler le mélange à mi-course. Utilisez l’extension `.json` pour examiner les écarts sous forme de texte.
+
+```python
+report = c.verify_canonical(neutral, target)
+if report["valid"]:
+    c.morph_extract_delta(neutral, target, "JawOpen", category="FacsExpression")
+    c.morph_apply(neutral, "JawOpen", 0.5)
+    c.morph_export_cydna(neutral, "Jaw.cydnapack", name="JawOpen", part="Head")
+else:
+    print(report)
+```
 
 ## Profils et décalques {#decals}
 

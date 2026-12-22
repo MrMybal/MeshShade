@@ -325,9 +325,21 @@ class Client:
         """Seat a part on a surface and remember the link. Call follow() after reshaping the target."""
         return self.invoke("support.set", id=obj, target=target, **options)
 
+    def clear_support(self, objects):
+        """Remove support links without moving the parts."""
+        return self.invoke("support.clear", ids=list(objects))
+
+    def preview_follow(self, objects=None, **options):
+        """Report moves and missing supports without changing the scene."""
+        return self.invoke("support.preview", **options, **({} if objects is None else {"ids": list(objects)}))
+
     def follow(self, objects=None, **options):
         """Put attached parts back on their supports. The result lists those whose support is gone."""
         return self.invoke("support.follow", **options, **({} if objects is None else {"ids": list(objects)}))
+
+    def clean_borders(self, obj, *, apply=False, **options):
+        """Preview saw-toothed material borders. Set apply=True to straighten them."""
+        return self.invoke("material.clean_borders", id=obj, apply=apply, **options)
 
     def stretch(self, obj, **options):
         """Share of each material whose texture is pulled beyond the threshold, 4:1 by default."""

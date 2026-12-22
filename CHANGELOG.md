@@ -1,6 +1,12 @@
 # Changelog
 
-## [Non publié]
+## [0.16.0] - 2026-12-22
+<!-- cyinstaller: severity=recommended -->
+
+### Personnages et CyDNA
+
+- Les armatures acceptent jusqu’à 512 os et huit influences par sommet. Le transfert des poids et l’ajustement du squelette et des accessoires par interpolation RBF accompagnent les changements de proportions.
+- Le contrôle du maillage de référence repère les inversions, les coutures UV rompues et les écarts de symétrie. Les cibles de déformation se sculptent séparément, se mélangent et s’exportent pour CyDNA en JSON ou en `.cydnapack`.
 
 ### Ajouts pour les clients IA et les scripts
 
@@ -37,7 +43,9 @@
 - L’éditeur se met en veille quand rien ne change et reste utilisable pendant une opération longue lancée par un client.
 - Blender reste prêt entre deux opérations (`MESHSHADE_WARM_BLENDER=0` pour désactiver). Les instances liées partagent leur maillage dans les fichiers exportés.
 
-Les projets qui utilisent les groupes, les supports, plus de deux canaux UV ou une finesse de primitive personnalisée sont enregistrés au format 11, que les versions antérieures ne lisent pas.
+### Compatibilité des projets
+
+Conserver une copie pour la 0.15.0, qui lit les formats 1 à 9. Les cibles de déformation, les armatures de plus de 128 os ou les liaisons à huit influences nécessitent au moins le format 10. Les groupes, les supports, plus de deux canaux UV et certaines primitives avec des réglages de résolution ou de couture utilisent le format 11.
 
 ## [0.15.0] - 2026-12-16
 <!-- cyinstaller: severity=recommended -->

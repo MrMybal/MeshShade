@@ -5,7 +5,7 @@ description: Edit mesh components, build retopology and animate objects or rigs.
 section: MeshShade manual
 parent: overview
 order: 3
-revision: 1
+revision: 2
 ---
 
 # Model, sculpt and animate
@@ -27,3 +27,11 @@ In **Sculpt**, drag a brush across the mesh. Hold **Shift** to smooth or **Alt**
 Open **Rotor test** or **Flex arm**. Pick a timeline frame and press **I** to insert a key. Press **Space** to play the range. Drag a key to change its time, or edit individual channels and Bézier handles in **Curves**. In **Armature**, create parented bones, bind the mesh, then paint a bone's weights. Pose individual bones or aim a chain with inverse kinematics.
 
 Import BLEND, GLB, glTF, OBJ, STL, PLY and FBX through **File → Import**. Export BLEND, GLB, OBJ, STL or PLY. BLEND preserves editable quad faces and armature data. GLB exports triangulated geometry with supported joints, weights and sampled animation. Blender controller graphs and constraints are not reconstructed on import.
+
+## Fit a character and accessories {#characters}
+
+Work in a shared local rest space. Keep a copy of the neutral body. To change proportions, move vertices while keeping their order and the original faces. Run `mesh.verify_canonical` and review vertex correspondence, UV seams, flipped faces and symmetry.
+
+Use `rig.refit_armature` to fit the skeleton to the new body. `mesh.rbf_fit_asset` interpolates the body deformation onto clothing or accessories. Set `transfer_skin=True` to transfer weights at the same time. For an accessory that already fits, use `rig.transfer_skin` directly. Check the joints in motion afterwards. A rig supports up to 512 bones. Binding uses four influences by default or eight with `max_influences=8`.
+
+For an expression, extract the differences between the neutral and target shapes with `mesh.morph.extract_delta`. Call `mesh.morph.edit` to sculpt a single target, then call it without a name to return to the blend. [Python example for CyDNA](doc:automation#cydna)

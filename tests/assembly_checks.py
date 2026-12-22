@@ -165,7 +165,9 @@ def supports(call, directory):
     loose = [i for i in report["issues"] if i["kind"] == "support"]
     assert len(loose) == 3 and all(i["reason"] in ("gap", "sunk") and abs(i["gap_m"]) > .008 for i in loose), loose
     before = [call("mesh.measure", id=s)["min"] for s in screws]
-    preview = call("support.preview")
+    preview = call.client.preview_follow(screws[:1])
+    assert len(preview["moved"]) == 1 and not preview["applied"]
+    preview = call.client.preview_follow(target=wing)
     assert len(preview["moved"]) == 3 and not preview["applied"] and before == [call("mesh.measure", id=s)["min"] for s in screws]
     moved = call("support.follow")
     assert len(moved["moved"]) == 3 and not moved["lost"] and call("scene.check_contacts")["lost_attachments"] == 0
@@ -193,7 +195,7 @@ def supports(call, directory):
     call("object.remove", id=wing)
     gone = call("support.follow")
     assert len(gone["lost"]) == 3 and gone["lost"][0]["reason"] == "missing_target" and not gone["moved"]
-    call("support.clear", ids=screws)
+    call.client.clear_support(screws)
     assert call.client.follow()["supports"] == 0 and call.client.check_contacts(screws)["supports"] == 0
     assert call("support.follow")["supports"] == 0
     a, b = box(call, [1, 1, 1], [9, 0, 0]), box(call, [1, 1, 1], [9, 0, 1])
@@ -241,9 +243,9 @@ def stretching(call):
 def borders(call):
     # Per triangle rule: the border runs along a staircase of diagonals.
     saw = grid(call, "Saw", lambda x, y: 0, slot=lambda i, j, k: int(i > 10 or (i == 10 and k == 0)))
-    report = call("material.clean_borders", id=saw)
+    report = call.client.clean_borders(saw)
     assert report["saw_edges"] == 20 and not report["applied"] and len(report["samples"]) == 16, report
-    fixed = call("material.clean_borders", id=saw, apply=True)
+    fixed = call.client.clean_borders(saw, apply=True)
     assert fixed["applied"] and fixed["faces_changed"] == 20
     assert call("material.clean_borders", id=saw)["saw_edges"] == 0
     slots = call("mesh.read", id=saw)["face_materials"]

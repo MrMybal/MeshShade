@@ -1,6 +1,6 @@
 # MeshShade manual sources
 
-Use Node.js 22 or newer. The lockfile pins the dependencies and the official CyDoc archive in `vendor/`.
+Use Node.js 22 or newer. The lockfile pins the dependencies and the CyDoc 0.2.0 archive in `vendor/`.
 
 ```sh
 npm ci --prefix .CyDocBuild

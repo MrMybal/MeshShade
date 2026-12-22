@@ -5,7 +5,7 @@ description: Install MeshShade on Windows or Linux, update it and keep your proj
 section: MeshShade manual
 parent: overview
 order: 2
-revision: 6
+revision: 7
 ---
 
 # Install and update
@@ -18,13 +18,15 @@ Blender-dependent tools launch a separate Blender process. Install Blender separ
 
 ## Linux x64 {#linux}
 
-Use the `.run` for a user installation or install the downloaded `.deb` with `sudo apt install ./MeshShade-0.15.0-linux-x64.deb`. The build targets Ubuntu 24.04-compatible distributions with Vulkan 1.1, the X11 or Wayland runtime libraries and Python 3.12 for the bundled STEP and IFC libraries. Keep the format you installed when updating.
+Use the `.run` for a user installation or install the downloaded `.deb` with `sudo apt install ./MeshShade-0.16.0-linux-x64.deb`. The build targets Ubuntu 24.04-compatible distributions with Vulkan 1.1, the X11 or Wayland runtime libraries and Python 3.12 for the bundled STEP and IFC libraries. Keep the format you installed when updating.
 
 ## Portable copies {#portable}
 
 Extract the whole `*-portable.zip` and launch **MeshShade.exe** on Windows or **MeshShade** on Linux from its root. Keep the package together when you move it. This copy keeps its settings in `UserData/config` and preserves `UserData/data`, `UserData/cache`, `UserData/logs` and `Projects`. Use `Projects` for documents that should travel with the copy. Each copy uses its own updater and settings.
 
 ## Update and recover {#update}
+
+**Project compatibility** — Keep a copy before saving if you need to return to 0.15.0. Morph targets, rigs with more than 128 bones and eight-influence skinning require at least format 10. Groups, supports, extra UV channels and some primitives with custom tessellation or seams use format 11. Version 0.15.0 reads up to format 9.
 
 In a managed installation, choose **File → Check for updates…**. If a release is available, **Open CyInstaller** opens its notes and installation choices. Save open work when MeshShade asks to close. CyInstaller verifies the package, installs it and relaunches the editor. If an update repeatedly fails to start without confirmation, CyInstaller offers the previous version when available.
 
@@ -36,4 +38,4 @@ Installed preferences and the MCP profile remain in `%LOCALAPPDATA%\MeshShade` o
 
 ### Move from the signed Windows 0.10.1 installation {#migration}
 
-Save your work and back up your projects and `%LOCALAPPDATA%\MeshShade`. Close MeshShade, uninstall 0.10.1 with CyInstaller's **Keep** option for configuration and data, then run the 0.15.0 offline setup. With the old installation's CLI, use `_cyinstall\cyinstall.exe uninstall --app mrmybal.meshshade` without `--clean`. The signed receipt rejects GitHub mode through an ordinary update. If you used the old unmanaged portable build, extract 0.15.0 to a new folder and copy your saved projects to `Projects` and your existing `editor.json` to `UserData/config` if you want to carry over its preferences.
+Save your work and back up your projects and `%LOCALAPPDATA%\MeshShade`. Close MeshShade, uninstall 0.10.1 with CyInstaller's **Keep** option for configuration and data, then run the 0.16.0 offline setup. With the old installation's CLI, use `_cyinstall\cyinstall.exe uninstall --app mrmybal.meshshade` without `--clean`. The signed receipt rejects GitHub mode through an ordinary update. If you used the old unmanaged portable build, extract 0.16.0 to a new folder and copy your saved projects to `Projects` and your existing `editor.json` to `UserData/config` if you want to carry over its preferences.

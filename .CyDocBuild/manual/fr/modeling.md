@@ -5,7 +5,7 @@ description: Éditer les composants, reconstruire la topologie et animer objets 
 section: Manuel MeshShade
 parent: overview
 order: 3
-sourceRevision: 1
+sourceRevision: 2
 ---
 
 # Modéliser, sculpter et animer
@@ -27,3 +27,11 @@ Dans **Sculpt**, faire glisser une brosse sur le maillage. Maintenir **Maj** pou
 Ouvrir **Rotor test** ou **Flex arm**. Choisir une image dans la timeline puis presser **I** pour insérer une clé. **Espace** lit la plage. Glisser une clé pour changer son temps ou modifier les canaux et les poignées Bézier dans **Curves**. Dans **Armature**, créer des os avec parents, lier le maillage, puis peindre les poids d’un os. Poser les os seuls ou orienter une chaîne avec la cinématique inverse.
 
 **File → Import** accepte BLEND, GLB, glTF, OBJ, STL, PLY et FBX. Les exports comprennent BLEND, GLB, OBJ, STL et PLY. BLEND préserve les quads éditables et les données de l’armature. GLB exporte la géométrie triangulée, les articulations et poids compatibles, ainsi que l’animation échantillonnée. La reconstruction des contrôleurs et contraintes Blender reste à intégrer.
+
+## Adapter un personnage et ses accessoires {#characters}
+
+Travaillez dans le même repère local, en pose de repos. Gardez une copie du corps neutre. Pour changer ses proportions, déplacez les sommets sans les réordonner ni modifier les faces. Avec `mesh.verify_canonical`, examinez les sommets, les coutures UV, les faces inversées et la symétrie avant de continuer.
+
+Utilisez `rig.refit_armature` pour adapter le squelette au nouveau corps. `mesh.rbf_fit_asset` déforme un vêtement ou un accessoire en interpolant le déplacement du corps. Le paramètre `transfer_skin=True` transfère aussi les poids. Pour un accessoire déjà ajusté, utilisez directement `rig.transfer_skin`. Vérifiez ensuite les articulations en mouvement. Une armature accepte jusqu’à 512 os et la liaison utilise quatre influences par défaut, huit avec `max_influences=8`.
+
+Pour une expression, extrayez les écarts entre la forme neutre et la forme cible avec `mesh.morph.extract_delta`. `mesh.morph.edit` isole une cible pour la sculpture. Rappelez cet outil sans nom pour revenir au mélange. [Exemple Python pour CyDNA](doc:automation#cydna)
