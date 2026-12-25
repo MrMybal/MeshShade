@@ -5,7 +5,7 @@ description: Automatiser la création de maillages et connecter des outils au do
 section: Manuel MeshShade
 parent: overview
 order: 6
-sourceRevision: 12
+sourceRevision: 13
 ---
 
 # CLI, SDK et MCP
@@ -163,6 +163,75 @@ c.morph_freeze(neutral)
 `contact_tolerance_mm` accepte les nouveaux croisements moins profonds que ce seuil et les signale. Sans ce paramètre, tout nouveau croisement refuse l’édition. `mesh.morph.freeze` fixe les cibles `FaceIdentity` dans le neutre et garde les expressions. `mesh.morph.load` relit le fichier sur un maillage aux mêmes triangles, ou des fichiers `.morph` bruts avec `format="ue27"`.
 
 À partir de 16 Mio de données, `scene.save` place les grands tableaux dans un fichier binaire du dossier `.assets`. Gardez ce dossier avec le projet. `binary=False` garde tout dans le fichier JSON.
+
+## Fixer, contrôler et reposer un visage qui parle {#face-bake}
+
+Les expressions d’un visage sont des déplacements calculés pour sa forme. `mesh.face.bake` fixe un visage composé et mélange dans chaque zone les expressions de son donneur, avec le poids, la taille et la position de ses cibles. Les donneurs doivent être encore dans la scène, avec des expressions de mêmes noms. Sans `apply=True`, rien ne change.
+
+```python
+trial = c.face_bake(neutral)
+print(trial["check"]["verdict"], trial["check"]["review"])
+c.face_bake(neutral, apply=True, name="Nouvelle tête",
+            expected_document_stamp=trial["document_stamp"])
+c.preview_image(neutral, path="Planche.png", frame="visage", poses=[
+    {"name": "repos", "weights": {}},
+    {"name": "clin", "weights": {"eyeBlinkLeft": 1, "eyeBlinkRight": 1}}])
+```
+
+`c.face_check(obj, reference)` mesure l’écart entre les paupières et le globe, l’ouverture laissée par un clignement, les lèvres au repos, les faces repliées et la taille de chaque expression. Chaque ligne répond `bon` ou `à revoir`. `c.face_seat_lids(obj)` ramène les paupières enfoncées devant le globe, au repos et dans chaque expression. Une paupière est signalée si elle se trouve à plus de 0,2 mm derrière le globe : un défaut plus petit sur une tête dont l’écart sain est large peut donc passer. Regardez aussi la planche.
+
+`mesh.preview_image` dessine des images grises sur le processeur, sans carte graphique.
+
+## Caler sur des photos {#photos}
+
+Reliez 20 à 40 pixels d’une photo à des points du modèle, puis calculez sa caméra. L’erreur de chaque repère est en millimètres. Au-delà de 6 mm, il est presque toujours mal posé. Des points Unreal bruts regardent vers +Y : ajoutez `front="+y"` au chargement de la photo.
+
+```python
+c.photo_load(head, "Face.png", "face", pose="front")
+c.photo_mark(head, "face", [{"name": "nez", "px": [593, 760], "vertex": 1204}])  # et les autres
+for view in c.photo_solve(head)["views"]:
+    print(view["name"], view["rms_mm"])
+c.photo_contour(head, "face", "machoire", line, outside="right")
+print(c.photo_measure(head, path="Ecarts.png")["views"])
+trial = c.photo_fit(head, "visage", lock=["paupieres"])
+c.photo_fit(head, "visage", lock=["paupieres"], apply=True, expected_document_stamp=trial["document_stamp"])
+```
+
+`mesh.photo.fit_shape` cherche la déformation la plus lisse qui amène une zone sur les repères et les contours. Il écrit la cible `photo_fit`. Les zones verrouillées et le reste du modèle gardent leur position exacte. Un déplacement de plus de 15 mm arrête le calcul et nomme le contour ou le repère le plus proche.
+
+## Mettre à jour un personnage dans Unreal {#unreal-update}
+
+`mesh.export_unreal_update` change la forme et les expressions d’un `SkeletalMesh` déjà présent dans Unreal, sans nouvel import. Les points gardent leur numéro. Les os, les poids de peau, les matériaux et les cheveux restent ceux d’Unreal.
+
+Le plugin **MeshShade Update** se trouve dans le dossier installé `Unreal/MeshShadeUpdate`. Il contient du C++ et doit être compilé pour chaque version d’Unreal. Avec Unreal fermé, copiez-le dans le dossier `Plugins` du projet. Un projet C++ le compile à l’ouverture. Pour un projet Blueprint, compilez-le une fois et copiez le résultat :
+
+```text
+Engine\Build\BatchFiles\RunUAT.bat BuildPlugin -Plugin=CHEMIN\MeshShadeUpdate.uplugin -Package=SORTIE -TargetPlatforms=Win64
+```
+
+Lisez le personnage dans la console Python d’Unreal :
+
+```python
+import meshshade_update
+meshshade_update.read("/Game/People/SK_Head", "C:/Work/Head")
+```
+
+Modifiez-le avec le SDK :
+
+```python
+head = c.invoke("mesh.surface.load", path="C:/Work/Head/surface.msf")["id"]
+c.morph_load(head, "C:/Work/Head/Morphs", format="ue27", category="FacsExpression", weight=0)
+c.export_unreal_update(head, "C:/Work/Head_new", source="C:/Work/Head")
+```
+
+Contrôlez puis écrivez dans Unreal. Le second appel enregistre par-dessus l’ancien personnage : gardez une copie.
+
+```python
+meshshade_update.update("/Game/People/SK_Head", "C:/Work/Head_new")
+meshshade_update.update("/Game/People/SK_Head", "C:/Work/Head_new", apply=True)
+```
+
+Tous les fichiers sont contrôlés avant toute écriture. La mise à jour est refusée si le personnage dans Unreal a un autre nombre de points ou n’est plus à sa position de départ. Seul le LOD 0 est écrit. Unreal recalcule les LOD qu’il a générés, pas ceux qui ont été importés. Les deux appels fonctionnent aussi sans fenêtre, avec `UnrealEditor-Cmd.exe Projet.uproject -run=pythonscript -nullrhi -script="meshshade_update.py update /Game/People/SK_Head C:/Work/Head_new"`.
 
 ## Profils et décalques {#decals}
 

@@ -5,7 +5,7 @@ description: Automate mesh creation and connect tooling to a document.
 section: MeshShade manual
 parent: overview
 order: 6
-revision: 12
+revision: 13
 ---
 
 # CLI, SDK and MCP
@@ -163,6 +163,75 @@ c.morph_freeze(neutral)
 `contact_tolerance_mm` accepts new crossings below that depth and still reports them. Without it, any new crossing refuses the edit. `mesh.morph.freeze` bakes the `FaceIdentity` targets into the neutral mesh and keeps the expressions. `mesh.morph.load` reads the saved file on a mesh with the same triangles, or raw `.morph` files with `format="ue27"`.
 
 From 16 MiB of data, `scene.save` puts large arrays in a binary file inside the `.assets` folder. Keep that folder with the project. Pass `binary=False` to keep everything in the JSON file.
+
+## Bake, check and seat a talking face {#face-bake}
+
+The expressions of a face are moves computed for its own shape. `mesh.face.bake` freezes a mixed face and blends the expressions of each donor into its zone, with the weight, size and place of its targets. Donors must still be in the scene with expressions of the same names. Without `apply=True`, nothing changes.
+
+```python
+trial = c.face_bake(neutral)
+print(trial["check"]["verdict"], trial["check"]["review"])
+c.face_bake(neutral, apply=True, name="New head",
+            expected_document_stamp=trial["document_stamp"])
+c.preview_image(neutral, path="Sheet.png", frame="face", poses=[
+    {"name": "rest", "weights": {}},
+    {"name": "blink", "weights": {"eyeBlinkLeft": 1, "eyeBlinkRight": 1}}])
+```
+
+`c.face_check(obj, reference)` measures the gap between lids and eyeballs, the opening left by a blink, the lips at rest, folded faces and the size of every expression. Each line answers `bon` or `à revoir`. `c.face_seat_lids(obj)` brings sunk lids back in front of the eyeball, at rest and in every expression. A lid is reported when it lies more than 0.2 mm behind the eyeball, so a smaller fault on a head with a wide healthy gap may pass. Look at the sheet as well.
+
+`mesh.preview_image` draws grey pictures on the processor. It does not need a graphics card.
+
+## Match photos {#photos}
+
+Link 20 to 40 pixels of a photo to points of the model, then solve its camera. The error of each landmark is in millimetres. Over 6 mm it is nearly always misplaced. Raw Unreal points look towards +Y: add `front="+y"` when loading the photo.
+
+```python
+c.photo_load(head, "Front.png", "front", pose="front")
+c.photo_mark(head, "front", [{"name": "nose", "px": [593, 760], "vertex": 1204}])  # and the others
+for view in c.photo_solve(head)["views"]:
+    print(view["name"], view["rms_mm"])
+c.photo_contour(head, "front", "jaw", line, outside="right")
+print(c.photo_measure(head, path="Gaps.png")["views"])
+trial = c.photo_fit(head, "face", lock=["eyelids"])
+c.photo_fit(head, "face", lock=["eyelids"], apply=True, expected_document_stamp=trial["document_stamp"])
+```
+
+`mesh.photo.fit_shape` finds the smoothest change that brings a zone onto the landmarks and contours. It writes the `photo_fit` target. Locked zones and the rest of the model keep their exact position. A move of more than 15 mm stops the fit and names the nearest contour or landmark.
+
+## Update a character in Unreal {#unreal-update}
+
+`mesh.export_unreal_update` changes the shape and the expressions of a skeletal mesh that already exists in Unreal, without a new import. Points keep their number. Bones, skin weights, materials and hair stay those of Unreal.
+
+The **MeshShade Update** plugin is in the installed `Unreal/MeshShadeUpdate` folder. It holds C++ and must be compiled for each Unreal version. With Unreal closed, copy it into the `Plugins` folder of the project. A C++ project compiles it when it opens. For a Blueprint project, compile it once and copy the result:
+
+```text
+Engine\Build\BatchFiles\RunUAT.bat BuildPlugin -Plugin=PATH\MeshShadeUpdate.uplugin -Package=OUTPUT -TargetPlatforms=Win64
+```
+
+Read the character in the Python console of Unreal:
+
+```python
+import meshshade_update
+meshshade_update.read("/Game/People/SK_Head", "C:/Work/Head")
+```
+
+Edit it with the SDK:
+
+```python
+head = c.invoke("mesh.surface.load", path="C:/Work/Head/surface.msf")["id"]
+c.morph_load(head, "C:/Work/Head/Morphs", format="ue27", category="FacsExpression", weight=0)
+c.export_unreal_update(head, "C:/Work/Head_new", source="C:/Work/Head")
+```
+
+Then check and write in Unreal. The second call saves the asset over the old one, so keep a copy.
+
+```python
+meshshade_update.update("/Game/People/SK_Head", "C:/Work/Head_new")
+meshshade_update.update("/Game/People/SK_Head", "C:/Work/Head_new", apply=True)
+```
+
+Every file is checked before anything is written. The update is refused when the mesh in Unreal has another number of points or is no longer at its starting position. Only LOD 0 is written. Unreal rebuilds the LODs it generated, not imported ones. Both calls also work without a window, with `UnrealEditor-Cmd.exe Project.uproject -run=pythonscript -nullrhi -script="meshshade_update.py update /Game/People/SK_Head C:/Work/Head_new"`.
 
 ## Profiles and decals {#decals}
 

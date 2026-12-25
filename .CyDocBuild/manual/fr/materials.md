@@ -5,7 +5,7 @@ description: Utiliser les couches PBR, les caches physiques et les modes de rend
 section: Manuel MeshShade
 parent: overview
 order: 5
-sourceRevision: 6
+sourceRevision: 7
 ---
 
 # Peindre, simuler et rendre
@@ -43,7 +43,7 @@ Pour Unreal, exporter un **FBX** statique via Blender avec l’usure des arêtes
 2. Fermer Unreal. Copier le dossier installé `Unreal/MeshShadeLive` dans le dossier `Plugins` du projet Unreal. Activer MeshShade Live, Python Editor Script Plugin et Editor Scripting Utilities. Préparer le parent et les textures comme indiqué plus haut. Le plugin démarre automatiquement dans l’éditeur.
 3. Dans MeshShade, utiliser **Link Unreal...** et choisir `Saved/MeshShade/Live.json` dans ce projet Unreal. Affecter une fois les instances créées sous `/Game/MeshShade/Live/MI_MeshShade_<identifiant objet>_<emplacement>`. Le plugin enregistre les changements dans ces instances dédiées après chaque modification validée. Utiliser une scène liée par projet Unreal pour éviter de réutiliser les mêmes identifiants. **Disconnect Unreal** arrête l’envoi.
 
-Les liens durent le temps de la session. Les modifications circulent dans le sens Shaderixel → MeshShade → Unreal. L’éditeur utilise les textures déjà importées. Réimporter dans Unreal les images ou la géométrie modifiées à l’extérieur. Pour automatiser, utiliser `live=true` avec `material.shaderixel_import` ou `scene.export_unreal_materials`. Sans interface, appeler `scene.sync_links` pour actualiser les liens. Utiliser `mesh.edge_mask` pour inspecter le masque.
+Les liens durent le temps de la session. Les modifications circulent dans le sens Shaderixel → MeshShade → Unreal. L’éditeur utilise les textures déjà importées. Réimporter dans Unreal les images ou la géométrie modifiées à l’extérieur, ou [mettre à jour un personnage sur place](doc:automation#unreal-update). Pour automatiser, utiliser `live=true` avec `material.shaderixel_import` ou `scene.export_unreal_materials`. Sans interface, appeler `scene.sync_links` pour actualiser les liens. Utiliser `mesh.edge_mask` pour inspecter le masque.
 
 ## Physique {#physics}
 

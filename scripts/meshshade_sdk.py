@@ -211,6 +211,12 @@ class Client:
         """Fix a face composed by zones, with expressions that follow each donor. Pass name= to keep the original."""
         return self.invoke("mesh.face.bake", id=obj, apply=apply, **options, **({"parts": parts} if parts is not None else {}))
 
+    def export_unreal_update(self, obj, path, *, source=None, reference=None, **options):
+        """Files for the MeshShadeUpdate plugin. Give source, the folder read from Unreal, or reference, the head as it was read."""
+        return self.invoke("mesh.export_unreal_update", id=obj, path=str(Path(path).resolve()), **options,
+                           **({"source": str(Path(source).resolve())} if source is not None else {}),
+                           **({"reference": reference} if reference is not None else {}))
+
     def preview_image(self, obj, *, path=None, **options):
         """Grey picture drawn on the processor, without a graphics card."""
         return self.invoke("mesh.preview_image", id=obj, **options, **({"path": str(Path(path).resolve())} if path is not None else {}))

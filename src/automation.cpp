@@ -47,7 +47,7 @@ const std::vector<Profile>& profiles() {
         {"animation", "Armatures, keyframes, morph targets and simulation.",
             {"animation.*", "rig.*", "physics.*", "mesh.morph.*", "mesh.zone.*", "mesh.photo.*", "mesh.face.*", "view.photo.*", "mesh.preview_image", "scene.import_file", "scene.export_file"}},
         {"production", "Quality control, LODs, transfers, assemblies and engine export.",
-            {"asset.*", "export.*", "quality.*", "unreal.*", "workflow.*", "socket.*", "uv.*", "mesh.generate_lods", "mesh.transfer_attributes",
+            {"asset.*", "export.*", "quality.*", "unreal.*", "workflow.*", "socket.*", "uv.*", "mesh.generate_lods", "mesh.export_unreal_update", "mesh.transfer_attributes",
              "mesh.repair_orientation", "mesh.analyze_topology", "mesh.clearance.validate", "mesh.thickness", "mesh.unwrap", "mesh.preview_image", "group.*",
              "scene.assemble", "scene.budget", "scene.check_connections", "scene.check_contacts", "support.*", "material.clean_borders", "scene.import_file", "scene.export*", "material.bake_high_to_low"}},
         {"cad", "Sketches, solids, buildings and geometry graphs.",

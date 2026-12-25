@@ -31,6 +31,11 @@
 - `mesh.face.check` contrôle un visage qui parle : écart entre les paupières et le globe, œil fermé dans un clignement, lèvres au repos, faces repliées, taille des expressions et écart à la tête de départ. Chaque ligne répond « bon » ou « à revoir ». Une paupière enfoncée est signalée avec l’œil et la profondeur.
 - `mesh.face.seat_lids` repose les paupières sur le globe au repos et dans chaque expression. Le bord revient à un écart normal, la doublure passe sous le globe et l’œil se ferme complètement. Une tête saine ne bouge presque pas.
 
+### Unreal
+
+- `mesh.export_unreal_update` écrit la forme et les expressions d’un personnage déjà présent dans Unreal. Les points gardent leur numéro. Les poids de peau, les matériaux et les cheveux ne sont pas touchés, et les os déplacés sont transmis à part.
+- Le nouveau plugin **MeshShade Update** lit le personnage pour MeshShade, contrôle la mise à jour puis l’écrit sur place, avec ou sans fenêtre. Rien n’est écrit si un seul contrôle échoue. Il contient du C++ et se compile pour chaque version d’Unreal. `MeshShadeLive` reste sans C++.
+
 ### Performances
 
 - Le contrôle des croisements ne relit que les triangles proches de l’édition. Sur une tête de 1,9 million de sommets, dix déformations locales passent d’environ 22 s à 0,5 s au plus après la première édition, avec les mêmes croisements trouvés.

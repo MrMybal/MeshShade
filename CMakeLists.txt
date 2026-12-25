@@ -148,6 +148,7 @@ if(UNIX)
 endif()
 install(FILES ${meshshade_resources} DESTINATION bin/resources)
 install(DIRECTORY unreal/MeshShadeLive DESTINATION Unreal PATTERN "__pycache__" EXCLUDE)
+install(DIRECTORY unreal/MeshShadeUpdate DESTINATION Unreal PATTERN "__pycache__" EXCLUDE)
 install(FILES scripts/unreal_instances.py DESTINATION Unreal/MeshShadeLive/Content/Python RENAME meshshade_instances.py)
 install(DIRECTORY plugins/ DESTINATION bin/resources/plugins PATTERN "__pycache__" EXCLUDE)
 if(MESHSHADE_PYTHON_RUNTIME)
@@ -233,6 +234,9 @@ if(BUILD_TESTING)
                 "$<TARGET_FILE:meshshade-cli>")
         add_test(NAME meshshade_face_check
             COMMAND "${Python3_EXECUTABLE}" -B "${PROJECT_SOURCE_DIR}/tests/face_check_test.py"
+                "$<TARGET_FILE:meshshade-cli>")
+        add_test(NAME meshshade_unreal_update
+            COMMAND "${Python3_EXECUTABLE}" -B "${PROJECT_SOURCE_DIR}/tests/unreal_update_test.py"
                 "$<TARGET_FILE:meshshade-cli>")
         add_test(NAME meshshade_ai_tools
             COMMAND "${Python3_EXECUTABLE}" -B "${PROJECT_SOURCE_DIR}/tests/ai_tools.py"

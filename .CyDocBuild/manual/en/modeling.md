@@ -5,7 +5,7 @@ description: Edit mesh components, build retopology and animate objects or rigs.
 section: MeshShade manual
 parent: overview
 order: 3
-revision: 3
+revision: 4
 ---
 
 # Model, sculpt and animate
@@ -36,4 +36,8 @@ Use `rig.refit_armature` to fit the skeleton to the new body. `mesh.rbf_fit_asse
 
 For an expression, extract the differences between the neutral and target shapes with `mesh.morph.extract_delta`. Call `mesh.morph.edit` to sculpt a single target, then call it without a name to return to the blend. [Python example for CyDNA](doc:automation#cydna)
 
-To mix faces that share the same topology, paint a mask in **Sculpt** and keep it under **Zones** with **Store mask**. **Show** displays a zone in colour and **Copy zones from** reuses the zones of another face. Under **Face**, choose a donor for each zone, then set its **Shape**, **Size** and **Place**. **Random** draws a whole face as one undo step. **Freeze face** bakes the result into the neutral mesh and keeps the expressions. [Python example for face zones](doc:automation#face-zones)
+To mix faces that share the same topology, paint a mask in **Sculpt** and keep it under **Zones** with **Store mask**. **Show** displays a zone in colour and **Copy zones from** reuses the zones of another face. Under **Face**, choose a donor for each zone, then set its **Shape**, **Size** and **Place**. **Random** draws a whole face as one undo step. **Freeze face** bakes the result into the neutral mesh. When the donors are still in the scene, it also blends their expressions into each zone. Otherwise the expressions of the neutral mesh are kept. [Python example for face zones](doc:automation#face-zones), [checks and lids](doc:automation#face-bake)
+
+Photos of the character appear in a strip at the bottom of the view once they are linked to the model. Click one to look through its camera, then compare with **Overlay**, **Half**, **Blink** or **Outline**. Orbiting returns to the free view. [Python example for photos](doc:automation#photos)
+
+A character that already exists in Unreal can receive its new shape and expressions without a new import. [Update a character in Unreal](doc:automation#unreal-update)

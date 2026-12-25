@@ -307,9 +307,68 @@ Toutes les cibles `FaceIdentity` entrent dans le nouveau repos. `without_donor` 
 |---|---|
 | `mesh.face.bake` | `parts`, `seat`, `check`, `lids`, `lips`, `eyes`, `lip_crossing_mm`, `name`, `apply` |
 
+### Envoyer le visage dans Unreal
+
+`mesh.export_unreal_update` met à jour un `SkeletalMesh` déjà présent dans Unreal, sans le réimporter. Les points gardent leur numéro. Les os, les poids de peau, les matériaux et les cheveux restent ceux d’Unreal.
+
+Un GLB complet ne remplace pas cette mise à jour. Essai fait avec Unreal 5.5 sur une tête de 1 936 599 points : Blender dédouble des points à l’export et le personnage importé en a 1 986 501, avec quatre influences par point au lieu de huit et un seul matériau.
+
+Le plugin `MeshShadeUpdate` est livré dans le dossier `Unreal`, à côté de `MeshShadeLive`. Il contient du C++ et doit être compilé pour chaque version d’Unreal. Avec Unreal fermé, copier `MeshShadeUpdate` dans le dossier `Plugins` du projet. Un projet C++ le compile à l’ouverture. Pour un projet Blueprint, le compiler une fois avec :
+
+```text
+Engine\Build\BatchFiles\RunUAT.bat BuildPlugin -Plugin=CHEMIN\MeshShadeUpdate.uplugin -Package=SORTIE -TargetPlatforms=Win64
+```
+
+1. Dans Unreal, lire le personnage. Cette étape ne le modifie pas.
+
+   ```python
+   import meshshade_update
+   meshshade_update.read("/Game/Personnages/SK_Tete", "C:/Travail/Tete")
+   ```
+
+   Le dossier reçoit `surface.msf` avec le squelette et les poids, une cible `.morph` par expression dans `Morphs`, et les tableaux bruts.
+
+2. Dans MeshShade, charger, composer, fixer, puis écrire la mise à jour :
+
+   ```python
+   tete = app.invoke("mesh.surface.load", path="C:/Travail/Tete/surface.msf")["id"]
+   app.morph_load(tete, "C:/Travail/Tete/Morphs", format="ue27", category="FacsExpression", weight=0)
+   # … zones, donneurs, app.face_bake(tete, apply=True)
+   app.export_unreal_update(tete, "C:/Travail/Tete_maj", source="C:/Travail/Tete")
+   ```
+
+3. Dans Unreal, contrôler puis écrire :
+
+   ```python
+   meshshade_update.update("/Game/Personnages/SK_Tete", "C:/Travail/Tete_maj")              # contrôle seul
+   meshshade_update.update("/Game/Personnages/SK_Tete", "C:/Travail/Tete_maj", apply=True)  # écrit et enregistre
+   ```
+
+Les deux appels Unreal fonctionnent aussi sans fenêtre ni carte graphique :
+
+```text
+UnrealEditor-Cmd.exe Projet.uproject -run=pythonscript -nullrhi -unattended -script="meshshade_update.py update /Game/Personnages/SK_Tete C:/Travail/Tete_maj"
+```
+
+Le plugin lit et contrôle tous les fichiers avant d’écrire. Il refuse un autre nombre de points, un point qui n’est plus à sa position de départ, une expression absente du personnage, un déplacement de plus de 12 cm ou une expression de plus de 8 cm. Après l’écriture, il relit le personnage et donne l’écart en millimètres. Faire une copie du personnage ou utiliser un gestionnaire de versions : l’enregistrement remplace le fichier.
+
+| Fichier | Contenu, en centimètres |
+|---|---|
+| `head.f32` | par point : position avant, position après, normale, 1 si la normale change |
+| `zone.u8` | 1 si une expression, ancienne ou nouvelle, déplace le point |
+| `<nom>.morph` | numéro du point sur 32 bits, puis déplacement |
+| `bones.f32` | seulement si des os ont bougé : numéro, rotation, position dans le repère du parent |
+| `update.json` | format et mesures. Sans lui, le plugin refuse le dossier |
+
+Dans la zone, chaque expression envoyée remplace l’ancienne. Hors de la zone, Unreal garde ses déplacements. Un os déplacé garde sa rotation, et `missing_bones` compte ceux que l’armature n’a plus : ils restent à leur place dans Unreal. Seul le LOD 0 est mis à jour : Unreal recalcule les LOD qu’il a générés, mais pas ceux qui ont été importés. À la place de `source`, `reference` accepte une copie de la tête telle qu’elle a été lue, si aucun os n’a bougé.
+
+| Opération | Paramètres principaux |
+|---|---|
+| `mesh.export_unreal_update` | `path`, `source` ou `reference`, `names`, `max_move_cm`, `max_morph_cm`, `replace` |
+
 ## Vérification
 
-Les tests CTest s’exécutent hors ligne. Le test `meshshade_character` passe par le SDK, le CLI et MCP. Le test `meshshade_face_composer` couvre les zones, le mélange par zone, la tolérance de contact et les fichiers binaires. Le test `meshshade_photo` couvre le calage, la mesure des contours, le recalage de la forme et les images grises. Le test `meshshade_face_check` couvre le contrôle du visage, les paupières et les expressions d’un visage composé. Pour tester les échanges glTF, définir `MESHSHADE_BLENDER` avant la configuration CMake. Pour comparer le pack avec le codec et l’évaluateur CPU de CyDNA, renseigner `MESHSHADE_CYDNA_SOURCE_DIR` et ajouter les installations CySkalyr et CySokl à `CMAKE_PREFIX_PATH`.
+Les tests CTest s’exécutent hors ligne. Le test `meshshade_character` passe par le SDK, le CLI et MCP. Le test `meshshade_face_composer` couvre les zones, le mélange par zone, la tolérance de contact et les fichiers binaires. Le test `meshshade_photo` couvre le calage, la mesure des contours, le recalage de la forme et les images grises. Le test `meshshade_face_check` couvre le contrôle du visage, les paupières et les expressions d’un visage composé. Le test `meshshade_unreal_update` relit les fichiers écrits pour Unreal, sans lancer Unreal. Pour tester les échanges glTF, définir `MESHSHADE_BLENDER` avant la configuration CMake. Pour comparer le pack avec le codec et l’évaluateur CPU de CyDNA, renseigner `MESHSHADE_CYDNA_SOURCE_DIR` et ajouter les installations CySkalyr et CySokl à `CMAKE_PREFIX_PATH`.
 
 Pour exercer le pilote AL03, la transmission entre processus, le lot FA16 et la reprojection sur les données locales, exécuter `python -B tests/reconstruction_integration.py CHEMIN_CLI DOSSIER_ALIEN_TRELLIS DOSSIER_TRAVAIL --bake`. Ajouter `--generate` uniquement sur un hôte équipé de TRELLIS et du détourage. Le test ne lance pas Shaderixel et n’installe aucun modèle.
 

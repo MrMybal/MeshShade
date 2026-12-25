@@ -5,7 +5,7 @@ description: Éditer les composants, reconstruire la topologie et animer objets 
 section: Manuel MeshShade
 parent: overview
 order: 3
-sourceRevision: 3
+sourceRevision: 4
 ---
 
 # Modéliser, sculpter et animer
@@ -36,4 +36,8 @@ Utilisez `rig.refit_armature` pour adapter le squelette au nouveau corps. `mesh.
 
 Pour une expression, extrayez les écarts entre la forme neutre et la forme cible avec `mesh.morph.extract_delta`. `mesh.morph.edit` isole une cible pour la sculpture. Rappelez cet outil sans nom pour revenir au mélange. [Exemple Python pour CyDNA](doc:automation#cydna)
 
-Pour mélanger des visages de même topologie, peignez un masque dans **Sculpt** et gardez-le dans **Zones** avec **Store mask**. **Show** affiche une zone en couleur et **Copy zones from** reprend les zones d’un autre visage. Dans **Face**, choisissez un donneur par zone puis réglez **Shape**, **Size** et **Place**. **Random** tire un visage entier en une seule étape d’annulation. **Freeze face** fixe le résultat dans le neutre et garde les expressions. [Exemple Python pour les zones du visage](doc:automation#face-zones)
+Pour mélanger des visages de même topologie, peignez un masque dans **Sculpt** et gardez-le dans **Zones** avec **Store mask**. **Show** affiche une zone en couleur et **Copy zones from** reprend les zones d’un autre visage. Dans **Face**, choisissez un donneur par zone puis réglez **Shape**, **Size** et **Place**. **Random** tire un visage entier en une seule étape d’annulation. **Freeze face** fixe le résultat dans le neutre. Si les donneurs sont encore dans la scène, leurs expressions sont aussi mélangées dans chaque zone. Sinon, celles du neutre sont gardées. [Exemple Python pour les zones du visage](doc:automation#face-zones), [contrôles et paupières](doc:automation#face-bake)
+
+Les photos du personnage reliées au modèle apparaissent dans une bande en bas de la vue. Cliquez sur l’une d’elles pour regarder par sa caméra, puis comparez avec **Overlay**, **Half**, **Blink** ou **Outline**. Tourner la vue ramène à la vue libre. [Exemple Python pour les photos](doc:automation#photos)
+
+Un personnage déjà présent dans Unreal peut recevoir sa nouvelle forme et ses expressions sans nouvel import. [Mettre à jour un personnage dans Unreal](doc:automation#unreal-update)

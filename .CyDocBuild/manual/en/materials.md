@@ -5,7 +5,7 @@ description: Work with PBR layers and maps, physics caches and Vulkan rendering.
 section: MeshShade manual
 parent: overview
 order: 5
-revision: 6
+revision: 7
 ---
 
 # Paint, simulate and render
@@ -43,7 +43,7 @@ For Unreal, export a static **FBX** through Blender with edge wear enabled. Set 
 2. With Unreal closed, copy the installed `Unreal/MeshShadeLive` folder into your project's `Plugins` folder. Enable MeshShade Live, Python Editor Script Plugin and Editor Scripting Utilities. Prepare the parent and textures as above. The editor plugin runs automatically.
 3. Choose **Link Unreal...** in MeshShade and select `Saved/MeshShade/Live.json` in that Unreal project. Assign each generated `/Game/MeshShade/Live/MI_MeshShade_<object ID>_<slot>` once. The plugin saves changes to these dedicated assets after each committed edit. Use one linked scene per Unreal project to avoid reusing instance IDs. **Disconnect Unreal** stops publishing edits.
 
-Links last for the current editing session. The direction is Shaderixel → MeshShade → Unreal. The editor reuses existing texture assets. Reimport externally edited images and geometry in Unreal as needed. For automation, use `live=true` with `material.shaderixel_import` or `scene.export_unreal_materials`. A headless client calls `scene.sync_links` to poll. Use `mesh.edge_mask` to inspect the mask.
+Links last for the current editing session. The direction is Shaderixel → MeshShade → Unreal. The editor reuses existing texture assets. Reimport externally edited images and geometry in Unreal as needed, or [update a character in place](doc:automation#unreal-update). For automation, use `live=true` with `material.shaderixel_import` or `scene.export_unreal_materials`. A headless client calls `scene.sync_links` to poll. Use `mesh.edge_mask` to inspect the mask.
 
 ## Physics {#physics}
 

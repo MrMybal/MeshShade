@@ -1,0 +1,17 @@
+{
+    "FileVersion": 3,
+    "Version": 1,
+    "VersionName": "0.1",
+    "FriendlyName": "MeshShade Update",
+    "Description": "Read a skeletal mesh for MeshShade, then write its new shape and morph targets back in place.",
+    "Category": "Editor",
+    "EnabledByDefault": true,
+    "CanContainContent": true,
+    "Modules": [
+        {"Name": "MeshShadeUpdate", "Type": "Editor", "LoadingPhase": "Default", "PlatformAllowList": ["Win64", "Mac", "Linux"]}
+    ],
+    "Plugins": [
+        {"Name": "PythonScriptPlugin", "Enabled": true},
+        {"Name": "EditorScriptingUtilities", "Enabled": true}
+    ]
+}
