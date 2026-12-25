@@ -351,17 +351,23 @@ def gaps(c, folder):
     near(rows[1]["joue_G"] - rows[0]["joue_G"], 2, .08)
     near(rows[1]["joue_D"] - rows[0]["joue_D"], 0, .02)
 
-    # Something behind the edge hides it, until a zone names the part whose edge was traced.
+    # An edge in front of something else still counts. Something touching it hides it, until a zone names the part that was traced.
     wall, offset = [], len(head_points)
     for x in (-.3, .3):
         for z in (1.3, 1.9):
             wall.append([x, .2, z])
     both = c.invoke("mesh.create", name="wall", positions=head_points + wall, indices=head_triangles + [offset, offset + 1, offset + 2, offset + 2, offset + 1, offset + 3])["id"]
-    c.photo_open(both, shared)
-    c.photo_contour(both, "face", "joue_G", line[:41], outside="right")
+    touching = c.invoke("mesh.create", name="touching", positions=head_points + [[x, 0, z] for x, _, z in wall], indices=c.invoke("mesh.read", id=both)["indices"])["id"]
+    for item in (both, touching):
+        c.photo_open(item, shared)
+        c.photo_contour(item, "face", "joue_G", line[:41], outside="right")
     row = c.photo_measure(both, views=["face"], contours=["joue_G"])["views"][0]["contours"][0]
+    near(row["mean_mm"], rows[0]["joue_G"], .001)
+    row = c.photo_measure(touching, views=["face"], contours=["joue_G"])["views"][0]["contours"][0]
     assert row["missed"] and not row["samples"], row
-    c.invoke("mesh.region.protect", id=both, min=[-1, -1, 1], max=[1, .15, 2], falloff=0, apply=True)
+    both = touching
+    c.invoke("mesh.clear_mask", id=both)
+    c.invoke("mesh.region.protect", id=both, min=[-.15, -1, 1.4], max=[.15, 1, 1.8], falloff=0, apply=True)
     c.zone_store(both, "tete")
     c.photo_contour(both, "face", "joue_G", zone="tete")
     row = c.photo_measure(both, views=["face"], contours=["joue_G"])["views"][0]["contours"][0]
@@ -369,6 +375,108 @@ def gaps(c, folder):
     assert c.invoke("scene.inspect")["document_stamp"] > revision
     reject("Photo", c.photo_measure, obj, contours=["absent"])
     return obj, centre
+
+
+def rim(shape, rings, sides, camera, low, high, side):
+    """Outline of the head on one side of a photo, from the furthest point of each ring."""
+    line = []
+    for i in range(1, rings):
+        ring = [project(p, camera) for p in shape[2 + (i - 1) * sides:2 + i * sides]]
+        best = max(ring, key=lambda p: side * p[0])
+        if low < 1.6 + .125 * math.cos(math.pi * i / rings) < high:
+            line.append(best)
+    return line
+
+
+def fitting(c, folder):
+    """A head brought onto the photos of another one."""
+    def wanted(p):
+        x, y, z = p
+        jaw = math.exp(-((z - 1.55) / .03) ** 2)
+        nose = math.exp(-(x / .02) ** 2 - ((z - 1.58) / .03) ** 2) if y < 0 else 0
+        return x * (1 + .05 * jaw), y - .004 * nose, z
+
+    # A light mesh has a node at each vertex. The other one is moved by fewer nodes.
+    for rings, sides in ((48, 64), (150, 200)):
+        points, triangles = head(rings=rings, sides=sides)
+        target = [list(wanted(p)) for p in points]
+        eye_points, eye_triangles = ball(.01, (.03, -.075, 1.62), 8, 12)
+        whole = points + eye_points
+        obj = c.invoke("mesh.create", name="start", positions=whole, indices=triangles + [i + len(points) for i in eye_triangles])["id"]
+        # The skull and the back stay.
+        c.invoke("mesh.region.protect", id=obj, min=[-1, -1, 1], max=[1, .02, 1.66], falloff=0, apply=True)
+        c.zone_store(obj, "visage")
+        c.invoke("mesh.clear_mask", id=obj)
+        c.invoke("mesh.region.protect", id=obj, min=[-1, -1, 1], max=[1, 1, 1.49], falloff=0, apply=True)
+        c.zone_store(obj, "menton")
+        c.invoke("mesh.clear_mask", id=obj)
+        marks = pick(points)
+        add_photos(c, obj, folder, marks, target, origin=[0, 0, 160])
+        for name in cameras:
+            c.photo_contour(obj, name, "bord", rim(target, rings, sides, cameras[name], 1.5, 1.64, 1), outside="right")
+        c.photo_contour(obj, "face", "bord_D", rim(target, rings, sides, cameras["face"], 1.5, 1.64, -1), outside="left")
+        c.photo_solve(obj)
+        before = c.photo_list(obj)
+        stamp = c.invoke("scene.inspect")["document_stamp"]
+        report = c.photo_fit(obj, "visage", stiffness=.002)
+        assert not report["applied"] and c.invoke("scene.inspect")["document_stamp"] == stamp and c.photo_list(obj) == before
+        assert report["flipped_faces"] == 0 and ("node_spacing_mm" in report) == (rings > 48) and 2 < report["max_move_mm"] < 7, report
+        for view in report["views"]:
+            assert view["landmarks_mm"]["after"] < .35 < view["landmarks_mm"]["before"], view
+            for row in view["contours"]:
+                assert row["after_mm"] < .25 and row["after_mm"] < row["before_mm"], view
+        reject("SceneChanged", c.photo_fit, obj, "visage", expected_document_stamp=stamp + 1)
+        report = c.photo_fit(obj, "visage", lock=["menton"], stiffness=.002, apply=True, expected_document_stamp=stamp)
+        assert report["applied"] and report["morph"] == "photo_fit"
+        neutral = c.invoke("mesh.read", id=obj)["positions"]
+        fitted = c.invoke("mesh.read", id=obj, evaluated=True)["positions"]
+        move = [math.dist(a, b) for a, b in zip(neutral, fitted)]
+        assert neutral == c.invoke("mesh.read", id=obj)["positions"] and max(move) > .002
+        for p, d in zip(whole, move):
+            if p[1] > .02 + 1e-6 or p[2] > 1.66 + 1e-6 or p[2] < 1.49 - 1e-6:
+                assert d == 0, (p, d)
+        tip = marks["p0"]
+        assert math.dist(fitted[tip], target[tip]) < .0015 < math.dist(neutral[tip], target[tip])
+        # The eye keeps its shape and moves with the skin around it.
+        shift = [[b - a for a, b in zip(p, q)] for p, q in zip(neutral[len(points):], fitted[len(points):])]
+        assert max(math.dist(s, shift[0]) for s in shift) < 1e-6
+        # No step and no crease where the zone ends: the displacement leaves zero slowly.
+        column = [2 + i * sides + sides // 4 for i in range(rings - 1)]
+        slope = [abs(move[a] - move[b]) / math.dist(whole[a], whole[b]) for a, b in zip(column, column[1:])]
+        first = next(i for i, s in enumerate(slope) if s > 0)
+        assert slope[first] < .15 * max(slope), (slope[first], max(slope))
+        c.morph_apply(obj, "photo_fit", 0)
+        assert c.invoke("mesh.read", id=obj, evaluated=True)["positions"] == neutral
+        # A second run starts from the shape without the first one. Undo gives the photos their cameras back.
+        assert abs(c.photo_fit(obj, "visage", lock=["menton"], stiffness=.002)["max_move_mm"] - report["max_move_mm"]) < .2
+        c.invoke("history.undo")
+        c.invoke("history.undo")
+        assert c.photo_list(obj) == before and not c.invoke("scene.inspect")["objects"][-1].get("morphs")
+    c.photo_fit(obj, "visage", lock=["menton"], stiffness=.002, output="mesh", apply=True)
+    written = c.invoke("mesh.read", id=obj)["positions"]
+    assert max(math.dist(a, b) for a, b in zip(written, fitted)) < 1e-6
+    c.invoke("history.undo")
+
+    # Only the left side is on the photo. Without asymmetry the right side follows it.
+    c.photo_mark(obj, "face", [dict(name="p18", remove=True)])
+    options = dict(views=["face"], contours=["bord"], landmarks=[], stiffness=.02, apply=True)
+    sides_of = {}
+    for keep in (0, 1):
+        c.photo_fit(obj, "visage", keep_asymmetry=keep, **options)
+        moved = c.invoke("mesh.read", id=obj, evaluated=True)["positions"]
+        ring = [2 + (rings * 6 // 10) * sides + k for k in range(sides)]
+        left, right = (max((s * (moved[i][0] - neutral[i][0]) for i in ring if s * neutral[i][0] > 0)) for s in (1, -1))
+        sides_of[keep] = left, right
+        c.invoke("history.undo")
+    assert sides_of[0][1] > .9 * sides_of[0][0] > .0005 and sides_of[1][1] < .3 * sides_of[1][0], sides_of
+    # A line traced on the wrong place is named.
+    line = [[u + 60, v] for u, v in rim(target, rings, sides, cameras["face"], 1.5, 1.64, 1)]
+    c.photo_contour(obj, "face", "bord", line)
+    message = reject("PhotoFit", c.photo_fit, obj, "visage", max_move_mm=8)
+    assert "bord" in message and "face" in message and "mm" in message, message
+    reject("PhotoFit", c.photo_fit, obj, "visage", lock=["visage"])
+    reject("Photo", c.photo_fit, obj, "visage", contours=["absent"])
+    reject("Zone", c.photo_fit, obj, "absent")
 
 
 def pictures(c, folder, obj, centre):
@@ -413,7 +521,9 @@ def main():
         client.invoke("scene.new")
         sphere = gaps(client, folder)
         pictures(client, folder, *sphere)
-    print("Photo calibration, contour gaps and processor pictures passed")
+        client.invoke("scene.new")
+        fitting(client, folder)
+    print("Photo calibration, contour gaps, fitting and processor pictures passed")
 
 
 if __name__ == "__main__":

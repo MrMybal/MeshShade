@@ -194,7 +194,24 @@ Un repère à plus de 6 mm porte `misplaced` et s’affiche en rouge. Il est pre
 
 Dans la fenêtre, la bande en bas de la vue montre les photos de l’objet sélectionné. Un clic regarde par la caméra de la photo, un second revient à la vue libre. **Overlay** superpose la photo avec l’opacité choisie, **Half** la montre sur la moitié gauche, **Blink** alterne et **Outline** ne garde que le contour du modèle. La molette et le bouton du milieu se déplacent sur la photo. Le bouton droit reprend la vue libre depuis la même place.
 
-`mesh.photo.measure` compare une ligne tracée sur la photo au bord visible du modèle, le long de la normale de la ligne et jusqu’à 16 mm. Un écart positif signifie que le modèle est trop large. `outside` indique le côté extérieur de la ligne : `left`, `right`, `up`, `down`, un vecteur ou `inside_px`, un pixel à l’intérieur du visage. Tracer la peau, pas les cheveux. `thickness_mm` retire l’épaisseur d’une barbe rase. `zone` limite la mesure à une partie du modèle quand une autre passe derrière la ligne, comme le cou ou l’oreille.
+`mesh.photo.measure` compare une ligne tracée sur la photo au bord visible le plus proche du modèle, le long de la normale de la ligne et jusqu’à 16 mm. Un écart positif signifie que le modèle est trop large. `outside` indique le côté extérieur de la ligne : `left`, `right`, `up`, `down`, un vecteur ou `inside_px`, un pixel à l’intérieur du visage. Tracer la peau, pas les cheveux. `thickness_mm` retire l’épaisseur d’une barbe rase. Un bord a le fond de la photo ou une surface nettement plus lointaine derrière lui : la mâchoire devant le cou en est un. `zone` limite la mesure à une partie du modèle quand une autre touche la ligne.
+
+`mesh.photo.fit_shape` termine le calage. Il cherche la déformation la plus lisse qui rapproche la zone des repères et des contours, sans copier la photo point par point.
+
+```python
+essai = app.photo_fit(tete, "visage", lock=["paupieres", "oreilles"])
+for vue in essai["views"]:
+    print(vue["name"], vue["landmarks_mm"], vue["contours"])
+if essai["max_move_mm"] < 12 and essai["flipped_faces"] == 0:
+    app.photo_fit(tete, "visage", lock=["paupieres", "oreilles"], apply=True,
+                  expected_document_stamp=essai["document_stamp"])
+```
+
+Le premier appel ne modifie rien. Il donne pour chaque photo l’écart quadratique moyen des repères et de chaque contour, avant et après. Lire les deux : un contour bien suivi peut éloigner les repères. `apply=true` écrit la cible `photo_fit`, réglable ensuite comme toute cible, ou change la forme neutre avec `output="mesh"`. Relancer l’opération repart de la forme sans cette cible.
+
+Les points hors de la zone, ou dans une zone de `lock`, gardent leur position exacte. Un poids de zone entre 0 et 1 freine le déplacement. Les yeux, les dents et les autres pièces fermées suivent la peau voisine sans se déformer. `stiffness` règle la douceur : 0,02 suit les traits, 0,1 ne change que les grandes formes. `keep_asymmetry` garde 45 % de la différence entre les deux côtés, car une photo de trois quarts ou de profil ne montre qu’un côté.
+
+Un déplacement de plus de 15 mm arrête le calcul et nomme le contour ou le repère le plus proche : il est presque toujours accroché au mauvais endroit. `max_move_mm` change cette limite.
 
 | Opération | Paramètres principaux |
 |---|---|
@@ -206,9 +223,10 @@ Dans la fenêtre, la bande en bas de la vue montre les photos de l’objet séle
 | `view.photo.list`, `view.photo.remove` | `view` pour supprimer |
 | `view.photo.save`, `view.photo.open` | `path` |
 | `mesh.photo.measure` | `views`, `contours`, `path`, `size` |
+| `mesh.photo.fit_shape` | `zone`, `lock`, `views`, `contours`, `landmarks`, `stiffness`, `keep_asymmetry`, `max_move_mm`, `passes`, `mirror_axis`, `plane`, `output`, `name`, `apply` |
 | `mesh.preview_image` | `views`, `size`, `side_by_side`, `frame`, `poses`, `path` |
 
-Ces opérations s’appliquent tout de suite et s’annulent. `mesh.photo.measure` et `mesh.preview_image` ne modifient rien.
+Ces opérations s’appliquent tout de suite et s’annulent, sauf `mesh.photo.fit_shape` qui demande `apply=true`. `mesh.photo.measure` et `mesh.preview_image` ne modifient rien.
 
 `mesh.preview_image` fonctionne sans carte graphique. `views` accepte `front`, `right`, `back`, `left`, `top`, `bottom`, `three_quarter` et le nom d’une photo calée. `side_by_side` ajoute la photo à côté, `frame` cadre sur une zone et `poses` donne une ligne par expression.
 
@@ -225,7 +243,7 @@ X pointe vers la gauche du sujet, Y vers l’avant et Z vers le haut. Les chemin
 
 ## Vérification
 
-Les tests CTest s’exécutent hors ligne. Le test `meshshade_character` passe par le SDK, le CLI et MCP. Le test `meshshade_face_composer` couvre les zones, le mélange par zone, la tolérance de contact et les fichiers binaires. Le test `meshshade_photo` couvre le calage, la mesure des contours et les images grises. Pour tester les échanges glTF, définir `MESHSHADE_BLENDER` avant la configuration CMake. Pour comparer le pack avec le codec et l’évaluateur CPU de CyDNA, renseigner `MESHSHADE_CYDNA_SOURCE_DIR` et ajouter les installations CySkalyr et CySokl à `CMAKE_PREFIX_PATH`.
+Les tests CTest s’exécutent hors ligne. Le test `meshshade_character` passe par le SDK, le CLI et MCP. Le test `meshshade_face_composer` couvre les zones, le mélange par zone, la tolérance de contact et les fichiers binaires. Le test `meshshade_photo` couvre le calage, la mesure des contours, le recalage de la forme et les images grises. Pour tester les échanges glTF, définir `MESHSHADE_BLENDER` avant la configuration CMake. Pour comparer le pack avec le codec et l’évaluateur CPU de CyDNA, renseigner `MESHSHADE_CYDNA_SOURCE_DIR` et ajouter les installations CySkalyr et CySokl à `CMAKE_PREFIX_PATH`.
 
 Pour exercer le pilote AL03, la transmission entre processus, le lot FA16 et la reprojection sur les données locales, exécuter `python -B tests/reconstruction_integration.py CHEMIN_CLI DOSSIER_ALIEN_TRELLIS DOSSIER_TRAVAIL --bake`. Ajouter `--generate` uniquement sur un hôte équipé de TRELLIS et du détourage. Le test ne lance pas Shaderixel et n’installe aucun modèle.
 

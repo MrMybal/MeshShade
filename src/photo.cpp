@@ -412,7 +412,12 @@ ContourGap measure_contour(const Mesh& mesh, std::span<const ScreenPoint> points
         auto& list = grid[std::min(rows - 1, std::size_t(std::max(0., p.y))) * columns + std::min(columns - 1, std::size_t(std::max(0., p.x)))];
         if (list.empty() || list.back() != i) list.push_back(i);
     }
-    struct Cut { double start{}, end{}; std::uint32_t triangle{}; dvec3 weights{}; };
+    struct Cut {
+        double start{}, end{}, near_start{}, near_end{};
+        std::uint32_t triangle{};
+        dvec3 weights{}; // At the end.
+        double near(double at) const { return end > start ? glm::mix(near_start, near_end, std::clamp((at - start) / (end - start), 0., 1.)) : near_end; }
+    };
     std::vector<std::vector<Cut>> cuts(result.samples.size());
     std::mutex merge;
     parallel_blocks(mesh.indices.size() / 3, 4096, [&](std::size_t begin, std::size_t end) {
@@ -438,10 +443,11 @@ ContourGap measure_contour(const Mesh& mesh, std::span<const ScreenPoint> points
                     across[k] = sample.normal.x * d.y - sample.normal.y * d.x;
                     t_at[k] = glm::dot(sample.normal, d);
                 }
-                Cut cut{std::numeric_limits<double>::max(), std::numeric_limits<double>::lowest(), static_cast<std::uint32_t>(i), {}};
+                Cut cut{std::numeric_limits<double>::max(), std::numeric_limits<double>::lowest(), 0, 0, static_cast<std::uint32_t>(i), {}};
                 const auto visit = [&](double at, dvec3 weights) {
-                    cut.start = std::min(cut.start, at);
-                    if (at > cut.end) cut.end = at, cut.weights = weights;
+                    const double near = weights.x * p[0].z + weights.y * p[1].z + weights.z * p[2].z;
+                    if (at < cut.start) cut.start = at, cut.near_start = near;
+                    if (at > cut.end) cut.end = at, cut.near_end = near, cut.weights = weights;
                 };
                 for (int k = 0; k < 3; ++k) {
                     const int o = (k + 1) % 3;
@@ -467,17 +473,20 @@ ContourGap measure_contour(const Mesh& mesh, std::span<const ScreenPoint> points
     for (std::size_t i = 0; i < cuts.size(); ++i) {
         auto& list = cuts[i];
         std::ranges::sort(list, [](const Cut& a, const Cut& b) { return std::tie(a.start, a.triangle) < std::tie(b.start, b.triangle); });
-        // Join touching triangles. A run that leaves the band has no edge here, so the one before it counts.
+        // A visible edge has nothing in front of it and, just outside, nothing or a surface much further away: the
+        // jaw ends on the background or over the neck. The one closest to the traced line counts.
+        constexpr double hidden = .05, jump = .8; // Centimetres.
         const Cut* best = nullptr;
-        const Cut* last = nullptr;
         for (const auto& cut : list) {
-            if (last && cut.start > last->end + .25) {
-                if (last->end <= reach) best = last;
-                last = nullptr;
-            }
-            if (!last || cut.end > last->end) last = &cut;
+            if (std::abs(cut.end) > reach || (best && std::abs(cut.end) >= std::abs(best->end))) continue;
+            const double depth = 1 / cut.near_end, from = cut.end + .02, to = cut.end + .25;
+            const bool edge = std::ranges::none_of(list, [&](const Cut& other) {
+                if (other.end < cut.end || other.start > to) return false;
+                if (other.start <= cut.end && 1 / other.near(cut.end) < depth - hidden) return true;
+                return other.end >= from && 1 / other.near(std::max(from, other.start)) < depth + jump;
+            });
+            if (edge) best = &cut;
         }
-        if (last && last->end <= reach) best = last;
         auto& sample = result.samples[i];
         sample.length = sample_mm;
         if (!best) {

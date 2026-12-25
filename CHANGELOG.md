@@ -16,6 +16,7 @@
 - `view.photo.load`, `view.photo.mark` et `view.photo.solve` retrouvent la caméra d’une photo à partir de repères posés sur le modèle. L’erreur de chaque repère est donnée en millimètres. `identity` cherche en même temps les poids de cibles `FaceIdentity`.
 - Dans la vue, une bande de vignettes montre les photos de l’objet. Un clic regarde par la caméra de la photo, superposée, en moitié-moitié, en clignotement ou en contour. Tourner la vue quitte la photo sans saut. Un repère à plus de 6 mm s’affiche en rouge.
 - `mesh.photo.measure` mesure en millimètres l’écart entre les contours tracés avec `view.photo.contour` et le bord du modèle, avec son signe.
+- `mesh.photo.fit_shape` cherche la déformation la plus lisse qui amène une zone sur les repères et les contours, puis affine les caméras. Le résultat est une cible `FaceIdentity` ou un nouveau maillage. Les zones verrouillées et le reste du modèle ne bougent pas. 5 s pour 3,9 millions de triangles.
 - `view.photo.save` et `view.photo.open` échangent un fichier `meshshade.photo_views.v1`. Les photos s’enregistrent aussi dans le projet.
 - `render.image` passe par la caméra de la photo affichée.
 - `mesh.preview_image` dessine une image grise sur le processeur, sans Vulkan : 0,5 s pour 3,9 millions de triangles en 1100 × 1100.

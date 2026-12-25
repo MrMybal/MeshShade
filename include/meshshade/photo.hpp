@@ -5,6 +5,7 @@
 #include "meshshade/raster.hpp"
 #include <glm/mat3x3.hpp>
 #include <glm/mat4x4.hpp>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <string>
@@ -135,11 +136,41 @@ struct ContourOptions {
     double reach = 16;                 // Millimetres searched on each side.
     double spacing = 1;                // Millimetres between two samples.
 };
-// Distance between a traced line and the outer edge of the model, along the normal of the line.
+// Distance between a traced line and the closest visible edge of the model, along the normal of the line.
+// An edge has the background or a much deeper surface behind it.
 // Zone is empty or holds one weight per vertex. Triangles outside it are ignored.
 ContourGap measure_contour(const Mesh& mesh, std::span<const ScreenPoint> points, const PhotoProjection& projection,
                            const PhotoContour& contour, std::span<const float> zone, const ContourOptions& options,
                            const cymcp::Cancellation& cancellation);
+
+// Smoothest displacement that brings the model onto the landmarks and the traced contours.
+struct PhotoFitOptions {
+    double stiffness = .02;            // Larger is smoother and less exact.
+    double keep_asymmetry = .45;       // Part of the difference between the two sides that is kept.
+    double max_move = 15;              // Millimetres. A larger displacement means a contour on the wrong place.
+    int passes = 6;
+    int mirror_axis = 0;
+    float plane = 0;                   // Of the symmetry, in local metres.
+    std::vector<std::string> contours; // Names to follow. Empty follows every one of the chosen photos.
+    std::optional<std::vector<std::string>> landmarks;
+};
+struct PhotoFit {
+    struct Row { std::string name; double before{}, after{}; };
+    struct View {
+        std::string name;
+        double landmarks_before{}, landmarks_after{}; // Root mean squares in millimetres.
+        std::vector<Row> contours;
+    };
+    std::vector<glm::vec3> moves;      // One a vertex, in metres.
+    std::vector<View> views;
+    std::size_t nodes{}, constraints{}, flipped_faces{};
+    double spacing_mm{}, max_move_mm{}, mean_move_mm{};
+};
+// Freedom holds one value a vertex, 0 for the ones that stay. The cameras of the chosen photos are refined.
+// zone_of gives the weights of the part a contour is limited to.
+PhotoFit fit_photos(PhotoSet& set, std::span<const std::size_t> views, const Mesh& mesh, std::span<const float> freedom,
+                    const std::function<std::vector<float>(const std::string&)>& zone_of, const PhotoFitOptions& options,
+                    const cymcp::Cancellation& cancellation);
 
 cymcp::Json describe_photos(const PhotoSet& set);
 PhotoSet read_photos(const cymcp::Json& data, std::size_t vertices);

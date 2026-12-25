@@ -354,6 +354,87 @@ void Session::register_photo() {
             if (cells.empty()) throw Error("Photo", "Trace a contour first with view.photo.contour");
             return picture_reply(std::move(result), tile(cells, labels, static_cast<int>(std::ceil(std::sqrt(double(cells.size()))))), p);
         });
+    fields = Json{{"apply",flag},{"expected_document_stamp",{{"type","integer"},{"minimum",0}}}};
+    fields["views"] = names;
+    fields["contours"] = names;
+    fields["landmarks"] = {{"type","array"},{"maxItems",max_photo_marks},{"items",photo_name_schema},{"description","Landmarks to follow. Default all of them, an empty list none."}};
+    fields["zone"] = {{"type","string"},{"minLength",1},{"maxLength",128},{"description","Part that may move, following its weights. Default the whole model."}};
+    fields["lock"] = {{"type","array"},{"maxItems",64},{"items",morph_name_schema},{"description","Zones that never move, for example the eyes."}};
+    fields["stiffness"] = {{"type","number"},{"minimum",1e-6},{"maximum",1e6},{"description","Default 0.02. Larger is smoother and less exact."}};
+    fields["keep_asymmetry"] = {{"type","number"},{"minimum",0},{"maximum",1},{"description","Part of the asymmetry of the photos to keep, default 0.45."}};
+    fields["max_move_mm"] = {{"type","number"},{"minimum",.001},{"maximum",1e6},{"description","Default 15. A larger displacement stops with the name of the nearest contour."}};
+    fields["passes"] = {{"type","integer"},{"minimum",1},{"maximum",50}};
+    fields["output"] = {{"enum",{"morph","mesh"}},{"description","morph, the default, writes a FaceIdentity target. mesh changes the neutral shape."}};
+    fields["name"] = morph_name_schema;
+    fields["mirror_axis"] = {{"enum",{"X","Y"}}};
+    fields["plane"] = numeric(-100000,100000);
+    add("mesh.photo.fit_shape", "Find the smoothest displacement that brings a zone onto the landmarks and contours of calibrated photos, and refine their cameras. "
+        "Preview by default, with the gaps before and after. apply=true writes a morph named photo_fit, or the mesh. Everything outside the zone stays.",
+        fields, {}, false, [this](const Json& p, const cymcp::CallContext& context) {
+            auto next = snapshot();
+            if (next.document_stamp != p.value("expected_document_stamp", next.document_stamp)) throw Error("SceneChanged", "Repeat the preview");
+            auto& obj = find_object(next, p);
+            if (obj.instance_of || obj.decal || obj.design || obj.lod_of || !obj.sculpt_levels.empty() || obj.modifiers)
+                throw Error("PhotoFit", "Use an independent, baked mesh");
+            if (!obj.morph_edit.empty()) throw Error("PhotoFit", "Leave morph editing first with mesh.morph.edit");
+            auto set = photos_of(obj);
+            const auto n = obj.mesh->vertices.size();
+            auto freedom = p.contains("zone") ? zone_weights(find_zone(obj, p.at("zone")), n) : std::vector<float>(n, 1.f);
+            for (const auto& name : p.value("lock", std::vector<std::string>{}))
+                for (const auto& v : *find_zone(obj, name).values) if (v.value > 0) freedom[v.vertex] = 0;
+            PhotoFitOptions options;
+            options.stiffness = p.value("stiffness", options.stiffness);
+            options.keep_asymmetry = p.value("keep_asymmetry", options.keep_asymmetry);
+            options.max_move = p.value("max_move_mm", options.max_move);
+            options.passes = p.value("passes", options.passes);
+            options.mirror_axis = p.value("mirror_axis","X") == "Y" ? 1 : 0;
+            options.plane = p.value("plane", 0.f);
+            const auto views = solved_photos(set, p);
+            const auto known = [&](const std::vector<std::string>& wanted, auto list, const char* what) {
+                for (const auto& name : wanted) if (std::ranges::none_of(views, [&](auto v) {
+                    return std::ranges::any_of(set.views[v].*list, [&](const auto& item) { return item.name == name; });
+                })) throw Error("Photo", std::string("Unknown ") + what + ": " + name);
+            };
+            if (p.contains("contours")) known(options.contours = p.at("contours").get<std::vector<std::string>>(), &PhotoView::contours, "contour");
+            if (p.contains("landmarks")) known(*(options.landmarks = p.at("landmarks").get<std::vector<std::string>>()), &PhotoView::landmarks, "landmark");
+            // A repeated fit starts again from the shape without the previous one.
+            const auto name = p.value("name", std::string("photo_fit"));
+            auto others = obj.morphs;
+            std::erase_if(others, [&](const auto& morph) { return morph.name == name; });
+            const auto start = apply_morphs(*obj.mesh, others);
+            PhotoFit fit;
+            try {
+                fit = fit_photos(set, views, start, freedom, [&](const std::string& zone) { return zone_weights(find_zone(obj, zone), n); }, options, context.cancellation);
+            } catch (const std::invalid_argument& e) { throw Error("PhotoFit", e.what()); }
+
+            Json result{{"id",obj.id},{"document_stamp",next.document_stamp},{"max_move_mm",fit.max_move_mm},{"mean_move_mm",fit.mean_move_mm},
+                {"flipped_faces",fit.flipped_faces},{"nodes",fit.nodes},{"constraints",fit.constraints},{"views",Json::array()},{"applied",false}};
+            if (fit.spacing_mm > 0) result["node_spacing_mm"] = fit.spacing_mm;
+            for (const auto& view : fit.views) {
+                Json entry{{"name",view.name},{"landmarks_mm",{{"before",view.landmarks_before},{"after",view.landmarks_after}}},{"contours",Json::array()}};
+                for (const auto& row : view.contours) entry["contours"].push_back({{"name",row.name},{"before_mm",row.before},{"after_mm",row.after}});
+                result["views"].push_back(std::move(entry));
+            }
+            if (!p.value("apply",false)) return result;
+            std::vector<MorphDelta> moves;
+            for (std::uint32_t i = 0; i < n; ++i) if (fit.moves[i] != vec3(0)) moves.push_back({i, fit.moves[i], {}});
+            MorphTarget morph{name, 1.f, std::make_shared<std::vector<MorphDelta>>(MorphShading(*obj.mesh).complete(moves)), "FaceIdentity"};
+            if (p.value("output","morph") == "mesh") {
+                obj.mesh = std::make_shared<Mesh>(apply_morphs(*obj.mesh, std::span(&morph, 1)));
+                obj.morphs = std::move(others);
+                keep_edited_mesh(obj);
+            } else {
+                store_morph(obj, std::move(morph));
+                result["morph"] = name;
+            }
+            obj.photos = std::make_shared<const PhotoSet>(std::move(set));
+            result["applied"] = true;
+            context.cancellation.check();
+            std::lock_guard lock(mutex_);
+            if (scene_.revision != next.revision) throw Error("SceneChanged", "Repeat the preview");
+            commit(std::move(next));
+            return result;
+        });
     fields = pictures;
     fields["views"] = {{"type","array"},{"minItems",1},{"maxItems",16},{"items",photo_name_schema},
         {"description","Calibrated photos, or front, right, back, left, top, bottom and three_quarter. Default every calibrated photo, else front, three_quarter and right."}};

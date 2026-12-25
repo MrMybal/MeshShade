@@ -71,7 +71,7 @@
             "mesh.morph.extract_delta","mesh.morph.extract_zone","mesh.morph.apply","mesh.morph.save","mesh.morph.load","mesh.morph.freeze","mesh.morph.export_cydna",
             "mesh.zone.store","mesh.zone.load","mesh.zone.list","mesh.zone.remove","mesh.zone.copy",
             "view.photo.load","view.photo.mark","view.photo.contour","view.photo.solve","view.photo.open","view.photo.save",
-            "mesh.photo.measure","mesh.preview_image",
+            "mesh.photo.measure","mesh.photo.fit_shape","mesh.preview_image",
             "mesh.organic","mesh.organic.variants","mesh.organic.bridge","mesh.compare_views","material.adaptive_project",
             "ai.mesh.patch","mesh.generate_lods","unreal.prepare","ai.scheduler.inspect"}}}},{"args",{{"type","object"}}}}}};
     const auto node=arguments({{"key",profile_name},{"op",stage.at("properties").at("op")},{"args",{{"type","object"}}},
