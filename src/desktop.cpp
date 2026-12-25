@@ -5,6 +5,7 @@
 #include "path_scene.hpp"
 #include "workspaces.hpp"
 #include "meshshade/automation.hpp"
+#include "meshshade/preview.hpp"
 #include "meshshade/surface.hpp"
 #include "meshshade/workers.hpp"
 #include "meshshade/textures.hpp"
@@ -51,6 +52,7 @@
 #include <limits>
 #include <map>
 #include <random>
+#include <set>
 #include <unordered_map>
 #include <utility>
 
@@ -1405,6 +1407,7 @@ struct Editor {
 
 #include "desktop_modules.inl"
 #include "desktop_face.inl"
+#include "desktop_photo.inl"
 #include "desktop_inspector.inl"
 #include "desktop_gizmo.inl"
 #include "desktop_layers.inl"
@@ -1443,9 +1446,11 @@ struct Editor {
     }
 
     ViewCamera viewport(const ViewRect& rect, const Scene& scene, const Object* selection, float pressure) {
-        const ViewportState before = orbit;
+        ViewportState before = orbit;
         move_preview.reset();
-        const auto camera = [&] { return orbit.view(rect.width / std::max(1.0f, rect.height)); };
+        const float aspect = rect.width / std::max(1.0f, rect.height);
+        auto photo = photo_frame(scene, orbit, aspect);
+        const auto camera = [&] { return photo ? ViewCamera{photo->eye, photo->clip, false} : orbit.view(aspect); };
         panel("##viewport", {rect.x, rect.y}, {rect.width, rect.height},
               ImGuiWindowFlags_NoBackground | ImGuiWindowFlags_NoScrollbar);
         // The transparent interaction surface must stay behind the two floating
@@ -1460,21 +1465,35 @@ struct Editor {
         if (over && !moving && ImGui::IsMouseClicked(ImGuiMouseButton_Middle)) panning = true;
         if (!ImGui::IsMouseDown(ImGuiMouseButton_Right)) orbiting = false;
         if (!ImGui::IsMouseDown(ImGuiMouseButton_Middle)) panning = false;
+        if (photo) {
+            const bool framed = !moving && !io.KeyCtrl && !io.WantTextInput && !ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopupId) &&
+                ImGui::IsKeyPressed(ImGuiKey_F);
+            if (framed || (orbiting && (io.MouseDelta.x != 0 || io.MouseDelta.y != 0))) {
+                leave_photo(rect, *photo);
+                photo.reset();
+            } else {
+                move_photo(rect, *photo, over && !moving);
+                before = orbit;
+                photo = photo_frame(scene, orbit, aspect);
+            }
+        }
+        photo_shown = photo.has_value();
         if (orbiting) {
             orbit.yaw = std::remainder(orbit.yaw - io.MouseDelta.x * 0.008f, 6.2831853f);
             orbit.pitch = std::clamp(orbit.pitch + io.MouseDelta.y * 0.008f, -1.53f, 1.53f);
         }
-        if (panning) {
+        if (panning && !photo) {
             const auto forward = glm::normalize(orbit.target - camera().eye);
             const auto side = glm::normalize(glm::cross(forward, vec3{0, 0, 1}));
             const auto up = glm::cross(side, forward);
             orbit.target += (up * io.MouseDelta.y - side * io.MouseDelta.x) * (orbit.distance * 0.0018f);
         }
-        if (over && !moving) orbit.distance = std::clamp(orbit.distance * std::exp(-io.MouseWheel * 0.14f), 0.15f, 500.f);
+        if (over && !moving && !photo) orbit.distance = std::clamp(orbit.distance * std::exp(-io.MouseWheel * 0.14f), 0.15f, 500.f);
         if (!moving && !io.KeyCtrl && !io.WantTextInput && !ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopupId) &&
             ImGui::IsKeyPressed(ImGuiKey_F)) orbit.frame(selection);
         save_camera(before);
         const auto view = camera();
+        if (photo) draw_photo(rect, *photo, scene);
         if (mode != Mode::model || !selection || selection->design || !workspaces.selection_mode() ||
             io.AppFocusLost || ImGui::IsKeyPressed(ImGuiKey_Escape)) {
             box_selecting = false;
@@ -1632,14 +1651,21 @@ struct Editor {
             }, move_preview && move_preview->object == selection->id ? move_preview->mesh.get() : nullptr);
         }
         if (mode == Mode::sculpt && over && !orbiting && !panning) {
-            const float radius = std::clamp(brush_radius / orbit.distance * rect.height * 1.49f, 5.0f, 240.0f);
+            const float pixels = photo ? static_cast<float>(100 * photo->photo->camera.scale / (photo->window[2] - photo->window[0])) * rect.width :
+                rect.height * 1.49f / orbit.distance;
+            const float radius = std::clamp(brush_radius * pixels, 5.0f, 240.0f);
             draw->AddCircle(io.MousePos, radius, cyui::palette().accent, 48, 1.3f);
         }
         if (stroke_overlay.size() > 1)
             draw->AddPolyline(stroke_overlay.data(), static_cast<int>(stroke_overlay.size()),
                               cyui::palette().accent, 0, 1.7f);
         const ImVec2 center{rect.x + rect.width - 47, rect.y + rect.height - 44};
-        const auto basis = glm::lookAtRH(view.eye, orbit.target, vec3(0, 0, 1));
+        auto basis = glm::lookAtRH(view.eye, orbit.target, vec3(0, 0, 1));
+        if (photo) {
+            const auto ray = [&](float x, float y) { return pointer_ray(rect, view, {rect.x + rect.width * x, rect.y + rect.height * y}); };
+            const auto right = glm::normalize(ray(.55f, .5f) - ray(.45f, .5f)), up = glm::normalize(ray(.5f, .45f) - ray(.5f, .55f));
+            for (int i = 0; i < 3; ++i) basis[i] = glm::vec4(right[i], up[i], 0, 0);
+        }
         const std::array colors{cyui::rgb(0xe6767d), cyui::rgb(0x70d9ad), cyui::rgb(0x82b7fa)};
         const auto& p = cyui::palette();
         draw->AddCircleFilled(center, 28, cyui::alpha(p.bg0, .79f), 40);
@@ -1688,7 +1714,8 @@ struct Editor {
         activity.height = height;
         // Hover delays, tooltips and transitions settle within a second.
         bool due = now - activity.last_change < 1 || converging;
-        bool working = file_job.valid() || reconstruction_job.valid() || cyveyl_busy || updates.busy() || io.WantTextInput;
+        bool working = file_job.valid() || reconstruction_job.valid() || cyveyl_busy || updates.busy() || io.WantTextInput ||
+            photo_pictures.busy() || (photo_shown && view.photo.mode == "blink");
 #ifdef MESHSHADE_HAS_AI
         working |= assistant_job.valid();
 #endif
@@ -1759,8 +1786,9 @@ int execute_render(const std::filesystem::path& resources, const std::filesystem
             Camera camera;
             static_cast<ViewportState&>(camera) = session.viewport();
             request.path = path_of(target.at("path"));
-            return VulkanViewport::render_file(resources, scene,
-                camera.view(static_cast<float>(request.width) / static_cast<float>(request.height)), request);
+            const auto aspect = static_cast<float>(request.width) / static_cast<float>(request.height);
+            const auto photo = photo_frame(scene, camera, aspect);
+            return VulkanViewport::render_file(resources, scene, photo ? ViewCamera{photo->eye, photo->clip, false} : camera.view(aspect), request);
         };
         if (options.contains("views")) {
             auto results = Json::array();
@@ -2027,6 +2055,8 @@ int meshshade::run_desktop(const std::vector<std::string>& args, const std::file
                 const auto& event = replay[input_index++];
                 auto& input = ImGui::GetIO();
                 if (event.contains("mouse")) input.AddMousePosEvent(event["mouse"][0].get<float>(), event["mouse"][1].get<float>());
+                if (event.contains("right")) input.AddMouseButtonEvent(ImGuiMouseButton_Right, event["right"].get<bool>());
+                if (event.contains("wheel")) input.AddMouseWheelEvent(0, event["wheel"].get<float>());
                 if (event.contains("left")) input.AddMouseButtonEvent(ImGuiMouseButton_Left, event["left"].get<bool>());
                 if (event.contains("ctrl")) input.AddKeyEvent(ImGuiMod_Ctrl, event["ctrl"].get<bool>());
                 if (event.contains("shift")) input.AddKeyEvent(ImGuiMod_Shift, event["shift"].get<bool>());
@@ -2156,12 +2186,16 @@ int meshshade::run_desktop(const std::vector<std::string>& args, const std::file
                 editor.properties({dock_x, top + scene_height}, {right, body - scene_height}, object, scene);
             if (split_uv || uv_only) editor.uv_panel({canvas.x + (uv_only ? 0 : model_width), canvas.y,
                 uv_only ? center_width : center_width - model_width, canvas.height}, object, scene, tablet.value());
+            editor.wait_pictures = smoke && rendered + 1 == smoke;
             const auto display_selection = std::ranges::find(displayed.objects, scene.selected, &Object::id);
             const auto camera = welcome || uv_only ? editor.orbit.view(center_width / body) :
                 editor.viewport(rect, displayed, display_selection == displayed.objects.end() ? nullptr : &*display_selection,
                                 tablet.value());
             if (welcome) editor.welcome_screen(rect);
-            else if (!uv_only) editor.viewport_toolbar(rect, path_available);
+            else if (!uv_only) {
+                editor.photo_strip(rect, displayed);
+                editor.viewport_toolbar(rect, path_available);
+            }
             if (shelf_height > 0) editor.paint_material_shelf({canvas.x, canvas.y + canvas.height, canvas.width, shelf_height});
             if (timeline_height > 0 && editor.mode == Mode::physics) editor.physics_timeline(rect, timeline_height, scene);
             if (timeline_height > 0 && editor.mode == Mode::animation)
@@ -2181,7 +2215,7 @@ int meshshade::run_desktop(const std::vector<std::string>& args, const std::file
                 editor.split_control("##scene-resize", {dock_x + 3, top + scene_height - 3}, {right - 3, 6}, true, body,
                                      width, scene_height / body);
             const bool show_cyveyl = cyveyl_preview.draw(session,displayed,editor.orbit,rect,
-                editor.cyveyl_available && editor.orbit.cyveyl_preview && !uv_only && !welcome &&
+                editor.cyveyl_available && editor.orbit.cyveyl_preview && !uv_only && !welcome && !editor.photo_shown &&
                 !editor.inspector.preview_surface && !editor.move_preview && !editor.simulation_playing &&
                 !editor.animation_playing && !(editor.mode == Mode::animation && editor.rig_preview_bone) &&
                 triangles>0,smoke && rendered+1==smoke,editor.error);

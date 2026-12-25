@@ -170,9 +170,62 @@ Les cibles s’enregistrent avec `mesh.morph.save` dans un fichier MSMORPH1 lié
 
 Les fichiers sont en petit-boutiste. MSMORPH1 commence par les 8 caractères `MSMORPH1`, le nombre de sommets (uint64), l’empreinte des triangles (uint64) et le nombre de cibles (uint32). Chaque cible contient son nom et sa catégorie, précédés de leur longueur (uint32), son poids (float32), le type de normale (uint32, 0 sans, 1 sur 4 octets, 2 exacte), le nombre de lignes (uint64) et les lignes. L’empreinte est la somme modulo 2^64 de `(indice + 1) × ((rang + 1) × 0x9E3779B97F4A7C15 | 1)` sur tous les coins de triangle. MSF1 version 5 ajoute aux positions et aux triangles des blocs `UV0 `, `NORM`, `ZONE`, `MORF` et `SKIN`, chacun précédé de sa taille (uint64). Un lecteur peut sauter les blocs qu’il ne connaît pas.
 
+### Caler le modèle sur des photos
+
+La caméra d’une photo se retrouve à partir de 20 à 40 repères visibles : coins des yeux, bout du nez, coins de la bouche, menton, oreille. Chaque repère relie un pixel de la photo à un point du modèle. Les coordonnées de pixels partent du coin haut gauche.
+
+```python
+app.photo_load(tete, "face.png", "face", pose="front")
+app.photo_load(tete, "profil.png", "profil", pose="profile")
+app.photo_mark(tete, "face", [dict(name="nez", px=[593, 760], vertex=1204)])
+r = app.photo_solve(tete)                        # ou identity=["forme_01", "forme_02"]
+for vue in r["views"]:
+    print(vue["name"], vue["rms_mm"], [e for e in vue["errors"] if e.get("misplaced")])
+app.photo_contour(tete, "face", "machoire", ligne, outside="right", thickness_mm=1)
+print(app.photo_measure(tete, path="ecarts.png")["views"])
+app.photo_show(tete, "face", mode="outline")
+```
+
+`pose` fixe le lacet attendu : `front`, `three_quarter` ou `profile`. `yaw`, `yaw_tolerance` et `distance` le règlent à la main. Un modèle tourné vers -Y, comme ceux que MeshShade importe, garde `front="-y"`. Des points Unreal bruts regardent vers +Y : passer `front="+y"`.
+
+Si le visage est loin de la photo, caler la caméra seule donne un résultat faux. `identity` cherche alors la caméra et les poids d’une liste de cibles `FaceIdentity`, rappelés vers zéro par `pull`.
+
+Un repère à plus de 6 mm porte `misplaced` et s’affiche en rouge. Il est presque toujours mal posé.
+
+Dans la fenêtre, la bande en bas de la vue montre les photos de l’objet sélectionné. Un clic regarde par la caméra de la photo, un second revient à la vue libre. **Overlay** superpose la photo avec l’opacité choisie, **Half** la montre sur la moitié gauche, **Blink** alterne et **Outline** ne garde que le contour du modèle. La molette et le bouton du milieu se déplacent sur la photo. Le bouton droit reprend la vue libre depuis la même place.
+
+`mesh.photo.measure` compare une ligne tracée sur la photo au bord visible du modèle, le long de la normale de la ligne et jusqu’à 16 mm. Un écart positif signifie que le modèle est trop large. `outside` indique le côté extérieur de la ligne : `left`, `right`, `up`, `down`, un vecteur ou `inside_px`, un pixel à l’intérieur du visage. Tracer la peau, pas les cheveux. `thickness_mm` retire l’épaisseur d’une barbe rase. `zone` limite la mesure à une partie du modèle quand une autre passe derrière la ligne, comme le cou ou l’oreille.
+
+| Opération | Paramètres principaux |
+|---|---|
+| `view.photo.load` | `path`, `name`, `pose`, `yaw`, `yaw_tolerance`, `distance`, `origin`, `pivot`, `front` |
+| `view.photo.mark` | `view`, `marks` : `name`, `px`, et `vertex`, `position` ou `vertices` avec `weights` |
+| `view.photo.contour` | `view`, `name`, `px`, `outside` ou `inside_px`, `thickness_mm`, `zone` |
+| `view.photo.solve` | `views`, `identity`, `pull` |
+| `view.photo.show` | `view`, `mode`, `opacity`, `zoom`, `centre` |
+| `view.photo.list`, `view.photo.remove` | `view` pour supprimer |
+| `view.photo.save`, `view.photo.open` | `path` |
+| `mesh.photo.measure` | `views`, `contours`, `path`, `size` |
+| `mesh.preview_image` | `views`, `size`, `side_by_side`, `frame`, `poses`, `path` |
+
+Ces opérations s’appliquent tout de suite et s’annulent. `mesh.photo.measure` et `mesh.preview_image` ne modifient rien.
+
+`mesh.preview_image` fonctionne sans carte graphique. `views` accepte `front`, `right`, `back`, `left`, `top`, `bottom`, `three_quarter` et le nom d’une photo calée. `side_by_side` ajoute la photo à côté, `frame` cadre sur une zone et `poses` donne une ligne par expression.
+
+Le fichier `meshshade.photo_views.v1` est en centimètres et en radians. Pour un point X, en lignes, avec `R = Rz(yaw)ᵀ · Rx(pitch)ᵀ · Ry(roll)ᵀ` :
+
+```text
+q = (X − origin − pivot) · R
+k = px_per_cm / (1 − q.y / distance_cm)
+u = centre_px[0] + k · q.x
+v = centre_px[1] − k · q.z
+```
+
+X pointe vers la gauche du sujet, Y vers l’avant et Z vers le haut. Les chemins des images sont relatifs au fichier.
+
 ## Vérification
 
-Les tests CTest s’exécutent hors ligne. Le test `meshshade_character` passe par le SDK, le CLI et MCP. Le test `meshshade_face_composer` couvre les zones, le mélange par zone, la tolérance de contact et les fichiers binaires. Pour tester les échanges glTF, définir `MESHSHADE_BLENDER` avant la configuration CMake. Pour comparer le pack avec le codec et l’évaluateur CPU de CyDNA, renseigner `MESHSHADE_CYDNA_SOURCE_DIR` et ajouter les installations CySkalyr et CySokl à `CMAKE_PREFIX_PATH`.
+Les tests CTest s’exécutent hors ligne. Le test `meshshade_character` passe par le SDK, le CLI et MCP. Le test `meshshade_face_composer` couvre les zones, le mélange par zone, la tolérance de contact et les fichiers binaires. Le test `meshshade_photo` couvre le calage, la mesure des contours et les images grises. Pour tester les échanges glTF, définir `MESHSHADE_BLENDER` avant la configuration CMake. Pour comparer le pack avec le codec et l’évaluateur CPU de CyDNA, renseigner `MESHSHADE_CYDNA_SOURCE_DIR` et ajouter les installations CySkalyr et CySokl à `CMAKE_PREFIX_PATH`.
 
 Pour exercer le pilote AL03, la transmission entre processus, le lot FA16 et la reprojection sur les données locales, exécuter `python -B tests/reconstruction_integration.py CHEMIN_CLI DOSSIER_ALIEN_TRELLIS DOSSIER_TRAVAIL --bake`. Ajouter `--generate` uniquement sur un hôte équipé de TRELLIS et du détourage. Le test ne lance pas Shaderixel et n’installe aucun modèle.
 

@@ -20,6 +20,7 @@ struct ViewRect {
 struct ViewCamera {
     glm::vec3 eye;
     glm::mat4 clip;
+    bool grid = true;
 };
 
 struct RenderRequest {

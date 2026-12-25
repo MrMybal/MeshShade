@@ -8,6 +8,7 @@
 #include "meshshade/boolean.hpp"
 #include "meshshade/exchange.hpp"
 #include "meshshade/automation.hpp"
+#include "meshshade/preview.hpp"
 #include "meshshade/contacts.hpp"
 #include "parallel.hpp"
 #include "weld.hpp"
@@ -139,7 +140,7 @@ Json describe_range(const AnimationRange& animation) {
     return {{"first", animation.first}, {"last", animation.last}, {"fps", animation.fps}};
 }
 
-Json describe_view(const ViewportState& view) {
+Json describe_camera(const ViewportState& view) {
     return {{"target", array(view.target)}, {"yaw", view.yaw}, {"pitch", view.pitch},
             {"distance", view.distance}, {"path_preview", view.path_preview}, {"cyveyl_preview",view.cyveyl_preview}, {"workspace", view.workspace},
             {"physics_frame", view.physics_frame}, {"paint_layout", view.paint_layout},
@@ -147,7 +148,31 @@ Json describe_view(const ViewportState& view) {
             {"model_panel", view.model_panel}};
 }
 
+const Json photo_name_schema{{"type", "string"}, {"minLength", 1}, {"maxLength", 128}};
+const Json pixel_schema{{"type", "array"}, {"minItems", 2}, {"maxItems", 2}, {"items", numeric(-1000000, 1000000)}};
+const Json photo_modes{{"enum", {"overlay", "split", "blink", "outline"}}};
+
+Json describe_view(const ViewportState& view) {
+    auto out = describe_camera(view);
+    const auto& photo = view.photo;
+    if (photo.object) out["photo"] = {{"id", photo.object}, {"view", photo.view}, {"mode", photo.mode}, {"opacity", photo.opacity},
+                                      {"zoom", photo.zoom}, {"centre", {photo.centre.x, photo.centre.y}}};
+    return out;
+}
+
 ViewportState apply_view(ViewportState view, const Json& params) {
+    // Turning the free camera leaves the photo, unless the call names one.
+    for (const auto* key : {"target", "yaw", "pitch", "distance", "photo"}) if (params.contains(key)) view.photo.object = 0;
+    if (params.contains("photo") && !params.at("photo").is_null()) {
+        const auto& photo = params.at("photo");
+        view.photo.object = photo.at("id").get<std::uint64_t>();
+        view.photo.view = photo.at("view").get<std::string>();
+        view.photo.mode = photo.value("mode", view.photo.mode);
+        view.photo.opacity = photo.value("opacity", view.photo.opacity);
+        view.photo.zoom = photo.value("zoom", 1.f);
+        view.photo.centre = {.5f, .5f};
+        if (photo.contains("centre")) view.photo.centre = {number(photo.at("centre")[0], 0, 1), number(photo.at("centre")[1], 0, 1)};
+    }
     if (params.contains("target")) view.target = vector(params.at("target"), -4000000, 4000000);
     if (params.contains("yaw")) view.yaw = number(params.at("yaw"), -100000, 100000);
     if (params.contains("pitch")) view.pitch = number(params.at("pitch"), -1.53f, 1.53f);
@@ -787,6 +812,11 @@ Json describe(const Object& object, bool include_mesh = false, BinaryWriter* fil
     if (!object.morphs.empty()) out["morphs"] = describe_morphs(object, include_mesh, file);
     if (!object.morph_edit.empty()) out["morph_edit"] = object.morph_edit;
     if (!object.zones.empty()) out["zones"] = describe_zones(object, include_mesh, file);
+    if (object.photos) {
+        if (include_mesh) out["photos"] = describe_photos(*object.photos);
+        else for (const auto& view : object.photos->views)
+            out["photos"].push_back({{"name", view.name}, {"solved", view.solved}, {"landmarks", view.landmarks.size()}, {"contours", view.contours.size()}});
+    }
     if (object.rig) out["rig"] = include_mesh ? describe_rig(*object.rig, true, file) :
         Json{{"bones", object.rig->bones.size()}, {"bound", bool(object.rig->skin)}};
     if (object.modifiers) {
@@ -887,7 +917,7 @@ Json describe(const Scene& scene, bool document = false, BinaryWriter* file = nu
     if (document && std::ranges::any_of(scene.objects, [](const Object& o) {
             return !o.group.empty() || o.support || !o.mesh->uv2.empty() || (is_primitive(o.source) && (o.segments || o.rings || o.seamless)) || (seam_changed(o) && (o.rig || !o.morphs.empty() || o.body));
         })) result["version"] = 11;
-    if (document && std::ranges::any_of(scene.objects, [](const Object& o) { return !o.zones.empty(); })) result["version"] = 12;
+    if (document && std::ranges::any_of(scene.objects, [](const Object& o) { return !o.zones.empty() || o.photos; })) result["version"] = 12;
     if (file) result["version"] = 12;
     return result;
 }
@@ -930,6 +960,7 @@ void for_each_texture_path(Json& document, Visitor visit) {
         resolve(object.at("material"));
         if (object.contains("extra_materials"))
             for (auto& mat : object.at("extra_materials")) resolve(mat);
+        if (object.contains("photos")) for (auto& view : object.at("photos").at("views")) visit(view.at("image"));
     }
 }
 
@@ -1067,6 +1098,7 @@ Scene load_scene(const Json& data, std::uint64_t& next_id, BinaryReader* file = 
         }
         read_morphs(object, entry, file);
         read_zones(object, entry, file);
+        if (entry.contains("photos")) object.photos = std::make_shared<const PhotoSet>(read_photos(entry.at("photos"), object.mesh->vertices.size()));
         if (entry.contains("modifiers")) {
             if (object.design) throw Error("InvalidProject", "Bake the design before adding mesh modifiers");
             object.modifiers = read_modifier_stack(entry.at("modifiers"));
@@ -1172,7 +1204,7 @@ bool same_document(const Scene& first, const Scene& second) {
                 a.dimensions == b.dimensions && a.sculpt_levels == b.sculpt_levels &&
                 a.sculpt_level == b.sculpt_level && a.material.name == b.material.name && a.material.texture_files == b.material.texture_files &&
                 a.material.paint == b.material.paint && a.body == b.body && a.keys == b.keys && a.rig == b.rig &&
-                a.morphs == b.morphs && a.zones == b.zones && a.morph_edit == b.morph_edit && a.modifiers == b.modifiers;
+                a.morphs == b.morphs && a.zones == b.zones && a.photos == b.photos && a.morph_edit == b.morph_edit && a.modifiers == b.modifiers;
         });
 }
 
@@ -1202,6 +1234,7 @@ std::vector<Object> import_blender(const std::filesystem::path& resources, const
 
 #include "session_document.inl"
 #include "session_framing.inl"
+#include "session_photo.inl"
 
 void prepare_render_document(Scene& document) {
     document.physics.reset();
@@ -1244,6 +1277,7 @@ Session::Session(std::filesystem::path resources, bool control_mcp_operations)
     register_animation();
     register_rig();
     register_character();
+    register_photo();
     register_shapes();
     register_plugins();
 }
@@ -1420,6 +1454,9 @@ void Session::prepare(const Scene& base, Scene& next) {
         if (!object.zones.empty() && old != base.objects.end() && old->mesh != object.mesh && old->zones == object.zones &&
             (old->mesh->vertices.size() != object.mesh->vertices.size() || old->mesh->indices != object.mesh->indices))
             object.zones = transfer_zones(*old->mesh, *object.mesh, object.zones);
+        if (object.photos && old != base.objects.end() && old->mesh != object.mesh && old->photos == object.photos &&
+            (old->mesh->vertices.size() != object.mesh->vertices.size() || old->mesh->indices != object.mesh->indices))
+            object.photos = std::make_shared<const PhotoSet>(transfer_photos(*old->mesh, *object.mesh, *object.photos));
         if (old == base.objects.end() || old->mesh != object.mesh || old->modifiers != object.modifiers ||
             old->morphs != object.morphs || old->morph_edit != object.morph_edit ||
             (object.modifiers && old->rig != object.rig))
@@ -1641,6 +1678,9 @@ void Session::register_tools() {
         {{"target", vec_schema(-4000000, 4000000)}, {"yaw", numeric(-100000, 100000)},
          {"pitch", numeric(-1.53f, 1.53f)}, {"distance", numeric(0.15f, 500)},
          {"path_preview", {{"type", "boolean"}}}, {"cyveyl_preview", {{"type", "boolean"}}},
+         {"photo", {{"type", {"object", "null"}}, {"required", {"id", "view"}}, {"additionalProperties", false}, {"properties",
+             {{"id", id_schema}, {"view", photo_name_schema}, {"mode", photo_modes}, {"opacity", numeric(0, 1)}, {"zoom", numeric(1, 64)},
+              {"centre", pixel_schema}}}}},
          {"workspace", {{"enum", {"model", "sculpt", "cad", "architecture", "graph", "paint", "physics", "animation", "retopo"}}}},
          {"physics_frame", {{"type", "integer"}, {"minimum", 0}, {"maximum", physics_max_frames}}},
          {"paint_layout", {{"enum", {"model", "split", "uv"}}}},
@@ -1689,7 +1729,8 @@ void Session::register_tools() {
         add("render.image", "Render the current scene to PNG on Vulkan without opening a window. "
             "Without a path the picture is returned directly.", false,
             render_fields, {},
-            [this, render_executable, render_cyveyl](const Json& params, const cymcp::CallContext& context) {
+            [this, render_executable, render_cyveyl](const Json& input, const cymcp::CallContext& context) {
+                auto params = input;
                 const auto mode = params.value("mode", "path");
                 const bool external = mode == "cyveyl_rt" || mode == "cyveyl_pt";
                 if (external && (!render_cyveyl || params.value("ray_backend", "auto") == "software"))
@@ -1732,6 +1773,16 @@ void Session::register_tools() {
                     cymcp::validate(params.at("view"), tools_.describe("view.set").at("inputSchema"));
                     camera = apply_view(camera, params.at("view"));
                 }
+                if (params.value("fit", false) || params.contains("focus") || params.value("frame_isolated", false)) camera.photo.object = 0;
+                const auto photo = photo_frame(document, camera, 1);
+                if (camera.photo.object && !photo) throw Error("Photo", "This photo is not calibrated. Run view.photo.solve first");
+                if (photo && external) throw Error("RenderMode", "A photo camera needs path or raster");
+                if (photo && !params.contains("width") && !params.contains("height")) {
+                    const auto size = photo->photo->size;
+                    const double reduce = std::min(1., 4096. / std::max(size.x, size.y));
+                    params["width"] = std::max(64, int(size.x * reduce));
+                    params["height"] = std::max(64, int(size.y * reduce));
+                }
                 const auto aspect = params.value("width", 1280) / float(params.value("height", 720));
                 bool grid = true;
                 if (params.contains("focus")) {
@@ -1760,6 +1811,8 @@ void Session::register_tools() {
                 options["path"] = cymcp::path_utf8(path);
                 options["view"] = Json{{"target", array(camera.target)}, {"yaw", camera.yaw},
                                         {"pitch", camera.pitch}, {"distance", camera.distance}};
+                if (photo) options["view"]["photo"] = describe_view(camera).at("photo");
+                for (auto& object : document.objects) if (object.photos && object.id != camera.photo.object) object.photos.reset();
                 if (external) {
                     // Camera moves can reuse the same GPU meshes. Deformation and external
                     // texture changes must invalidate the cache even on the same document.
@@ -3505,6 +3558,7 @@ void Session::register_modeling() {
 #include "session_animation.inl"
 #include "session_rig.inl"
 #include "session_character.inl"
+#include "session_photo_tools.inl"
 #include "session_shape_tools.inl"
 #include "session_modifiers.inl"
 #include "session_retopology.inl"

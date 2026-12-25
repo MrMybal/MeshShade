@@ -9,6 +9,7 @@
 #include "meshshade/animation.hpp"
 #include "meshshade/character_fit.hpp"
 #include "meshshade/deformation.hpp"
+#include "meshshade/photo.hpp"
 #include "meshshade/modifiers.hpp"
 #include "meshshade/retopology.hpp"
 #include <cymcp/core.hpp>
@@ -146,6 +147,7 @@ struct Object {
     std::shared_ptr<const Mesh> mesh;
     std::vector<MorphTarget> morphs;
     std::vector<Zone> zones;
+    std::shared_ptr<const PhotoSet> photos;
     std::string morph_edit;
     std::shared_ptr<const Mesh> morph_mesh;
     std::shared_ptr<const Mesh> modifier_mesh;
@@ -208,6 +210,15 @@ struct Scene {
     AnimationRange animation;
 };
 
+// A calibrated photo shown over the model it belongs to.
+struct PhotoDisplay {
+    std::uint64_t object{}; // Zero keeps the free camera.
+    std::string view, mode = "overlay";
+    float opacity = .5f, zoom = 1;
+    glm::vec2 centre{.5f, .5f};
+    bool operator==(const PhotoDisplay&) const = default;
+};
+
 struct ViewportState {
     glm::vec3 target{0, 0, 1.0f};
     float yaw = -1.20f, pitch = 0.42f, distance = 6.7f;
@@ -218,8 +229,18 @@ struct ViewportState {
     int animation_frame = 1;
     std::string animation_panel = "keys";
     std::string model_panel = "tools";
+    PhotoDisplay photo;
     bool operator==(const ViewportState&) const = default;
 };
+
+struct PhotoFrame {
+    const PhotoView* photo{};       // Owned by the object of the scene.
+    std::array<double, 4> window{}; // Pixels of the photo across the picture.
+    glm::vec3 eye{};
+    glm::mat4 clip{1};
+};
+// Camera of the displayed photo, for a picture of this width over height. Empty with the free camera.
+std::optional<PhotoFrame> photo_frame(const Scene& scene, const ViewportState& view, float aspect);
 
 // The file behind the document and the content it holds, whichever client opened or saved it.
 struct DocumentFile {
@@ -281,6 +302,7 @@ private:
     void register_animation();
     void register_rig();
     void register_character();
+    void register_photo();
     void register_plugins();
 
     std::filesystem::path resources_;

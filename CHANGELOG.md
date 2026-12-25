@@ -11,6 +11,15 @@
 - `mesh.morph.save` et `mesh.morph.load` échangent les cibles dans un fichier binaire. `mesh.morph.load` lit aussi les fichiers `.morph` du module ue27.
 - `mesh.surface.save` peut joindre les cibles, les zones et le skinning au fichier MSF1 avec `blocks`.
 
+### Photos de référence
+
+- `view.photo.load`, `view.photo.mark` et `view.photo.solve` retrouvent la caméra d’une photo à partir de repères posés sur le modèle. L’erreur de chaque repère est donnée en millimètres. `identity` cherche en même temps les poids de cibles `FaceIdentity`.
+- Dans la vue, une bande de vignettes montre les photos de l’objet. Un clic regarde par la caméra de la photo, superposée, en moitié-moitié, en clignotement ou en contour. Tourner la vue quitte la photo sans saut. Un repère à plus de 6 mm s’affiche en rouge.
+- `mesh.photo.measure` mesure en millimètres l’écart entre les contours tracés avec `view.photo.contour` et le bord du modèle, avec son signe.
+- `view.photo.save` et `view.photo.open` échangent un fichier `meshshade.photo_views.v1`. Les photos s’enregistrent aussi dans le projet.
+- `render.image` passe par la caméra de la photo affichée.
+- `mesh.preview_image` dessine une image grise sur le processeur, sans Vulkan : 0,5 s pour 3,9 millions de triangles en 1100 × 1100.
+
 ### Contrôles
 
 - `contact_tolerance_mm` accepte les croisements peu profonds et les signale. `allow_contact` accepte les contacts entre deux zones, par exemple les paupières. Sans ces paramètres, tout nouveau croisement reste refusé.
@@ -24,7 +33,7 @@
 
 ### Compatibilité des projets
 
-Les projets qui contiennent des zones ou un fichier binaire utilisent le format 12, illisible par la 0.16.0. Déplacer le dossier `Nom.assets` avec le projet. `binary=false` garde tout dans le JSON. Les formats 1 à 11 restent lisibles.
+Les projets qui contiennent des zones, des photos ou un fichier binaire utilisent le format 12, illisible par la 0.16.0. Déplacer le dossier `Nom.assets` avec le projet. `binary=false` garde tout dans le JSON. Les formats 1 à 11 restent lisibles.
 
 ## [0.16.0] - 2026-12-22
 <!-- cyinstaller: severity=recommended -->

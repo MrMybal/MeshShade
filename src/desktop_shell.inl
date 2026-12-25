@@ -202,16 +202,20 @@
         panel("##camera-tools", {view.x + 13, view.y + 12}, {136, 33}, flags);
         ImGui::SetCursorPos({0, 0});
         ImGui::PushStyleColor(ImGuiCol_Button, cyui::vec(cyui::palette().bg2));
-        if (ImGui::Button("Perspective", {131, 31})) ImGui::OpenPopup("view-orbit");
+        if (ImGui::Button(photo_shown ? "Photo" : "Perspective", {131, 31})) ImGui::OpenPopup("view-orbit");
         ImGui::PopStyleColor();
         const auto corner = ImGui::GetItemRectMax();
         draw_icon(*ImGui::GetWindowDrawList(), Icon::down, {corner.x - 12, corner.y - 15}, cyui::palette().textDim, 12);
         if (ImGui::BeginPopup("view-orbit")) {
-            const ViewportState before = orbit;
-            if (ImGui::MenuItem("Front")) { orbit.yaw = -1.5707963f; orbit.pitch = 0; }
-            if (ImGui::MenuItem("Right")) { orbit.yaw = 0; orbit.pitch = 0; }
-            if (ImGui::MenuItem("Top")) { orbit.yaw = -1.5707963f; orbit.pitch = 1.53f; }
-            save_camera(before);
+            const auto turn = [&](const char* text, float yaw, float pitch) {
+                if (!ImGui::MenuItem(text)) return;
+                orbit.yaw = yaw;
+                orbit.pitch = pitch;
+                save_camera(orbit, true);
+            };
+            turn("Front", -1.5707963f, 0);
+            turn("Right", 0, 0);
+            turn("Top", -1.5707963f, 1.53f);
             ImGui::EndPopup();
         }
         ImGui::End();

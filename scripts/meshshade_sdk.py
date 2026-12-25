@@ -161,6 +161,44 @@ class Client:
     def zone_copy(self, source, obj):
         return self.invoke("mesh.zone.copy", id=obj, source=source)
 
+    def photo_load(self, obj, path, name, **options):
+        """Add a reference photo. pose="front", "three_quarter" or "profile" gives the expected turn of the head."""
+        return self.invoke("view.photo.load", id=obj, path=str(Path(path).resolve()), name=name, **options)
+
+    def photo_mark(self, obj, view, marks):
+        """Place landmarks given as {name, px, vertex}, {name, px, position} or {name, px, vertices, weights}."""
+        return self.invoke("view.photo.mark", id=obj, view=view, marks=list(marks))
+
+    def photo_contour(self, obj, view, name, points=None, **options):
+        """Trace the edge of the skin on a photo. Give outside="right" or inside_px=[u, v] for the first time."""
+        return self.invoke("view.photo.contour", id=obj, view=view, name=name, **options,
+                           **({"px": [list(p) for p in points]} if points is not None else {}))
+
+    def photo_solve(self, obj, **options):
+        """Find the cameras. identity=[names] also searches the weights of FaceIdentity morphs."""
+        return self.invoke("view.photo.solve", id=obj, **options)
+
+    def photo_list(self, obj):
+        return self.invoke("view.photo.list", id=obj)
+
+    def photo_show(self, obj, view=None, **options):
+        """Look through a calibrated photo, or return to the free camera when view is omitted."""
+        return self.invoke("view.photo.show", id=obj, **options, **({"view": view} if view is not None else {}))
+
+    def photo_save(self, obj, path, **options):
+        return self.invoke("view.photo.save", id=obj, path=str(Path(path).resolve()), **options)
+
+    def photo_open(self, obj, path, **options):
+        return self.invoke("view.photo.open", id=obj, path=str(Path(path).resolve()), **options)
+
+    def photo_measure(self, obj, *, path=None, **options):
+        """Gap in millimetres between the traced contours and the edge of the model."""
+        return self.invoke("mesh.photo.measure", id=obj, **options, **({"path": str(Path(path).resolve())} if path is not None else {}))
+
+    def preview_image(self, obj, *, path=None, **options):
+        """Grey picture drawn on the processor, without a graphics card."""
+        return self.invoke("mesh.preview_image", id=obj, **options, **({"path": str(Path(path).resolve())} if path is not None else {}))
+
     def morph_edit(self, obj, name=None, **options):
         """Isolate a target for Sculpt/Organic, or resume the blend when name is omitted."""
         return self.invoke("mesh.morph.edit", id=obj, **options, **({"name": name} if name is not None else {}))

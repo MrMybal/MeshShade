@@ -13,7 +13,7 @@ import tempfile
 import time
 
 try:
-    from PIL import Image
+    from PIL import Image, ImageChops
 except ModuleNotFoundError:
     print("Skipped: this test needs Pillow")
     raise SystemExit(77)
@@ -378,6 +378,49 @@ def faces(client, folder):
     print("Zone display and the face panel verified.")
 
 
+def photos(client, folder):
+    from photo_test import add_photos, head, pick
+    client.invoke("scene.new")
+    points, triangles = head()
+    obj = client.invoke("mesh.create", name="Head", positions=points, indices=triangles)["id"]
+    add_photos(client, obj, folder, pick(points), points, origin=[0, 0, 160])
+    client.photo_solve(obj)
+    client.invoke("view.set", workspace="sculpt", target=[0, 0, 1.6], yaw=1, pitch=.3, distance=1)
+    project = folder / "Photos.meshshade"
+    client.invoke("scene.save", path=str(project))
+    # A click on a thumbnail looks through that photo, here half of it beside the model.
+    spots = {"first": [98, 804], "Half": [372, 791], "Outline": [534, 791]}
+    capture = folder / "photo.png"
+    report = run_editor(folder, project, "--capture", str(capture), events=clicks([spots["first"], spots["Half"]]), frames=45)
+    assert not report["error"] and not report["modified"], report
+    with Image.open(capture) as image:
+        left, right = (mean(image.convert("RGB"), (x, 440, x + 20, 460)) for x in (520, 620))
+    assert close(left, (120, 90, 80), 2) and not close(right, left, 20), (left, right)
+    # Turning with the right button leaves it from the same place.
+    turn = [dict(frame=100, mouse=[600, 300]), dict(frame=102, right=True), dict(frame=104, mouse=[604, 300]), dict(frame=106, right=False)]
+    with live_editor(folder, project, events=clicks([spots["first"], spots["Outline"]]) + turn) as (editor, _, _):
+        assert wait_for(lambda: "photo" not in editor.invoke("view.inspect") and abs(editor.invoke("view.inspect")["yaw"] - 1) > .5)
+        view = editor.invoke("view.inspect")
+        assert abs(math.remainder(view["yaw"] + math.pi / 2, math.tau)) < .1 and abs(view["target"][2] - 1.6) < .1, view
+    with live_editor(folder, project, events=clicks([spots["first"], spots["Outline"]])) as (editor, _, _):
+        assert wait_for(lambda: editor.invoke("view.inspect").get("photo", {}).get("mode") == "outline")
+        assert editor.invoke("view.inspect")["photo"]["view"] == "face"
+    # The photo camera of an offline render agrees with the processor picture.
+    client.photo_show(obj, "trois_quarts")
+    seen = render(client, folder / "through.png", {}, size=(400, 450), mode="raster")
+    background = seen.getpixel((2, 2))
+    box = ImageChops.difference(seen, Image.new("RGB", seen.size, background)).point(lambda v: 255 if v > 8 else 0).getbbox()
+    cell = client.preview_image(obj, path=folder / "grey.png", views=["trois_quarts"], size=400)["cells"][0]["window_px"]
+    with Image.open(folder / "grey.png") as image:
+        grey = ImageChops.difference(image.convert("RGB"), Image.new("RGB", image.size, (90, 90, 90)))
+    grey.paste((0, 0, 0), (0, 0, 200, 30))
+    drawn, scale = grey.point(lambda v: 255 if v > 4 else 0).getbbox(), (cell[2] - cell[0]) / 400
+    expected = [cell[i % 2] + drawn[i] * scale for i in range(4)]
+    assert all(abs(2 * a - b) < 4 for a, b in zip(box[1:], expected[1:])), (box, expected)
+    client.photo_show(obj)
+    print("Photo strip, display modes and the photo camera verified.")
+
+
 def resilience(client, folder):
     client.invoke("scene.new")
     obj = client.invoke("mesh.add", type="box", name="Wide")["id"]
@@ -406,7 +449,7 @@ def idle(client, folder):
 def main():
     with Client(str(cli)) as client, tempfile.TemporaryDirectory() as directory:
         folder = Path(directory).resolve()
-        checks = [offline, shading, empty_decal, guards, recovery, strokes, faces, resilience, idle]
+        checks = [offline, shading, empty_decal, guards, recovery, strokes, faces, photos, resilience, idle]
         for check in checks:
             if len(sys.argv) < 3 or check.__name__ in sys.argv[2:]:
                 check(client, folder)

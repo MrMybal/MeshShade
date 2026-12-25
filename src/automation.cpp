@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "meshshade/automation.hpp"
+#include "meshshade/image.hpp"
 #include "meshshade/workers.hpp"
 
 #include <cymcp/process.hpp>
-#include <stb_image.h>
 #include <stb_image_write.h>
 #include <algorithm>
 #include <array>
@@ -42,13 +42,13 @@ const std::vector<Profile>& profiles() {
         {"materials", "Materials, baking, painting, decals and UVs.",
             {"material.*", "paint.*", "decal.*", "uv.*", "shaderixel.*", "mesh.unwrap", "mesh.select_faces", "light.*", "scene.export_file"}},
         {"sculpt", "Brushes, masks, organic edits and retopology.",
-            {"mesh.sculpt*", "mesh.stroke", "mesh.*mask", "mesh.subdivide", "mesh.organic*", "mesh.region.*", "mesh.zone.*", "mesh.reconstruct_volume",
+            {"mesh.sculpt*", "mesh.stroke", "mesh.*mask", "mesh.subdivide", "mesh.organic*", "mesh.region.*", "mesh.zone.*", "mesh.photo.*", "view.photo.*", "mesh.preview_image", "mesh.reconstruct_volume",
              "mesh.select_vertices", "retopo.*", "mesh.compare_views"}},
         {"animation", "Armatures, keyframes, morph targets and simulation.",
-            {"animation.*", "rig.*", "physics.*", "mesh.morph.*", "mesh.zone.*", "scene.import_file", "scene.export_file"}},
+            {"animation.*", "rig.*", "physics.*", "mesh.morph.*", "mesh.zone.*", "mesh.photo.*", "view.photo.*", "mesh.preview_image", "scene.import_file", "scene.export_file"}},
         {"production", "Quality control, LODs, transfers, assemblies and engine export.",
             {"asset.*", "export.*", "quality.*", "unreal.*", "workflow.*", "socket.*", "uv.*", "mesh.generate_lods", "mesh.transfer_attributes",
-             "mesh.repair_orientation", "mesh.analyze_topology", "mesh.clearance.validate", "mesh.thickness", "mesh.unwrap", "group.*",
+             "mesh.repair_orientation", "mesh.analyze_topology", "mesh.clearance.validate", "mesh.thickness", "mesh.unwrap", "mesh.preview_image", "group.*",
              "scene.assemble", "scene.budget", "scene.check_connections", "scene.check_contacts", "support.*", "material.clean_borders", "scene.import_file", "scene.export*", "material.bake_high_to_low"}},
         {"cad", "Sketches, solids, buildings and geometry graphs.",
             {"cad.*", "architecture.*", "graph.*", "mesh.boolean", "mesh.revolve", "mesh.extrude_profile", "mesh.bake", "group.*"}}};
@@ -83,76 +83,10 @@ std::string base64(const std::string& data) {
     return out;
 }
 
-struct Pixels { int width{}, height{}; std::vector<unsigned char> rgb; };
-
-Pixels read_png(const std::filesystem::path& path) {
-    std::ifstream input(path, std::ios::binary);
-    const std::string data{std::istreambuf_iterator<char>(input), {}};
-    Pixels result;
-    int channels = 0;
-    const std::unique_ptr<unsigned char, decltype(&stbi_image_free)> image(stbi_load_from_memory(
-        reinterpret_cast<const unsigned char*>(data.data()), static_cast<int>(data.size()), &result.width, &result.height,
-        &channels, 3), stbi_image_free);
-    if (!image) throw Error("ImageRead", "Could not read the rendered image");
-    result.rgb.assign(image.get(), image.get() + std::size_t(3) * result.width * result.height);
-    return result;
-}
-
-Pixels shrink(const Pixels& source, int side) {
-    const auto largest = std::max(source.width, source.height);
-    if (largest <= side) return source;
-    Pixels result;
-    result.width = std::max(1, source.width * side / largest);
-    result.height = std::max(1, source.height * side / largest);
-    result.rgb.resize(std::size_t(3) * result.width * result.height);
-    // Area average, one axis at a time, so thin lines stay visible.
-    const auto pass = [](const auto& in, int count, int from, int to, int stride, int step, auto& out, int out_stride, int out_step) {
-        for (int i = 0; i < to; ++i) {
-            const double begin = double(i) * from / to, end = double(i + 1) * from / to;
-            for (int line = 0; line < count; ++line) for (int c = 0; c < 3; ++c) {
-                double total = 0;
-                for (int k = int(begin); k < from && k < end; ++k)
-                    total += in[std::size_t(line) * step + std::size_t(k) * stride + c] * (std::min(end, k + 1.) - std::max(begin, double(k)));
-                out[std::size_t(line) * out_step + std::size_t(i) * out_stride + c] = static_cast<float>(total / (end - begin));
-            }
-        }
-    };
-    std::vector<float> rows(std::size_t(3) * result.width * source.height), columns(result.rgb.size());
-    pass(source.rgb, source.height, source.width, result.width, 3, source.width * 3, rows, 3, result.width * 3);
-    pass(rows, result.width, source.height, result.height, result.width * 3, 3, columns, result.width * 3, 3);
-    std::ranges::transform(columns, result.rgb.begin(), [](float v) { return static_cast<unsigned char>(std::clamp(v + .5f, 0.f, 255.f)); });
-    return result;
-}
-
 void append(void* context, void* data, int count) {
     static_cast<std::string*>(context)->append(static_cast<const char*>(data), static_cast<std::size_t>(count));
 }
 
-// Five by seven capitals for view names.
-constexpr std::string_view letters = "ABCEFGHIKLMNOPRST";
-constexpr std::array<std::array<unsigned char, 7>, 17> glyphs{{
-    {14, 17, 17, 31, 17, 17, 17}, {30, 17, 17, 30, 17, 17, 30}, {14, 17, 16, 16, 16, 17, 14}, {31, 16, 16, 30, 16, 16, 31},
-    {31, 16, 16, 30, 16, 16, 16}, {14, 17, 16, 23, 17, 17, 15}, {17, 17, 17, 31, 17, 17, 17}, {14, 4, 4, 4, 4, 4, 14},
-    {17, 18, 20, 24, 20, 18, 17}, {16, 16, 16, 16, 16, 16, 31}, {17, 27, 21, 21, 17, 17, 17}, {17, 25, 21, 19, 17, 17, 17},
-    {14, 17, 17, 17, 17, 17, 14}, {30, 17, 17, 30, 16, 16, 16}, {30, 17, 17, 30, 20, 18, 17}, {15, 16, 16, 14, 1, 1, 30},
-    {31, 4, 4, 4, 4, 4, 4}}};
-
-void draw_label(Pixels& image, int left, int top, std::string_view text, int scale) {
-    const auto plot = [&](int x, int y, unsigned char value) {
-        if (x < 0 || y < 0 || x >= image.width || y >= image.height) return;
-        std::fill_n(image.rgb.begin() + (std::ptrdiff_t(y) * image.width + x) * 3, 3, value);
-    };
-    const int width = static_cast<int>(text.size()) * 6 * scale + scale, height = 9 * scale;
-    for (int y = 0; y < height; ++y) for (int x = 0; x < width; ++x) plot(left + x, top + y, 18);
-    for (std::size_t i = 0; i < text.size(); ++i) {
-        const auto index = letters.find(static_cast<char>(std::toupper(static_cast<unsigned char>(text[i]))));
-        if (index == letters.npos) continue;
-        for (int row = 0; row < 7; ++row) for (int column = 0; column < 5; ++column)
-            if (glyphs[index][row] >> (4 - column) & 1)
-                for (int y = 0; y < scale; ++y) for (int x = 0; x < scale; ++x)
-                    plot(left + scale + (static_cast<int>(i) * 6 + column) * scale + x, top + (row + 1) * scale + y, 235);
-    }
-}
 } // namespace
 
 std::span<const std::string_view> tool_profile_names() {
@@ -287,7 +221,7 @@ void ImageMessageStream::Buffer::forward() {
 }
 
 Json inline_image(const std::filesystem::path& png, int max_side) {
-    const auto image = shrink(read_png(png), max_side);
+    const auto image = shrink(read_image(png), max_side);
     std::string lossless, compact;
     const char* mime = "image/png";
     if (!stbi_write_png_to_func(append, &lossless, image.width, image.height, 3, image.rgb.data(), image.width * 3))
@@ -301,30 +235,13 @@ Json inline_image(const std::filesystem::path& png, int max_side) {
 }
 
 void write_sheet(const std::filesystem::path& path, std::span<const SheetCell> cells, int columns) {
-    if (cells.empty() || columns < 1) throw Error("ImageWrite", "The sheet has no view");
-    Pixels sheet;
-    int width = 0, height = 0;
-    constexpr int gap = 2;
-    for (std::size_t i = 0; i < cells.size(); ++i) {
-        const auto image = read_png(cells[i].image);
-        if (!i) {
-            width = image.width;
-            height = image.height;
-            const auto rows = (static_cast<int>(cells.size()) + columns - 1) / columns;
-            sheet.width = columns * (width + gap) - gap;
-            sheet.height = rows * (height + gap) - gap;
-            sheet.rgb.resize(std::size_t(3) * sheet.width * sheet.height, 40);
-        } else if (image.width != width || image.height != height) throw Error("ImageWrite", "Views must share one size");
-        const int left = static_cast<int>(i) % columns * (width + gap), top = static_cast<int>(i) / columns * (height + gap);
-        for (int row = 0; row < height; ++row)
-            std::copy_n(image.rgb.begin() + std::ptrdiff_t(row) * width * 3, width * 3,
-                        sheet.rgb.begin() + (std::ptrdiff_t(top + row) * sheet.width + left) * 3);
-        draw_label(sheet, left + 6, top + 6, cells[i].label, std::max(1, height / 256));
+    std::vector<Pixels> images;
+    std::vector<std::string_view> labels;
+    for (const auto& cell : cells) {
+        images.push_back(read_image(cell.image));
+        labels.push_back(cell.label);
     }
-    std::string data;
-    if (!stbi_write_png_to_func(append, &data, sheet.width, sheet.height, 3, sheet.rgb.data(), sheet.width * 3))
-        throw Error("ImageWrite", "Could not encode the image");
-    write_bytes(path, data, SIZE_MAX);
+    write_png(path, tile(images, labels, columns));
 }
 
 } // namespace meshshade

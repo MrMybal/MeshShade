@@ -4,6 +4,7 @@
 #include "parallel.hpp"
 #include "weld.hpp"
 #include "meshshade/deformation.hpp"
+#include "meshshade/raster.hpp"
 #include <stb_image_write.h>
 #include <fstream>
 #include <future>

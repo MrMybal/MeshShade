@@ -30,6 +30,7 @@
                         object.visible = shown.contains(object.id) || (object.visible && object.decal && shown.contains(object.decal->target));
                 }
                 document.selected = 0;
+                for (auto& object : document.objects) object.photos.reset();
                 WorldBounds bounds;
                 if (params.contains("focus")) std::tie(document, bounds) = focus_scene(document, params.at("focus"));
                 else bounds = visible_bounds(document);

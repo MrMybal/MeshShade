@@ -42,46 +42,30 @@ Json compare_views(std::shared_ptr<const Mesh> a,std::shared_ptr<const Mesh> b,i
     const char* names[]={"front","right","back","left","top","bottom","three_quarter"};
     const int width=size*views;
     std::vector<unsigned char> sheet(std::size_t(width)*size*9,28);
-    struct Pixel {float depth=-1.e30f;unsigned char value{};};
     double minimum=1,average=0;
     for (int view=0;view<views;++view) {
         auto z=glm::normalize(axes[view]),x=std::abs(z.z)>.99?P(1,0,0):glm::normalize(glm::cross(P(0,0,1),z));
         const auto y=glm::cross(x,z);
         const auto render=[&](const Mesh& mesh) {
-            std::vector<Pixel> pixels(std::size_t(size)*size);
-            std::size_t work=0;
-            for (I i=0;i<mesh.indices.size()/3;++i) {
-                if (!(i%1024)) cancel.check();
-                auto t=corners(mesh,i);
-                const auto n=glm::cross(t[1]-t[0],t[2]-t[0]);
-                for (auto& v:t) {
-                    const auto d=v-centre;
-                    v=P(glm::dot(x,d)*size*.95/diagonal+size*.5,glm::dot(y,d)*size*.95/diagonal+size*.5,glm::dot(z,d));
-                }
-                const auto det=determinant(t[1]-t[0],t[2]-t[0]);
-                if (std::abs(det)<1.e-14) continue;
-                const auto l=glm::min(t[0],glm::min(t[1],t[2])),h=glm::max(t[0],glm::max(t[1],t[2]));
-                const auto light=static_cast<unsigned char>(52+195*std::abs(glm::dot(glm::normalize(n),z)));
-                for (int row=std::max(0,int(l.y));row<=int(h.y)&&row<size;++row)
-                    for (int col=std::max(0,int(l.x));col<=int(h.x)&&col<size;++col) {
-                        if (++work>250000000) throw Error("Budget","Reduce the comparison size");
-                        const P p(col+.5,row+.5,0);
-                        const auto u=determinant(t[1]-p,t[2]-p)/det,v=determinant(t[2]-p,t[0]-p)/det,w=1-u-v;
-                        if (std::min({u,v,w})<-1.e-9) continue;
-                        const float depth=float(u*t[0].z+v*t[1].z+w*t[2].z);
-                        auto& pixel=pixels[row*size+col];
-                        if (pixel.depth<depth) pixel={depth,light};
-                    }
+            std::vector<P> points(mesh.vertices.size());
+            for (std::size_t i=0;i<points.size();++i) {
+                const auto d=P(mesh.vertices[i].position)-centre;
+                points[i]={glm::dot(x,d)*size*.95/diagonal+size*.5,glm::dot(y,d)*size*.95/diagonal+size*.5,glm::dot(z,d)};
             }
-            return pixels;
+            return rasterize(points,mesh.indices,size,size,cancel,250000000);
         };
-        auto old=render(*a),now=render(*b);
+        const auto shade=[&](const Mesh& mesh,const RasterBuffer& image,int pixel)->unsigned char {
+            if (!image.covered(pixel)) return 0;
+            const auto t=corners(mesh,image.triangle[pixel]);
+            return static_cast<unsigned char>(52+195*std::abs(glm::dot(glm::normalize(glm::cross(t[1]-t[0],t[2]-t[0])),z)));
+        };
+        const auto old=render(*a),now=render(*b);
         int shared=0,gained=0,lost=0;
         double depth=0;
         for (int j=0;j<size*size;++j) {
             const int pos=(j/size*width+view*size+j%size)*3;
-            const auto u=old[j].value,v=now[j].value;
-            if (u && v) {++shared;depth+=std::abs(old[j].depth-now[j].depth);}
+            const auto u=shade(*a,old,j),v=shade(*b,now,j);
+            if (u && v) {++shared;depth+=std::abs(old.depth[j]-now.depth[j]);}
             if (u && !v) ++lost;
             if (!u && v) ++gained;
             for (int k=0;k<3;++k) {

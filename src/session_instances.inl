@@ -10,6 +10,7 @@ void share_geometry(Object& target, const Object& source) {
     target.source="mesh";
     target.instance_of=source.id;
     target.zones.clear();
+    target.photos.reset();
     target.mesh=modified_mesh(source);
     target.dimensions=source.dimensions;
     target.sockets=source.sockets;
