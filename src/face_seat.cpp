@@ -31,6 +31,8 @@ struct Face::Seating::Field {
     std::vector<std::uint32_t> local;
     std::vector<float> freedom;
     std::optional<SmoothField> smooth;
+    std::vector<std::uint32_t> points;   // One a vertex, the same where several share a place.
+    std::vector<std::array<std::uint32_t, 2>> hinges, links;  // Faces, then points, on both sides of an edge.
 
     SmoothField::Shares place(const Spot& spot) const {
         SmoothField::Shares result;
@@ -51,6 +53,78 @@ struct Face::Seating::Field {
             keep(side);
             if (goal.still) keep(glm::cross(goal.direction, side));
             places.push_back(std::move(shares));
+        }
+    }
+    void join() {
+        points = coincident_vertices(skin);
+        std::vector<std::array<std::uint32_t, 3>> edges;
+        edges.reserve(skin.indices.size());
+        for (std::uint32_t i = 0; i < skin.indices.size(); ++i) {
+            const auto a = points[skin.indices[i]], b = points[skin.indices[i % 3 == 2 ? i - 2 : i + 1]];
+            if (a != b) edges.push_back({std::min(a, b), std::max(a, b), i / 3});
+        }
+        std::ranges::sort(edges);
+        for (std::size_t i = 0; i < edges.size(); ++i) {
+            const bool same = i && edges[i][0] == edges[i - 1][0] && edges[i][1] == edges[i - 1][1];
+            if (same) hinges.push_back({edges[i - 1][2], edges[i][2]});
+            else links.push_back({edges[i][0], edges[i][1]});
+        }
+    }
+    // Smooths a displacement of some points, one a point, where it would fold the skin.
+    void calm(std::span<const vec3> positions, std::vector<vec3>& moves, std::span<const unsigned char> movable) const {
+        const auto side = [&](std::size_t face, bool after) {
+            std::array<dvec3, 3> p;
+            for (std::size_t k = 0; k < 3; ++k) {
+                const auto v = skin.indices[3 * face + k];
+                p[k] = dvec3(positions[vertices[v]]) + (after ? dvec3(moves[points[v]]) : dvec3(0));
+            }
+            const auto n = glm::cross(p[1] - p[0], p[2] - p[0]);
+            const double length = glm::length(n);
+            return length > 2e-10 ? n / length : dvec3(0);
+        };
+        const auto folded = [&](const std::array<std::uint32_t, 2>& hinge, bool after) {
+            return glm::dot(side(hinge[0], after), side(hinge[1], after)) < -.5;
+        };
+        const auto touches = [&](const std::array<std::uint32_t, 2>& hinge, std::span<const unsigned char> marks) {
+            for (const auto face : hinge) for (std::size_t k = 0; k < 3; ++k) if (marks[points[skin.indices[3 * std::size_t(face) + k]]]) return true;
+            return false;
+        };
+        std::vector<std::array<std::uint32_t, 2>> nearby;
+        std::ranges::copy_if(links, std::back_inserter(nearby), [&](const auto& link) { return movable[link[0]] || movable[link[1]]; });
+        // Only what moved in the last turn is looked at again.
+        std::vector<unsigned char> changed(points.size()), was(hinges.size()), now(hinges.size());
+        for (std::size_t i = 0; i < points.size(); ++i) changed[i] = moves[i] != vec3(0);
+        std::vector<vec3> sum(points.size());
+        std::vector<float> count(points.size());
+        std::size_t least = SIZE_MAX;
+        for (int turn = 0, stuck = 0; turn < 60 && stuck < 6; ++turn) {
+            std::vector<unsigned char> bent(points.size());
+            std::size_t folds = 0;
+            for (std::size_t i = 0; i < hinges.size(); ++i) {
+                if (touches(hinges[i], changed)) {
+                    if (!was[i]) was[i] = folded(hinges[i], false) ? 2 : 1;
+                    now[i] = was[i] == 1 && folded(hinges[i], true);
+                }
+                if (!now[i]) continue;
+                ++folds;
+                for (const auto face : hinges[i]) for (std::size_t k = 0; k < 3; ++k) bent[points[skin.indices[3 * std::size_t(face) + k]]] = 1;
+            }
+            if (!folds) return;
+            stuck = folds < least ? 0 : stuck + 1;
+            least = std::min(least, folds);
+            changed = bent;
+            for (const auto& [a, b] : nearby) {
+                if (bent[a]) changed[b] = 1;
+                if (bent[b]) changed[a] = 1;
+            }
+            for (std::size_t i = 0; i < points.size(); ++i) changed[i] &= movable[i];
+            std::ranges::fill(sum, vec3(0));
+            std::ranges::fill(count, 0.f);
+            for (const auto& [a, b] : nearby) {
+                if (changed[a]) sum[a] += moves[b], ++count[a];
+                if (changed[b]) sum[b] += moves[a], ++count[b];
+            }
+            for (std::size_t i = 0; i < points.size(); ++i) if (count[i] > 0) moves[i] = .3f * moves[i] + .7f * sum[i] / count[i];
         }
     }
     void move(std::span<const vec3> positions, std::span<const dvec3> nodes, std::vector<vec3>& moves, std::vector<vec3>& moved) const {
@@ -107,6 +181,7 @@ Face::Seating::Seating(const Mesh& rest, const Face& face, std::span<const float
             f.skin.indices.push_back(v);
         }
     }
+    f.join();
     f.smooth.emplace(f.skin, f.freedom, cancellation, 5000);
     // Corrections stay within half a centimetre.
     f.smooth->prepare(.002, .004, .032);
@@ -180,8 +255,9 @@ std::vector<vec3> Face::Seating::lids(std::span<const vec3> positions, const Sea
     if (!seat.lining) return moves;
 
     // The lining goes under the eyeball right behind the edge, so the edge stays a clean line.
-    const auto points = coincident_vertices(f.skin);
-    std::vector<unsigned char> outer(points.size());
+    const auto& points = f.points;
+    std::vector<unsigned char> outer(points.size()), movable(points.size());
+    std::vector<vec3> dive(points.size());
     for (const auto& eye : face_.eyes_) for (const auto v : eye.lids.vertices) if (f.local[v] != Field::none) outer[points[f.local[v]]] = 1;
     for (std::size_t e = 0; e < face_.eyes_.size(); ++e) {
         const auto& eye = face_.eyes_[e];
@@ -229,10 +305,16 @@ std::vector<vec3> Face::Seating::lids(std::span<const vec3> positions, const Sea
                 const double start = sum / total, reach = 1.5 * start + .3; // The rim of the lid.
                 const double target = start * (1 - smooth_step(nearest, 0, reach)) - seat.dive * smooth_step(nearest, .35 * reach, 1.6 * reach + .5);
                 if (*g <= target) continue;
-                moves[v] += vec3(glm::normalize(dvec3(moved[v]) - eye.centre) * ((target - *g) * .001 * f.freedom[own] * inside(moved[v])));
+                if (points[own] != own) continue;
+                dive[own] = vec3(glm::normalize(dvec3(moved[v]) - eye.centre) * ((target - *g) * .001 * f.freedom[own] * inside(moved[v])));
             }
         });
     }
+    if (std::ranges::all_of(dive, [](vec3 d) { return d == vec3(0); })) return moves;
+    for (const auto& eye : face_.eyes_) for (const auto v : eye.lining) if (const auto own = f.local[v]; own != Field::none)
+        movable[points[own]] = !outer[points[own]] && f.freedom[own] > 0 ? 1 : 0;
+    f.calm(moved, dive, movable);
+    for (std::size_t i = 0; i < f.vertices.size(); ++i) moves[f.vertices[i]] += dive[points[i]];
     return moves;
 }
 

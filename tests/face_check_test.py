@@ -252,6 +252,8 @@ def main(folder):
             assert abs(eye["after"]["opening_mm"] - 8.5) < .4, eye   # The lid comes out, it does not slide over the eye.
         report = app.face_check(bad, good)
         assert report["passed"], report
+        # The lining dives without crumpling, at rest and in the blinks.
+        assert line(report, "folded_faces")["value"] <= line(report, "folded_faces")["reference"] + 4, line(report, "folded_faces")
         # Repeating it starts from the same head.
         again = app.face_seat_lids(bad)
         assert abs(again["rest"]["max_move_mm"] - done["rest"]["max_move_mm"]) < 1e-3, (again["rest"], done["rest"])
