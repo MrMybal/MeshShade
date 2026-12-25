@@ -1,6 +1,11 @@
 # Changelog
 
-## [Non publié]
+## [0.17.0] - 2026-12-25
+
+### MCP et SDK Python
+
+- Le catalogue complet passe de 245 à 270 outils. Les profils `sculpt` et `animation` donnent accès aux zones, aux photos, aux contrôles du visage et aux aperçus sur le processeur. Le profil `animation` inclut aussi les nouvelles opérations de morphing. Le profil `production` propose `mesh.export_unreal_update` et `mesh.preview_image`.
+- Le SDK Python couvre les 25 nouveaux outils, dont `zone_remove` et `photo_remove`. Supprimer une zone conserve le masque de sculpture. Retirer une photo du projet conserve le fichier image.
 
 ### Personnages
 
@@ -27,7 +32,6 @@
 - `contact_tolerance_mm` accepte les croisements peu profonds et les signale. `allow_contact` accepte les contacts entre deux zones, par exemple les paupières. Sans ces paramètres, tout nouveau croisement reste refusé.
 - Le rapport donne la profondeur des nouveaux croisements et les zones concernées.
 - `mesh.verify_canonical` sépare les défauts présents dans la référence des défauts nouveaux. Une référence comparée à elle-même est valide. `strict=true` rétablit l’ancien verdict.
-
 - `mesh.face.check` contrôle un visage qui parle : écart entre les paupières et le globe, œil fermé dans un clignement, lèvres au repos, faces repliées, taille des expressions et écart à la tête de départ. Chaque ligne répond « bon » ou « à revoir ». Une paupière enfoncée est signalée avec l’œil et la profondeur.
 - `mesh.face.seat_lids` repose les paupières sur le globe au repos et dans chaque expression. Le bord revient à un écart normal, la doublure passe sous le globe et l’œil se ferme complètement. Une tête saine ne bouge presque pas.
 

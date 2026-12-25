@@ -5,7 +5,7 @@ description: Automate mesh creation and connect tooling to a document.
 section: MeshShade manual
 parent: overview
 order: 6
-revision: 13
+revision: 14
 ---
 
 # CLI, SDK and MCP
@@ -68,6 +68,10 @@ MeshShade.exe --mcp-port 8765 --mcp-tools modeling
 ```
 
 The profiles are `full` (default), `essential`, `modeling`, `materials`, `sculpt`, `animation`, `production` and `cad`. `MESHSHADE_MCP_TOOLS` makes the same choice for the editor. The `--mcp-profile` access profile is separate and still applies.
+
+For faces and reference photos, use `--tools sculpt` or `--tools animation`. Both expose `mesh.zone.*`, `view.photo.*`, `mesh.photo.*`, `mesh.face.*` and `mesh.preview_image`. Choose `animation` for `mesh.morph.extract_zone`, `mesh.morph.freeze`, `mesh.morph.save` and `mesh.morph.load`. The `production` profile includes `mesh.export_unreal_update` and `mesh.preview_image`.
+
+In the Python SDK, `c.zone_remove(obj, name)` keeps the current mask. `c.photo_remove(obj, view)` removes the view, landmarks and contours from the project and leaves the image on disk.
 
 - **See the result**. `render.sheet` frames the scene, a group or a list of objects and puts several views in one picture. Without `path`, `render.sheet` and `render.image` return the picture directly to the MCP client. `fit` frames the visible objects in `render.image`.
 - **Measure**. Creation and editing tools return `measure` with size, bounds, area, volume and open edges, in scene metres. Above 200,000 triangles, request area, volume and open edges with `mesh.measure`, which also reports the gap between two objects.

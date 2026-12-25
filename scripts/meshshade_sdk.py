@@ -161,6 +161,10 @@ class Client:
     def zone_copy(self, source, obj):
         return self.invoke("mesh.zone.copy", id=obj, source=source)
 
+    def zone_remove(self, obj, name):
+        """Remove a named zone without changing the sculpt mask."""
+        return self.invoke("mesh.zone.remove", id=obj, name=name)
+
     def photo_load(self, obj, path, name, **options):
         """Add a reference photo. pose="front", "three_quarter" or "profile" gives the expected turn of the head."""
         return self.invoke("view.photo.load", id=obj, path=str(Path(path).resolve()), name=name, **options)
@@ -180,6 +184,10 @@ class Client:
 
     def photo_list(self, obj):
         return self.invoke("view.photo.list", id=obj)
+
+    def photo_remove(self, obj, view):
+        """Remove a view, its landmarks and contours. Keep the image file."""
+        return self.invoke("view.photo.remove", id=obj, view=view)
 
     def photo_show(self, obj, view=None, **options):
         """Look through a calibrated photo, or return to the free camera when view is omitted."""

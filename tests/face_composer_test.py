@@ -130,7 +130,7 @@ def zones(c, folder):
     c.zone_load(other, "brow")
     assert c.invoke("mesh.read", id=other)["mask"] == masks["brow"]
     reject("Zone", c.zone_copy, base, create(c, ([[0, 0, 0], [1, 0, 0], [0, 1, 0]], [0, 1, 2], [[0, 0], [1, 0], [0, 1]])))
-    c.invoke("mesh.zone.remove", id=other, name="brow")
+    c.zone_remove(other, "brow")
     reject("Zone", c.zone_load, other, "brow")
     assert c.invoke("history.undo")["changed"] and len(c.zone_list(other)) == len(names)
     c.invoke("mesh.clear_mask", id=other)

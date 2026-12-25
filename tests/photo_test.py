@@ -222,7 +222,7 @@ def document(c, folder, obj):
     assert "photo" not in c.invoke("view.inspect")
     reject("Photo", c.photo_show, obj, "absent")
     # Undo restores a removed photo.
-    c.invoke("view.photo.remove", id=obj, view="profil")
+    c.photo_remove(obj, "profil")
     assert len(c.photo_list(obj)["views"]) == 2
     c.invoke("history.undo")
     assert c.photo_list(obj) == before

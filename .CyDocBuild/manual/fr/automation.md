@@ -5,7 +5,7 @@ description: Automatiser la création de maillages et connecter des outils au do
 section: Manuel MeshShade
 parent: overview
 order: 6
-sourceRevision: 13
+sourceRevision: 14
 ---
 
 # CLI, SDK et MCP
@@ -68,6 +68,10 @@ MeshShade.exe --mcp-port 8765 --mcp-tools modeling
 ```
 
 Les profils sont `full` (défaut), `essential`, `modeling`, `materials`, `sculpt`, `animation`, `production` et `cad`. `MESHSHADE_MCP_TOOLS` fait le même choix pour l’éditeur. Le profil d’accès `--mcp-profile` reste indépendant et continue de s’appliquer.
+
+Pour les visages et les photos de référence, utilisez `--tools sculpt` ou `--tools animation`. Les deux profils proposent `mesh.zone.*`, `view.photo.*`, `mesh.photo.*`, `mesh.face.*` et `mesh.preview_image`. Choisissez `animation` pour `mesh.morph.extract_zone`, `mesh.morph.freeze`, `mesh.morph.save` et `mesh.morph.load`. Le profil `production` inclut `mesh.export_unreal_update` et `mesh.preview_image`.
+
+Dans le SDK Python, `c.zone_remove(obj, name)` conserve le masque courant. `c.photo_remove(obj, view)` retire la vue, les repères et les contours du projet et conserve le fichier image sur le disque.
 
 - **Voir le résultat**. `render.sheet` cadre la scène, un groupe ou une liste d’objets et réunit plusieurs vues dans une image. Sans `path`, `render.sheet` et `render.image` renvoient l’image directement au client MCP. `fit` cadre les objets visibles dans `render.image`.
 - **Mesurer**. Les outils de création et d’édition renvoient `measure` avec les dimensions, les limites, l’aire, le volume et les bords ouverts, en mètres dans la scène. Au-delà de 200 000 triangles, l’aire, le volume et les bords ouverts se demandent avec `mesh.measure`, qui donne aussi l’écart entre deux objets.

@@ -11,8 +11,8 @@
     </td>
     <td width="300" align="right" valign="top">
       <p><sub>Licence de l’application</sub><br><a href="LICENSE"><strong>GPL-3.0-or-later</strong></a></p>
-      <p><sub>Version</sub><br><a href="CHANGELOG.md"><strong>0.16.0</strong></a><br><strong>En développement</strong></p>
-      <p><a href="https://github.com/MrMybal/MeshShade/releases/tag/v0.16.0"><strong>Fichiers de la version</strong></a><br><sub>Windows x64 · Linux x64</sub></p>
+      <p><sub>Version</sub><br><a href="CHANGELOG.md"><strong>0.17.0</strong></a><br><strong>En développement</strong></p>
+      <p><a href="https://github.com/MrMybal/MeshShade/releases/tag/v0.17.0"><strong>Fichiers de la version</strong></a><br><sub>Windows x64 · Linux x64</sub></p>
     </td>
   </tr>
 </table>
@@ -27,7 +27,7 @@
 
 MeshShade est un éditeur 3D natif en C++20 et Vulkan pour les artistes, concepteurs et développeurs qui souhaitent travailler sur le même modèle depuis le viewport, des scripts ou un client MCP.
 
-MeshShade 0.16.0 repère les défauts d’assemblage, ajuste des accessoires aux personnages et exporte des formes pour CyDNA. Les scripts et les clients MCP peuvent découper, déplier et exporter des maillages statiques sans Blender. [Notes de version](VERSION.fr.md)
+Composez un visage par zones, ajustez-le à des photos calibrées et contrôlez ses expressions. MeshShade 0.17.0 ajoute 25 outils MCP et un plugin pour mettre à jour les personnages existants dans Unreal. [Notes de version](VERSION.fr.md)
 
 ![Espace de retopologie MeshShade avec la cage projetée et les outils d’édition](.CyDocBuild/assets/workspace.png)
 
@@ -43,11 +43,11 @@ MeshShade 0.16.0 repère les défauts d’assemblage, ajuste des accessoires aux
 
 ## Installation
 
-Télécharger le setup Windows x64 hors ligne, le .run ou le .deb Linux x64, ou l’archive complète `*-portable.zip`. Les paquets Linux ciblent les distributions compatibles avec Ubuntu 24.04. Un pilote Vulkan 1.1 est nécessaire sur les deux plateformes. [Fichiers de la version](https://github.com/MrMybal/MeshShade/releases/tag/v0.16.0)
+Télécharger le setup Windows x64 hors ligne, le .run ou le .deb Linux x64, ou l’archive complète `*-portable.zip`. Les paquets Linux ciblent les distributions compatibles avec Ubuntu 24.04. Un pilote Vulkan 1.1 est nécessaire sur les deux plateformes. [Fichiers de la version](https://github.com/MrMybal/MeshShade/releases/tag/v0.17.0)
 
 Sous Windows, le setup propose `%LOCALAPPDATA%\Programs\MeshShade` pour l’utilisateur courant. On peut choisir un autre dossier vide et accessible en écriture. Pour une copie portable, extraire toute l’archive et lancer **MeshShade.exe** sous Windows ou **MeshShade** sous Linux. Installer Blender séparément pour les outils qui en dépendent.
 
-**File → Check for updates…** utilise le moteur CyInstaller de la copie en cours. Le mode GitHub vérifie les fichiers par SHA-256 sur HTTPS. Pour migrer une installation Windows 0.10.1 signée, la désinstaller en conservant la configuration et les données, puis lancer le setup hors ligne 0.16.0. [Manuel d’installation et de migration](Documentation/Documentation.html#/fr/install)
+**File → Check for updates…** utilise le moteur CyInstaller de la copie en cours. Le mode GitHub vérifie les fichiers par SHA-256 sur HTTPS. Pour migrer une installation Windows 0.10.1 signée, la désinstaller en conservant la configuration et les données, puis lancer le setup hors ligne 0.17.0. [Manuel d’installation et de migration](Documentation/Documentation.html#/fr/install)
 
 ## Compiler depuis les sources
 
@@ -77,7 +77,7 @@ Utiliser CyInstaller 0.1.1 et vérifier les empreintes des téléchargements ava
 
 ```sh
 python3 scripts/package-cyinstaller.py build --app-dir build/stage --out out/linux-x64 --engine ./tools/cyinstall
-python3 scripts/package-cyinstaller.py merge out/win-x64 out/linux-x64 --out out/v0.16.0 --engine ./tools/cyinstall
+python3 scripts/package-cyinstaller.py merge out/win-x64 out/linux-x64 --out out/v0.17.0 --engine ./tools/cyinstall
 ```
 
 </details>

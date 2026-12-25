@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-set(MESHSHADE_VERSION "0.16.0" CACHE STRING "MeshShade release version")
+set(MESHSHADE_VERSION "0.17.0" CACHE STRING "MeshShade release version")
 project(MeshShade VERSION "${MESHSHADE_VERSION}" LANGUAGES C CXX)
 
 if(MSVC AND CMAKE_GENERATOR MATCHES "Ninja")

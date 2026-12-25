@@ -99,12 +99,27 @@ def main():
     client.close()
 
     complete = len(json.dumps(full))
+    face_tools = {
+        "mesh.zone.store", "mesh.zone.load", "mesh.zone.list", "mesh.zone.copy", "mesh.zone.remove",
+        "view.photo.load", "view.photo.mark", "view.photo.contour", "view.photo.solve", "view.photo.list",
+        "view.photo.show", "view.photo.save", "view.photo.open", "view.photo.remove",
+        "mesh.photo.measure", "mesh.photo.fit_shape", "mesh.preview_image",
+        "mesh.face.check", "mesh.face.seat_lids", "mesh.face.bake",
+    }
+    expected = {
+        "sculpt": face_tools,
+        "animation": face_tools | {"mesh.morph.extract_zone", "mesh.morph.freeze", "mesh.morph.save", "mesh.morph.load"},
+        "production": {"mesh.export_unreal_update", "mesh.preview_image"},
+    }
+    assert set().union(*expected.values()) <= {tool["name"] for tool in full}
     for name in ("essential", "modeling", "materials", "sculpt", "animation", "production", "cad"):
         client = Mcp(cli, "--tools", name)
         tools = {t["name"]: t for t in client.tools()}
         size = len(json.dumps(list(tools.values())))
         print(f"{name}: {len(tools)} tools, {size / complete:.0%} of the catalogue")
         assert {"scene.inspect", "scene.batch", "tools.find", "tools.invoke"} <= set(tools) and size < complete * .55
+        missing = expected.get(name, set()) - tools.keys()
+        assert not missing, (name, missing)
         for tool in full:
             if tool["name"] in tools:
                 assert tools[tool["name"]] == tool, tool["name"]
