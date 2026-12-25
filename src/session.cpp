@@ -9,6 +9,7 @@
 #include "meshshade/exchange.hpp"
 #include "meshshade/automation.hpp"
 #include "meshshade/preview.hpp"
+#include "meshshade/face.hpp"
 #include "meshshade/contacts.hpp"
 #include "parallel.hpp"
 #include "weld.hpp"
@@ -1278,6 +1279,7 @@ Session::Session(std::filesystem::path resources, bool control_mcp_operations)
     register_rig();
     register_character();
     register_photo();
+    register_face();
     register_shapes();
     register_plugins();
 }
@@ -3559,6 +3561,7 @@ void Session::register_modeling() {
 #include "session_rig.inl"
 #include "session_character.inl"
 #include "session_photo_tools.inl"
+#include "session_face.inl"
 #include "session_shape_tools.inl"
 #include "session_modifiers.inl"
 #include "session_retopology.inl"

@@ -21,8 +21,9 @@ public:
     // One freedom a vertex, from 0 to 1. Lower values follow less.
     SmoothField(const Mesh& mesh, std::span<const float> freedom, const cymcp::Cancellation& cancellation, std::size_t node_limit = 6000);
 
-    // Energy of a displacement in centimetres: stiffness on its bending, stretch on its slope.
-    void prepare(double stiffness, double stretch);
+    // Energy of a displacement in centimetres: stiffness on its bending, stretch on its slope, hold on its size.
+    // A larger hold keeps the displacement around the places that ask for it.
+    void prepare(double stiffness, double stretch, double hold = 1e-4);
     void solve(std::span<double> x) const { factor_.solve(x); }
 
     std::size_t size() const { return nodes_.size(); }           // Free nodes.
@@ -31,6 +32,16 @@ public:
     // Free nodes that carry a point of a triangle.
     Shares shares(std::uint32_t triangle, glm::dvec3 weights) const;
     std::span<const Share> vertex_shares(std::uint32_t vertex) const { return row(vertex); }
+    // Something to reach at one place, along one direction.
+    struct Pull {
+        std::size_t place{};
+        glm::dvec3 gradient{};  // Change of the measure for one centimetre.
+        double missing{};       // In the unit of the measure, from the present displacement.
+        double weight{};
+    };
+    // Smoothest displacement of the nodes, in centimetres, that answers the pulls. Now is the one they were measured with.
+    std::vector<glm::dvec3> pull(std::span<const Shares> places, std::span<const Pull> pulls, std::span<const glm::dvec3> now,
+                                 const cymcp::Cancellation& cancellation) const;
     // Displacement of each vertex, from that of the free nodes. Separate parts follow the skin next to them.
     std::vector<glm::vec3> spread(std::span<const glm::dvec3> nodes) const;
 

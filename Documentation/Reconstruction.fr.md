@@ -241,9 +241,44 @@ v = centre_px[1] − k · q.z
 
 X pointe vers la gauche du sujet, Y vers l’avant et Z vers le haut. Les chemins des images sont relatifs au fichier.
 
+### Contrôler un visage et reposer les paupières
+
+Un visage composé ou recalé peut avoir une paupière dans le globe, un œil qui ne se ferme plus ou des lèvres qui se croisent. `mesh.face.check` mesure ces défauts sans rien modifier. Les zones `paupieres` et `bouche` indiquent où chercher. La zone des paupières entoure les deux yeux, ouverts au repos. La zone de la bouche suit les lèvres de près.
+
+```python
+r = app.face_check(tete, depart)                 # depart : la tête d’origine, mêmes sommets
+print(r["verdict"])
+for ligne in r["checks"] + r["expressions"]:
+    if ligne["verdict"] != "bon":
+        print(ligne)
+
+essai = app.face_seat_lids(tete)                 # ne modifie rien
+print(essai["rest"]["max_move_mm"], essai["rest"]["eyes"])
+app.face_seat_lids(tete, apply=True, expected_document_stamp=essai["document_stamp"])
+```
+
+| Contrôle | Limite par défaut |
+|---|---|
+| `lid_gap` | écart entre −0,2 et 1,5 mm. `lowest_mm` est le point le plus enfoncé, `edge_mm` l’écart médian le long du bord |
+| `closed_eye` dans une expression `eyeBlink` | ouverture restante de 0,15 mm au plus |
+| `lips_closed` | 0,3 mm d’ouverture au repos |
+| `lips_crossing` | 2,5 mm, car les lèvres d’une tête saine se recouvrent déjà de 1 à 2 mm |
+| `folded_faces` | 10 % de plus que la référence, au repos et dans la même expression |
+| `move` d’une expression | 8 cm |
+| `base_distance` | 12 cm |
+
+Le globe est reconnu comme la pièce ronde derrière les paupières. `eyes` donne son emplacement de matériau si elle n’est pas séparée. `skipped` nomme les contrôles non faits, par exemple sans référence.
+
+`mesh.face.seat_lids` ne déplace que la zone des paupières. Il écrit une cible `lid_seat` et corrige les expressions sur place. Le relancer repart de la forme sans cette cible. Il ne connaît pas la forme voulue de la paupière : il la ramène au plus près devant le globe, sans rétablir un volume perdu. `lining=false` laisse la doublure en place.
+
+| Opération | Paramètres principaux |
+|---|---|
+| `mesh.face.check` | `reference`, `expressions`, `lids`, `lips`, `eyes`, `lid_gap_mm`, `lip_crossing_mm`, `max_expression_cm`, `max_base_cm`, `fold_margin` |
+| `mesh.face.seat_lids` | `gap_mm`, `expressions`, `lids`, `eyes`, `lining`, `lining_depth_mm`, `output`, `name`, `apply` |
+
 ## Vérification
 
-Les tests CTest s’exécutent hors ligne. Le test `meshshade_character` passe par le SDK, le CLI et MCP. Le test `meshshade_face_composer` couvre les zones, le mélange par zone, la tolérance de contact et les fichiers binaires. Le test `meshshade_photo` couvre le calage, la mesure des contours, le recalage de la forme et les images grises. Pour tester les échanges glTF, définir `MESHSHADE_BLENDER` avant la configuration CMake. Pour comparer le pack avec le codec et l’évaluateur CPU de CyDNA, renseigner `MESHSHADE_CYDNA_SOURCE_DIR` et ajouter les installations CySkalyr et CySokl à `CMAKE_PREFIX_PATH`.
+Les tests CTest s’exécutent hors ligne. Le test `meshshade_character` passe par le SDK, le CLI et MCP. Le test `meshshade_face_composer` couvre les zones, le mélange par zone, la tolérance de contact et les fichiers binaires. Le test `meshshade_photo` couvre le calage, la mesure des contours, le recalage de la forme et les images grises. Le test `meshshade_face_check` couvre le contrôle du visage et des paupières. Pour tester les échanges glTF, définir `MESHSHADE_BLENDER` avant la configuration CMake. Pour comparer le pack avec le codec et l’évaluateur CPU de CyDNA, renseigner `MESHSHADE_CYDNA_SOURCE_DIR` et ajouter les installations CySkalyr et CySokl à `CMAKE_PREFIX_PATH`.
 
 Pour exercer le pilote AL03, la transmission entre processus, le lot FA16 et la reprojection sur les données locales, exécuter `python -B tests/reconstruction_integration.py CHEMIN_CLI DOSSIER_ALIEN_TRELLIS DOSSIER_TRAVAIL --bake`. Ajouter `--generate` uniquement sur un hôte équipé de TRELLIS et du détourage. Le test ne lance pas Shaderixel et n’installe aucun modèle.
 

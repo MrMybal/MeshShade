@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "smooth_field.hpp"
+#include "dense.hpp"
 #include "parallel.hpp"
 #include "weld.hpp"
 #include <glm/geometric.hpp>
@@ -365,7 +366,7 @@ void SmoothField::follow(const Mesh& mesh, std::span<const float> free, const st
     });
 }
 
-void SmoothField::prepare(double stiffness, double stretch) {
+void SmoothField::prepare(double stiffness, double stretch, double hold) {
     // The reference setting was found on a head with one vertex every 3 square millimetres.
     constexpr double usual_area = .03;
     std::vector<EnvelopeCholesky::Entry> entries;
@@ -383,7 +384,7 @@ void SmoothField::prepare(double stiffness, double stretch) {
     }
     for (std::uint32_t i = 0; i < nodes_.size(); ++i) {
         const double f = std::max(1e-3, freedom_[i]);
-        add(i, i, 1e-4 * std::max(1e-6, area[i]) / usual_area + .25 * area[i] * (1 - f) / f);
+        add(i, i, hold * std::max(1e-6, area[i]) / usual_area + .25 * area[i] * (1 - f) / f);
     }
     factor_ = EnvelopeCholesky(nodes_.size(), std::move(entries));
 }
@@ -400,6 +401,46 @@ SmoothField::Shares SmoothField::shares(std::uint32_t triangle, glm::dvec3 weigh
     }
     result.resize(kept);
     return result;
+}
+
+std::vector<dvec3> SmoothField::pull(std::span<const Shares> places, std::span<const Pull> pulls, std::span<const dvec3> now,
+                                     const cymcp::Cancellation& cancellation) const {
+    const auto n = size(), m = pulls.size();
+    // The large matrix never changes. Each call only solves a system of the size of the pulls.
+    std::vector<double> response(places.size() * n);
+    parallel_blocks(places.size(), 4, [&](std::size_t begin, std::size_t end) {
+        for (auto i = begin; i < end; ++i) {
+            cancellation.check();
+            const std::span line(response.data() + i * n, n);
+            for (const auto& s : places[i]) line[s.node] += s.weight;
+            solve(line);
+        }
+    });
+    std::vector<double> matrix(m * m), right(m);
+    parallel_blocks(m, 16, [&](std::size_t begin, std::size_t end) {
+        for (auto i = begin; i < end; ++i) {
+            const auto& a = pulls[i];
+            dvec3 present(0);
+            for (const auto& s : places[a.place]) present += double(s.weight) * now[s.node];
+            right[i] = a.weight * (a.missing + glm::dot(a.gradient, present));
+            for (std::size_t j = 0; j <= i; ++j) {
+                const auto& b = pulls[j];
+                const double g = glm::dot(a.gradient, b.gradient) * a.weight * b.weight;
+                double sum = 0;
+                if (g != 0) for (const auto& s : places[a.place]) sum += s.weight * response[b.place * n + s.node];
+                matrix[i * m + j] = g * sum + (i == j);
+            }
+        }
+    });
+    if (!cholesky(matrix, m)) throw std::invalid_argument("The constraints contradict each other");
+    cholesky_solve(matrix, m, right);
+    std::vector<dvec3> nodes(n);
+    for (std::size_t i = 0; i < m; ++i) {
+        const auto force = pulls[i].gradient * (pulls[i].weight * right[i]);
+        const auto* line = response.data() + pulls[i].place * n;
+        for (std::size_t k = 0; k < n; ++k) nodes[k] += force * line[k];
+    }
+    return nodes;
 }
 
 std::vector<vec3> SmoothField::spread(std::span<const dvec3> nodes) const {

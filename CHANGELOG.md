@@ -27,6 +27,9 @@
 - Le rapport donne la profondeur des nouveaux croisements et les zones concernées.
 - `mesh.verify_canonical` sépare les défauts présents dans la référence des défauts nouveaux. Une référence comparée à elle-même est valide. `strict=true` rétablit l’ancien verdict.
 
+- `mesh.face.check` contrôle un visage qui parle : écart entre les paupières et le globe, œil fermé dans un clignement, lèvres au repos, faces repliées, taille des expressions et écart à la tête de départ. Chaque ligne répond « bon » ou « à revoir ». Une paupière enfoncée est signalée avec l’œil et la profondeur.
+- `mesh.face.seat_lids` repose les paupières sur le globe au repos et dans chaque expression. Le bord revient à un écart normal, la doublure passe sous le globe et l’œil se ferme complètement. Une tête saine ne bouge presque pas.
+
 ### Performances
 
 - Le contrôle des croisements ne relit que les triangles proches de l’édition. Sur une tête de 1,9 million de sommets, dix déformations locales passent d’environ 22 s à 0,5 s au plus après la première édition, avec les mêmes croisements trouvés.

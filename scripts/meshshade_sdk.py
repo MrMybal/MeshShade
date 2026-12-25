@@ -199,6 +199,14 @@ class Client:
         """Smoothest displacement onto the landmarks and contours. Read the figures first, then pass apply=True."""
         return self.invoke("mesh.photo.fit_shape", id=obj, apply=apply, **options, **({"zone": zone} if zone is not None else {}))
 
+    def face_check(self, obj, reference=None, **options):
+        """Lids, blinks, lips, folded faces and size of the expressions. Changes nothing."""
+        return self.invoke("mesh.face.check", id=obj, **options, **({"reference": reference} if reference is not None else {}))
+
+    def face_seat_lids(self, obj, *, apply=False, **options):
+        """Seat the eyelids on the eyeballs at rest and in the expressions. Read the figures first, then pass apply=True."""
+        return self.invoke("mesh.face.seat_lids", id=obj, apply=apply, **options)
+
     def preview_image(self, obj, *, path=None, **options):
         """Grey picture drawn on the processor, without a graphics card."""
         return self.invoke("mesh.preview_image", id=obj, **options, **({"path": str(Path(path).resolve())} if path is not None else {}))

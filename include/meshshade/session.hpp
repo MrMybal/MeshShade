@@ -303,6 +303,7 @@ private:
     void register_rig();
     void register_character();
     void register_photo();
+    void register_face();
     void register_plugins();
 
     std::filesystem::path resources_;
