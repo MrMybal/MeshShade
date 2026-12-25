@@ -46,7 +46,7 @@ add_subdirectory("${cymcpsdk_SOURCE_DIR}" "${CMAKE_BINARY_DIR}/deps/cymcpsdk" EX
 
 add_library(meshshade_sdk STATIC src/animation.cpp src/bim.cpp src/bevel.cpp src/automation.cpp src/boolean.cpp src/contacts.cpp src/native_exchange.cpp src/uv_unwrap.cpp src/revolve.cpp
     src/geometry.cpp src/graph.cpp src/graph_operators.cpp src/modifiers.cpp
-    src/character_fit.cpp src/cydna_export.cpp src/morph.cpp src/paint.cpp src/physics.cpp src/plugins.cpp src/retopology.cpp src/rig.cpp src/session.cpp src/shaderixel_bake.cpp src/surface.cpp src/surface_report.cpp
+    src/character_fit.cpp src/cydna_export.cpp src/morph.cpp src/mesh_file.cpp src/paint.cpp src/physics.cpp src/plugins.cpp src/retopology.cpp src/rig.cpp src/session.cpp src/shaderixel_bake.cpp src/surface.cpp src/surface_report.cpp
     src/textures.cpp src/production.cpp src/topology.cpp src/workflow.cpp src/sweep.cpp src/edge_wear.cpp src/workers.cpp)
 find_package(Threads REQUIRED)
 add_library(meshshade_shaderixel_baker STATIC third_party/shaderixel/mesh/MeshBake.cpp)
@@ -225,6 +225,9 @@ if(BUILD_TESTING)
             set_tests_properties(meshshade_character_exchange PROPERTIES
                 ENVIRONMENT "MESHSHADE_BLENDER=$ENV{MESHSHADE_BLENDER}")
         endif()
+        add_test(NAME meshshade_face_composer
+            COMMAND "${Python3_EXECUTABLE}" -B "${PROJECT_SOURCE_DIR}/tests/face_composer_test.py"
+                "$<TARGET_FILE:meshshade-cli>")
         add_test(NAME meshshade_ai_tools
             COMMAND "${Python3_EXECUTABLE}" -B "${PROJECT_SOURCE_DIR}/tests/ai_tools.py"
                 "$<TARGET_FILE:meshshade-cli>")

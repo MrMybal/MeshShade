@@ -136,7 +136,7 @@
         if (r.contains("review") && r["review"].is_object()) {
             const auto& report=r["review"];
             const auto& initial=report["requested"];
-            ImGui::Text("Existing %d    New %d    After reduction %d    %s",initial["existing"].get<int>(),
+            ImGui::Text("Existing near the edit %d    New %d    After reduction %d    %s",initial["existing"].get<int>(),
                 initial["introduced"].get<int>(),report["evaluated"]["introduced"].get<int>(),r.value("applied",false)?"Applied":"Not applied");
             const auto& pairs=initial["new_pairs"];
             if (!pairs.empty() && obj && r["id"]==obj->id) {

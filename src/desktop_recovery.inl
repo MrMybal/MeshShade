@@ -178,6 +178,8 @@ private:
         std::filesystem::remove(file(id, ".json"), ignored);
         std::filesystem::remove(file(id, ".meshshade"), ignored);
         if (assets) std::filesystem::remove_all(file(id, ".assets"), ignored);
+        else for (const auto& entry : std::filesystem::directory_iterator(file(id, ".assets"), ignored))
+            if (entry.path().extension() == ".bin") std::filesystem::remove(entry.path(), ignored);
     }
 
     Session& session_;

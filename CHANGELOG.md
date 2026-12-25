@@ -1,5 +1,31 @@
 # Changelog
 
+## [Non publié]
+
+### Personnages
+
+- Un masque de sculpture se garde comme zone nommée avec `mesh.zone.store`. Les zones se rechargent, se combinent, se copient entre deux maillages de même topologie et s’enregistrent dans le projet. `mesh.region.*` accepte `zone` à la place d’une boîte.
+- `mesh.morph.extract_zone` prend une seule zone d’un autre visage, par exemple le nez. La peau autour de la zone cale le donneur. La forme, la taille et la position peuvent recevoir trois poids séparés. Les parties fermées comme les yeux restent rigides.
+- `mesh.morph.freeze` fixe le visage composé dans le neutre et garde les expressions.
+- Dans **Sculpt**, **Zones** gère les zones et les affiche en couleur. **Face** choisit un donneur par zone, règle les poids et propose un visage au hasard.
+- `mesh.morph.save` et `mesh.morph.load` échangent les cibles dans un fichier binaire. `mesh.morph.load` lit aussi les fichiers `.morph` du module ue27.
+- `mesh.surface.save` peut joindre les cibles, les zones et le skinning au fichier MSF1 avec `blocks`.
+
+### Contrôles
+
+- `contact_tolerance_mm` accepte les croisements peu profonds et les signale. `allow_contact` accepte les contacts entre deux zones, par exemple les paupières. Sans ces paramètres, tout nouveau croisement reste refusé.
+- Le rapport donne la profondeur des nouveaux croisements et les zones concernées.
+- `mesh.verify_canonical` sépare les défauts présents dans la référence des défauts nouveaux. Une référence comparée à elle-même est valide. `strict=true` rétablit l’ancien verdict.
+
+### Performances
+
+- Le contrôle des croisements ne relit que les triangles proches de l’édition. Sur une tête de 1,9 million de sommets, dix déformations locales passent d’environ 22 s à 0,5 s au plus après la première édition, avec les mêmes croisements trouvés.
+- À partir de 16 Mio de données, `scene.save` écrit la géométrie, les cibles et les poids dans un fichier binaire sous `Nom.assets`.
+
+### Compatibilité des projets
+
+Les projets qui contiennent des zones ou un fichier binaire utilisent le format 12, illisible par la 0.16.0. Déplacer le dossier `Nom.assets` avec le projet. `binary=false` garde tout dans le JSON. Les formats 1 à 11 restent lisibles.
+
 ## [0.16.0] - 2026-12-22
 <!-- cyinstaller: severity=recommended -->
 

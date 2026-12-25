@@ -236,6 +236,7 @@
                     ImGui::Checkbox("Reduce on collision",&quality_reduce);
                     p["apply"]=!quality_preview;
                     p["reduce_on_collision"]=quality_reduce;
+                    zone_choice(*selected,p);
                     if (ImGui::Button("Relax")) run("mesh.region.relax",p);
                     ImGui::SameLine();
                     if (ImGui::Button("Move")) {p["offset"]=region_offset;run("mesh.region.deform",p);}

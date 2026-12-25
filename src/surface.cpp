@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "meshshade/surface.hpp"
+#include "parallel.hpp"
 
 #include <glm/common.hpp>
 #include <glm/geometric.hpp>
@@ -119,21 +120,35 @@ vec3 closest_barycentric(const std::array<const Vertex*, 3>& tri, vec3 point) {
 }
 }
 
+namespace {
+constexpr Index leaf_triangles = 8;
+// The halves of a node are fixed by its size, so every subtree knows its place before it is built.
+Index tree_nodes(Index count) {
+    if (count <= leaf_triangles) return 1;
+    const auto split = count / 2;
+    const auto left = tree_nodes(split);
+    return 1 + left + (count - split == split ? left : tree_nodes(count - split));
+}
+}
+
 MeshSurface::MeshSurface(std::shared_ptr<const Mesh> mesh) : mesh_(std::move(mesh)) {
     order_.resize(mesh_->indices.size() / 3);
     if (order_.empty()) return;
     std::iota(order_.begin(), order_.end(), 0u);
     struct Bounds { vec3 low, high, center; };
-    std::vector<Bounds> triangles;
-    triangles.reserve(order_.size());
-    for (const auto index : order_) {
-        const auto tri = corners(*mesh_, index);
-        const auto a = tri[0]->position, b = tri[1]->position, c = tri[2]->position;
-        triangles.push_back({glm::min(a, glm::min(b, c)), glm::max(a, glm::max(b, c)), (a + b + c) / 3.f});
-    }
-    nodes_.reserve(order_.size() / 3 + 1);
-    const auto build = [&](const auto& self, Index first, Index count) -> Index {
-        const auto index = static_cast<Index>(nodes_.size());
+    std::vector<Bounds> triangles(order_.size());
+    parallel_blocks(order_.size(), 65536, [&](std::size_t begin, std::size_t end) {
+        for (auto i = begin; i < end; ++i) {
+            const auto tri = corners(*mesh_, static_cast<Index>(i));
+            const auto a = tri[0]->position, b = tri[1]->position, c = tri[2]->position;
+            triangles[i] = {glm::min(a, glm::min(b, c)), glm::max(a, glm::max(b, c)), (a + b + c) / 3.f};
+        }
+    });
+    nodes_.resize(tree_nodes(static_cast<Index>(order_.size())));
+    struct Range { Index node, first, count; };
+    // Measure and split one node. A leaf returns no children.
+    const auto divide = [&](Range range) -> std::optional<std::array<Range, 2>> {
+        const auto [index, first, count] = range;
         auto low = triangles[order_[first]].low, high = triangles[order_[first]].high;
         auto min_center = triangles[order_[first]].center, max_center = min_center;
         for (Index i = first + 1; i < first + count; ++i) {
@@ -143,8 +158,8 @@ MeshSurface::MeshSurface(std::shared_ptr<const Mesh> mesh) : mesh_(std::move(mes
             min_center = glm::min(min_center, b.center);
             max_center = glm::max(max_center, b.center);
         }
-        nodes_.push_back({low, high, first, count});
-        if (count <= 8) return index;
+        nodes_[index] = {low, high, first, count};
+        if (count <= leaf_triangles) return {};
         const auto extent = max_center - min_center;
         const int axis = extent.x >= extent.y && extent.x >= extent.z ? 0 : extent.y >= extent.z ? 1 : 2;
         auto begin = order_.begin() + first;
@@ -153,13 +168,53 @@ MeshSurface::MeshSurface(std::shared_ptr<const Mesh> mesh) : mesh_(std::move(mes
             const auto ca = triangles[a].center[axis], cb = triangles[b].center[axis];
             return ca < cb || (ca == cb && a < b);
         });
-        self(self, first, split);
-        const auto right = self(self, first + split, count - split);
+        const auto right = index + 1 + tree_nodes(split);
         nodes_[index].count = 0;
         nodes_[index].right = right;
-        return index;
+        return std::array{Range{index + 1, first, split}, Range{right, first + split, count - split}};
     };
-    build(build, 0, static_cast<Index>(order_.size()));
+    const auto build = [&](const auto& self, Range range) -> void {
+        if (const auto halves = divide(range)) for (const auto& half : *halves) self(self, half);
+    };
+    // The top of the tree is split level by level, then the subtrees are built side by side.
+    std::vector<Range> ranges{{0, 0, static_cast<Index>(order_.size())}};
+    while (ranges.size() < 32 && ranges.front().count > 16384) {
+        std::vector<Range> next(ranges.size() * 2);
+        parallel_blocks(ranges.size(), 1, [&](std::size_t begin, std::size_t end) {
+            for (auto i = begin; i < end; ++i) {
+                const auto halves = *divide(ranges[i]);
+                next[2 * i] = halves[0];
+                next[2 * i + 1] = halves[1];
+            }
+        });
+        ranges = std::move(next);
+    }
+    parallel_blocks(ranges.size(), 1, [&](std::size_t begin, std::size_t end) {
+        for (auto i = begin; i < end; ++i) build(build, ranges[i]);
+    });
+}
+
+MeshSurface::MeshSurface(std::shared_ptr<const Mesh> mesh, const MeshSurface& previous)
+    : mesh_(std::move(mesh)), nodes_(previous.nodes_), order_(previous.order_) {
+    if (mesh_->indices.size() / 3 != order_.size()) throw std::invalid_argument("A search tree needs the same triangles");
+    parallel_blocks(nodes_.size(), 16384, [&](std::size_t begin, std::size_t end) {
+        for (auto n = begin; n < end; ++n) {
+            auto& node = nodes_[n];
+            if (!node.count) continue;
+            node.low = vec3(std::numeric_limits<float>::max());
+            node.high = -node.low;
+            for (Index i = 0; i < node.count; ++i)
+                for (const auto* corner : corners(*mesh_, order_[node.first + i])) {
+                    node.low = glm::min(node.low, corner->position);
+                    node.high = glm::max(node.high, corner->position);
+                }
+        }
+    });
+    // Children always follow their parent.
+    for (auto n = nodes_.size(); n--;) if (auto& node = nodes_[n]; !node.count) {
+        node.low = glm::min(nodes_[n + 1].low, nodes_[node.right].low);
+        node.high = glm::max(nodes_[n + 1].high, nodes_[node.right].high);
+    }
 }
 
 std::optional<SurfacePoint> MeshSurface::ray(vec3 origin, vec3 direction) const {

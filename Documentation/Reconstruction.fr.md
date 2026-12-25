@@ -76,7 +76,7 @@ Pour finir un maillage déjà inspecté, utiliser `app.project_low(high, "work/a
 
 1. **Référence et volume.** Détourer une veste, une coiffure ou une paire de lunettes dans **References**. Régler la longueur réelle du grand axe et décoder avec TRELLIS.2. Conserver la surface haute et le fichier `dual.npz`.
 2. **Retopologie, UV et cuisson.** Sur la copie de travail, corriger les parties flottantes, garder les ouvertures et placer la pièce sur le corps neutre. Utiliser **Selected high to UV mesh + bake**. Vérifier la couverture, les normales, le dépliage et la carte des rayons manqués. Conserver la pièce basse avec ses cartes.
-3. **Corps canonique.** Dans **Quality → Canonical topology**, sélectionner le corps neutre, cliquer sur **Use selected neutral**, sélectionner l’archétype et lancer **Verify selection**. Le contrôle exige les mêmes sommets, les mêmes indices de polygones dans le même ordre et les mêmes UV0 et UV1 par indice. Il signale les coutures séparées, les normales opposées et les faces dégénérées ou retournées. La correspondance miroir provient du neutre autour de X = 0 par défaut. Les faces sont comparées en inversant leur orientation, indépendamment de la diagonale des quads. Une expression peut donc être asymétrique. Régler `plane` et `tolerance` en mètres. Utiliser `mirror_axis="Y"` pour un personnage orienté vers +X. Utiliser `symmetry=False` pour une référence volontairement asymétrique.
+3. **Corps canonique.** Dans **Quality → Canonical topology**, sélectionner le corps neutre, cliquer sur **Use selected neutral**, sélectionner l’archétype et lancer **Verify selection**. Le contrôle exige les mêmes sommets, les mêmes indices de polygones dans le même ordre et les mêmes UV0 et UV1 par indice. Il signale les coutures séparées, les normales opposées et les faces dégénérées ou retournées. La correspondance miroir provient du neutre autour de X = 0 par défaut. Les faces sont comparées en inversant leur orientation, indépendamment de la diagonale des quads. Une expression peut donc être asymétrique. Les défauts déjà présents dans la référence figurent dans `original` et les autres dans `new`. Seuls les défauts nouveaux refusent le maillage, sauf avec `strict=true`. Régler `plane` et `tolerance` en mètres. Utiliser `mirror_axis="Y"` pour un personnage orienté vers +X. Utiliser `symmetry=False` pour une référence volontairement asymétrique.
 4. **RBF et skinning.** Les trois maillages doivent partager le même repère local de repos, en mètres, Z vers le haut. Intégrer le placement dans les sommets avant le calcul. Les transformations d’objet et la pose animée sont ignorées. Partir d’un neutre déjà lié. Recaler son armature sur l’archétype, ajuster la pièce basse puis lui transférer les poids du corps cible. Les opérations remplacent les données de l’objet destinataire et sont annulables.
 5. **Échange.** Contrôler une flexion des épaules et des coudes avant de livrer. Exporter le vêtement lié avec `scene.export_file` au format GLB ou glTF 2.0 intégré. L’échange utilise Blender. Les canaux `JOINTS_1` et `WEIGHTS_1` complètent la première série si nécessaire. Pour CyCharStudio, joindre le corps cible avec le même squelette et, au besoin, le fichier de deltas.
 
@@ -109,7 +109,7 @@ app.morph_export_cydna(base, "identite.cydnapack", name="Style_A", part="Body", 
 app.morph_export_cydna(base, "identite.json", name="Style_A")
 ```
 
-`mesh.read` sans option retourne le neutre. Le mélange précède les modificateurs et le skinning. Désactiver les modificateurs avant l’export des cibles. Le glTF conserve les noms, les poids courants et les deltas de position et de normale. Les courbes d’animation de poids ne sont pas importées. Les projets qui utilisent des morphs, plus de 128 os ou le mode huit influences sont enregistrés en version 10. Les anciens formats 1 à 9 restent lisibles.
+`mesh.read` sans option retourne le neutre. Le mélange précède les modificateurs et le skinning. Désactiver les modificateurs avant l’export des cibles. Le glTF conserve les noms, les poids courants et les deltas de position et de normale. Les courbes d’animation de poids ne sont pas importées. Les projets qui utilisent des morphs, plus de 128 os ou le mode huit influences sont enregistrés au moins en version 10. Les formats précédents restent lisibles.
 
 Le fichier `.cydnapack` est une banque de morphs binaire CyDNA v1. Le chargeur `cydna::loadArchetypePackFile` lit le neutre triangulé, les UV0 et les tableaux creux de `SparseMorphDelta`. Les identifiants dérivent du nom UTF-8. Choisir la catégorie à la création ou à l’extraction parmi `Style`, `BodyIdentity`, `FaceIdentity`, `AnatomicalSlider` (par défaut), `Asymmetry`, `FacsExpression` et `FacsCorrective`. Conserver l’ordre des cibles PCA. Le pack contient les formes à pleine amplitude. Les poids courants restent dans le projet, le glTF et le JSON.
 
@@ -121,7 +121,7 @@ Les appels JSONL du CLI et les appels MCP partagent le registre de la session. G
 
 | Opération | Autres paramètres principaux |
 |---|---|
-| `mesh.verify_canonical` | `reference`, `symmetry`, `tolerance`, `mirror_axis`, `plane` |
+| `mesh.verify_canonical` | `reference`, `symmetry`, `tolerance`, `mirror_axis`, `plane`, `strict` |
 | `rig.refit_armature` | `base_body` |
 | `mesh.rbf_fit_asset` | `base_body`, `target_body`, `push_outside_margin`, `transfer_skin` |
 | `rig.transfer_skin` | `source`, `max_influences`, `smoothing_iterations`, `smoothing_strength`, `min_normal_dot`, `max_distance` |
@@ -131,9 +131,48 @@ Les appels JSONL du CLI et les appels MCP partagent le registre de la session. G
 | `mesh.morph.remove` | `name` |
 | `mesh.morph.export_cydna` | `path`, `name` facultatif, `part` et `forward` pour le pack |
 
+### Composer un visage par zones
+
+Tous les visages doivent partager les mêmes sommets et les mêmes polygones. Peindre un masque dans **Sculpt**, ouvrir **Zones**, saisir un nom et choisir **Store mask**. **Show** affiche la zone en couleur sans modifier le masque, **Load** la remet dans le masque et **Copy zones from** reprend toutes les zones d’un autre visage. Un bord progressif donne un raccord plus doux.
+
+Ouvrir ensuite **Face**. Chaque zone a une ligne. Choisir le donneur, puis régler **Shape**, **Size** et **Place** de 0 à 1. **Random** tire un donneur et des poids pour chaque zone en une seule étape d’annulation. **Freeze face** fixe le résultat dans le neutre et garde les expressions. Une zone nommée `head` ou `tete` sert seulement de repère pour la position des autres.
+
+```python
+app.zone_store(base, "nez")                      # le masque peint devient une zone
+app.zone_copy(base, autre)                       # mêmes zones sur un autre visage
+r = app.morph_extract_zone(base, donneur, "nez", "nez_A", split=["shape", "size", "position"])
+print(r["size"], r["seam_gap_mm"], r["max_move_mm"], r["flipped_faces"])
+app.morph_apply(base, "nez_A", 1)
+app.morph_apply(base, "nez_A_size", 0.5)
+app.morph_save(base, "visage.msmorph")
+app.morph_freeze(base)                           # toutes les cibles FaceIdentity
+```
+
+Le donneur est tourné, déplacé et mis à l’échelle pour que sa peau coïncide avec celle du neutre dans un anneau autour de la zone. `ring` fixe les poids de zone qui délimitent cet anneau, `[0.02, 0.4]` par défaut. `size` donne l’échelle trouvée et `seam_gap_mm` l’écart restant au raccord. Une zone en deux parties séparées par le plan de symétrie, comme les yeux, est calée de chaque côté. `mirror=true` rend la forme symétrique autour de `plane`. Avec `rigid_parts`, activé par défaut, une partie fermée comme un œil se déplace sans se déformer.
+
+Le poids 0 redonne le neutre exact et aucun point hors de la zone ne bouge. Contrôler `flipped_faces`. Des paupières de formes très différentes peuvent retourner de petites faces dans le pli.
+
+Les cibles s’enregistrent avec `mesh.morph.save` dans un fichier MSMORPH1 lié aux triangles du neutre. Les positions sont exactes. Les normales tiennent sur 4 octets par défaut, `normals="exact"` les garde entières et `normals="none"` les recalcule à la lecture. Avec `format="ue27"`, `mesh.morph.load` lit un fichier `.morph` ou un dossier, soit un indice int32 et trois float32 en centimètres par ligne.
+
+`scene.save` écrit les grands tableaux dans un fichier binaire sous `Nom.assets` à partir de 16 Mio. Garder ce dossier avec le projet. `binary=true` force ce fichier et `binary=false` garde tout dans le JSON. Les projets avec des zones ou un fichier binaire utilisent la version 12.
+
+| Opération | Autres paramètres principaux |
+|---|---|
+| `mesh.zone.store`, `mesh.zone.remove` | `name` |
+| `mesh.zone.load` | `name`, `combine` : `replace`, `add`, `subtract` ou `intersect` |
+| `mesh.zone.list` | aucun |
+| `mesh.zone.copy` | `source` |
+| `mesh.morph.extract_zone` | `target`, `zone`, `name`, `split`, `ring`, `head`, `mirror`, `mirror_axis`, `plane`, `rigid_parts`, `weight`, `category` |
+| `mesh.morph.freeze` | `names` facultatif |
+| `mesh.morph.save` | `path`, `names`, `normals`, `replace` |
+| `mesh.morph.load` | `path`, `format`, `names`, `weight`, `category` |
+| `mesh.surface.save` | `path`, `keep_uv`, `blocks` : `morphs`, `zones`, `skin` |
+
+Les fichiers sont en petit-boutiste. MSMORPH1 commence par les 8 caractères `MSMORPH1`, le nombre de sommets (uint64), l’empreinte des triangles (uint64) et le nombre de cibles (uint32). Chaque cible contient son nom et sa catégorie, précédés de leur longueur (uint32), son poids (float32), le type de normale (uint32, 0 sans, 1 sur 4 octets, 2 exacte), le nombre de lignes (uint64) et les lignes. L’empreinte est la somme modulo 2^64 de `(indice + 1) × ((rang + 1) × 0x9E3779B97F4A7C15 | 1)` sur tous les coins de triangle. MSF1 version 5 ajoute aux positions et aux triangles des blocs `UV0 `, `NORM`, `ZONE`, `MORF` et `SKIN`, chacun précédé de sa taille (uint64). Un lecteur peut sauter les blocs qu’il ne connaît pas.
+
 ## Vérification
 
-Les tests CTest s’exécutent hors ligne. Le test `meshshade_character` passe par le SDK, le CLI et MCP. Pour tester les échanges glTF, définir `MESHSHADE_BLENDER` avant la configuration CMake. Pour comparer le pack avec le codec et l’évaluateur CPU de CyDNA, renseigner `MESHSHADE_CYDNA_SOURCE_DIR` et ajouter les installations CySkalyr et CySokl à `CMAKE_PREFIX_PATH`.
+Les tests CTest s’exécutent hors ligne. Le test `meshshade_character` passe par le SDK, le CLI et MCP. Le test `meshshade_face_composer` couvre les zones, le mélange par zone, la tolérance de contact et les fichiers binaires. Pour tester les échanges glTF, définir `MESHSHADE_BLENDER` avant la configuration CMake. Pour comparer le pack avec le codec et l’évaluateur CPU de CyDNA, renseigner `MESHSHADE_CYDNA_SOURCE_DIR` et ajouter les installations CySkalyr et CySokl à `CMAKE_PREFIX_PATH`.
 
 Pour exercer le pilote AL03, la transmission entre processus, le lot FA16 et la reprojection sur les données locales, exécuter `python -B tests/reconstruction_integration.py CHEMIN_CLI DOSSIER_ALIEN_TRELLIS DOSSIER_TRAVAIL --bake`. Ajouter `--generate` uniquement sur un hôte équipé de TRELLIS et du détourage. Le test ne lance pas Shaderixel et n’installe aucun modèle.
 

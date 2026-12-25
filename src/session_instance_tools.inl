@@ -6,7 +6,8 @@
             if (path_of(file).is_relative()) file=cymcp::path_utf8((path.parent_path()/path_of(file)).lexically_normal());
         });
         std::uint64_t id=1;
-        auto scene=load_scene(doc,id);
+        const auto arrays=open_arrays(doc,path);
+        auto scene=load_scene(doc,id,arrays.get());
         if (scene.objects.size()!=1) throw Error("Module","Expected one object in "+cymcp::path_utf8(path));
         const auto& o=scene.objects.front();
         if (o.rig || o.decal || o.design || o.array_count!=1 || !o.sculpt_levels.empty())

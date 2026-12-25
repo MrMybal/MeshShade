@@ -63,6 +63,7 @@
         }
         auto p=brush_parameters();
         p["id"]=obj.id;
+        zone_choice(obj,p);
         if (reconstruction_guard.contains("id") && reconstruction_guard.at("id")==obj.id)
             p["clearance"]={{"min",reconstruction_guard.at("min")},{"max",reconstruction_guard.at("max")}};
         auto edit=[&](const char* op,bool apply){

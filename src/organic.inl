@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Included next to the exact seam weld and differential collision tests in topology.cpp.
-Json organic_edit(std::shared_ptr<const Mesh> src,Mesh& out,const Json& p,
-                  std::shared_ptr<const Mesh> guide,const cymcp::Cancellation& cancel) {
+Json organic_edit(const DeformationIndex& index,Mesh& out,const Json& p,std::shared_ptr<const Mesh> guide,
+                  const DeformationOptions& options,std::span<const float> region,const cymcp::Cancellation& cancel) {
+    const auto& src=index.mesh();
     using V=glm::vec3;
     using cymcp::Error;
     const auto lo=V(xyz(p.at("min"))),hi=V(xyz(p.at("max")));
@@ -33,7 +34,7 @@ Json organic_edit(std::shared_ptr<const Mesh> src,Mesh& out,const Json& p,
     std::size_t active=0,locked=0,missed=0;
     for (I i=0;i<n;++i) if (id[i]==i) {
         const auto d=glm::length(base[i]-glm::clamp(base[i],lo,hi));
-        const auto w=d==0?1.f:fade>0?1-glm::smoothstep(0.f,fade,d):0.f;
+        const auto w=!region.empty()?region[i]:d==0?1.f:fade>0?1-glm::smoothstep(0.f,fade,d):0.f;
         weight[i]=w*(1-mask[i]);
         locked+=w>0 && mask[i]>=1;
         active+=weight[i]>0;
@@ -44,7 +45,7 @@ Json organic_edit(std::shared_ptr<const Mesh> src,Mesh& out,const Json& p,
         const auto a=id[indices[j]],b=id[indices[next(j)]];
         ++degree[a];++degree[b];
         // Freeze one full ring at a hard cut. The exterior never moves.
-        if (mode=="patch" && !fade && (weight[a]==0 || weight[b]==0)) fixed[a]=fixed[b]=1;
+        if (mode=="patch" && (!fade || !region.empty()) && (weight[a]==0 || weight[b]==0)) fixed[a]=fixed[b]=1;
     }
     const int passes=p.value("iterations",5);
     auto smooth=[&](std::vector<V>& field,int count) {
@@ -62,7 +63,6 @@ Json organic_edit(std::shared_ptr<const Mesh> src,Mesh& out,const Json& p,
     smooth(normal,passes);
     const bool patch=mode=="patch";
     std::unique_ptr<MeshSurface> surface;
-    if (mode=="solidify") surface=std::make_unique<MeshSurface>(src);
     if (patch && guide) {
         if (guide->vertices.empty()) throw Error("Guide","Empty donor");
         if (p.value("fit_guide",true)) {
@@ -100,7 +100,7 @@ Json organic_edit(std::shared_ptr<const Mesh> src,Mesh& out,const Json& p,
         } else if (mode=="solidify") {
             if (glm::dot(dir,axis)>-.05f) {fixed[i]=1;continue;}
             const float eps=std::max(1.e-6f,glm::length(x)*2.e-7f);
-            const auto hit=surface->ray(x+axis*eps,axis);
+            const auto hit=index.surface().ray(x+axis*eps,axis);
             if (!hit || glm::dot(hit->vertex.normal,axis)<=0) {fixed[i]=1;++missed;continue;}
             move=-axis*std::clamp(amount-hit->distance-eps,0.f,cap);
         } else if (patch) {
@@ -135,7 +135,7 @@ Json organic_edit(std::shared_ptr<const Mesh> src,Mesh& out,const Json& p,
            {"guided",bool(guide)},{"mode",mode},{"seed",seed},{"max_distance_m",peak},
            {"indices_preserved",true},{"uv_preserved",true},{"valid",false}};
     if (!changed) {r["reason"]="No movable vertices or guide contact";return r;}
-    auto safety=check_deformation(*src,out,p.value("reduce_on_collision",true),cancel);
+    auto safety=check_deformation(index,out,options,cancel);
     r["valid"]=safety["valid"];
     r["max_distance_m"]=peak*safety.at("accepted_fraction").get<double>();
     r["review"]=std::move(safety);

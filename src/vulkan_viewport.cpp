@@ -1413,6 +1413,7 @@ struct VulkanViewport::Impl {
                 transform.z={rotation*glm::vec3(0,0,1),object.scale.z};
             }
             push.extra.z=object.decal?1.f+object.decal->opacity:0.f;
+            push.extra.w=static_cast<float>(object.mask_color); // Exact for 24 bits.
             push.offset_and_mode.w=object.show_skin_weights?3.f:object.id==scene.selected?1.f:0.f;
             for (std::size_t slot=0;slot<mesh->ranges.size();++slot) {
                 const auto& range=mesh->ranges[slot];

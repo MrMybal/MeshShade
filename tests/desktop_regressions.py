@@ -331,6 +331,53 @@ def strokes(client, folder):
     print("Long sculpt strokes and queued paint strokes verified.")
 
 
+def clicks(points, start=10, gap=10):
+    events = []
+    for i, point in enumerate(points):
+        frame = start + i * gap
+        events += [dict(frame=frame, mouse=point), dict(frame=frame + 2, left=True), dict(frame=frame + 3, left=False)]
+    return events
+
+
+def faces(client, folder):
+    from face_composer_test import create, face, nose, smooth
+    client.invoke("scene.new")
+    mesh = face(.3)
+    base = create(client, mesh, "Base", normals=smooth(mesh))
+    nose(client, base)
+    client.invoke("mesh.clear_mask", id=base)
+    for name, height in (("Donor", .5), ("Other", .2)):
+        client.invoke("object.visibility", id=create(client, face(height), name), visible=False)
+    client.invoke("object.select", id=base)
+    client.invoke("view.set", workspace="sculpt", target=[0, 0, 0], yaw=-1.2, pitch=.9, distance=4)
+    project = folder / "Face.meshshade"
+    client.invoke("scene.save", path=str(project))
+    # Open Zones and show the nose. Only the picture changes.
+    header, show, spot = [1188, 673], [1276, 732], (560, 390, 610, 430)
+    pictures = []
+    for name, points in (("plain", [header]), ("zone", [header, show])):
+        capture = folder / f"{name}.png"
+        report = run_editor(folder, project, "--capture", str(capture), events=clicks(points), frames=45)
+        assert not report["error"] and not report["modified"], report
+        with Image.open(capture) as image:
+            pictures.append(mean(image.convert("RGB"), spot))
+    plain, zone = pictures
+    assert zone[2] - zone[1] > plain[2] - plain[1] + 20, (plain, zone)
+    # Open Face, choose the donor, then drag its Shape slider. Two edits are two undo steps.
+    drag = [dict(frame=300, mouse=[1210, 396]), dict(frame=302, left=True), dict(frame=305, mouse=[1190, 396]),
+            dict(frame=308, mouse=[1166, 396]), dict(frame=312, left=False)]
+    events = clicks([[1171, 330], [1325, 363], [1253, 418]]) + drag
+    with live_editor(folder, project, events=events) as (editor, _, _):
+        weights = lambda: {m["name"]: m["weight"] for m in editor.invoke("scene.inspect")["objects"][0].get("morphs", [])}
+        assert wait_for(lambda: .3 < weights().get("nose_Donor", 0) < .7), weights()
+        assert set(weights()) == {"nose_Donor", "nose_Donor_size", "nose_Donor_position"}
+        shaped = editor.invoke("mesh.read", id=base, evaluated=True)["positions"]
+        assert editor.invoke("mesh.morph.freeze", id=base)["remaining"] == 0
+        assert editor.invoke("mesh.read", id=base)["positions"] == shaped
+        assert undo_count(editor) == 3 and not weights()
+    print("Zone display and the face panel verified.")
+
+
 def resilience(client, folder):
     client.invoke("scene.new")
     obj = client.invoke("mesh.add", type="box", name="Wide")["id"]
@@ -359,7 +406,7 @@ def idle(client, folder):
 def main():
     with Client(str(cli)) as client, tempfile.TemporaryDirectory() as directory:
         folder = Path(directory).resolve()
-        checks = [offline, shading, empty_decal, guards, recovery, strokes, resilience, idle]
+        checks = [offline, shading, empty_decal, guards, recovery, strokes, faces, resilience, idle]
         for check in checks:
             if len(sys.argv) < 3 or check.__name__ in sys.argv[2:]:
                 check(client, folder)

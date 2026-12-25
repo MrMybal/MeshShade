@@ -5,7 +5,7 @@ description: Automatiser la création de maillages et connecter des outils au do
 section: Manuel MeshShade
 parent: overview
 order: 6
-sourceRevision: 11
+sourceRevision: 12
 ---
 
 # CLI, SDK et MCP
@@ -143,6 +143,26 @@ if report["valid"]:
 else:
     print(report)
 ```
+
+## Mélanger des visages par zone {#face-zones}
+
+`neutral` et `donor` doivent avoir les mêmes sommets et les mêmes polygones. Une zone nommée garde un masque peint avec l’objet. `mesh.morph.extract_zone` prend cette zone sur le donneur et la cale sur la peau voisine. Avec `split`, la forme, la taille et la position ont des poids séparés. Le poids 0 redonne le neutre et rien ne bouge hors de la zone.
+
+```python
+c.zone_store(neutral, "nose")  # le masque peint
+r = c.morph_extract_zone(neutral, donor, "nose", "nose_A", split=["shape", "size", "position"])
+print(r["size"], r["seam_gap_mm"], r["flipped_faces"])
+c.morph_apply(neutral, "nose_A", 1)
+c.morph_apply(neutral, "nose_A_size", .5)
+c.invoke("mesh.region.deform", id=neutral, zone="nose", offset=[0, .001, 0],
+         contact_tolerance_mm=.05, apply=True)
+c.morph_save(neutral, "Face.msmorph")
+c.morph_freeze(neutral)
+```
+
+`contact_tolerance_mm` accepte les nouveaux croisements moins profonds que ce seuil et les signale. Sans ce paramètre, tout nouveau croisement refuse l’édition. `mesh.morph.freeze` fixe les cibles `FaceIdentity` dans le neutre et garde les expressions. `mesh.morph.load` relit le fichier sur un maillage aux mêmes triangles, ou des fichiers `.morph` bruts avec `format="ue27"`.
+
+À partir de 16 Mio de données, `scene.save` place les grands tableaux dans un fichier binaire du dossier `.assets`. Gardez ce dossier avec le projet. `binary=False` garde tout dans le fichier JSON.
 
 ## Profils et décalques {#decals}
 

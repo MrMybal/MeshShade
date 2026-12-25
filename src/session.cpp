@@ -11,6 +11,9 @@
 #include "meshshade/contacts.hpp"
 #include "parallel.hpp"
 #include "weld.hpp"
+#include "binary_file.hpp"
+#include "meshshade/mesh_file.hpp"
+#include "meshshade/deformation.hpp"
 #include <atomic>
 #include <glm/gtc/quaternion.hpp>
 #include <glm/gtc/matrix_transform.hpp>
@@ -112,6 +115,22 @@ Json describe_key(const TransformKey& key) {
     return result;
 }
 
+// A large array of a project stays in its binary file. The document only says where it starts.
+template<class Write>
+Json pack(BinaryWriter& file, Write write) {
+    const auto start = file.position();
+    write();
+    return {{"packed", start}};
+}
+
+bool is_packed(const Json& value) { return value.is_object() && value.contains("packed"); }
+
+BinaryReader& unpack(const Json& value, BinaryReader* file) {
+    if (!file || !value.at("packed").is_number_unsigned()) throw Error("InvalidProject", "Missing binary data");
+    file->seek(value.at("packed").get<std::uint64_t>());
+    return *file;
+}
+
 #include "session_rig_io.inl"
 #include "session_modifiers_io.inl"
 #include "session_retopology_io.inl"
@@ -152,7 +171,8 @@ ViewportState apply_view(ViewportState view, const Json& params) {
 
 constexpr const char* uv_layer_names[]{"uv1", "uv2", "uv3"};
 
-Json mesh_json(const Mesh& mesh, bool include_normals = false) {
+Json mesh_json(const Mesh& mesh, bool include_normals = false, BinaryWriter* file = nullptr) {
+    if (file) return pack(*file, [&] { write_mesh(*file, mesh); });
     Json positions = Json::array();
     Json uvs = Json::array(), masks = Json::array();
     auto& values = positions.get_ref<Json::array_t&>();
@@ -246,7 +266,8 @@ Mesh material_surface(const Mesh& mesh, std::size_t slot) {
     return result;
 }
 
-std::shared_ptr<const Mesh> read_mesh(const Json& data) {
+std::shared_ptr<const Mesh> read_mesh(const Json& data, BinaryReader* file = nullptr) {
+    if (is_packed(data)) return read_mesh(unpack(data, file));
     const auto& positions = data.at("positions");
     const auto& indices = data.at("indices");
     if (!positions.is_array() || positions.empty() || positions.size() > mesh_vertex_limit ||
@@ -392,8 +413,8 @@ void import_sockets(Object& object, const Json& entry) {
     }
 }
 
-Json describe_morphs(const Object& object, bool full);
-void read_morphs(Object& object, const Json& entry);
+Json describe_morphs(const Object& object, bool full, BinaryWriter* file = nullptr);
+void read_morphs(Object& object, const Json& entry, BinaryReader* file = nullptr);
 
 Json export_meshes(const Scene& scene, std::uint64_t selected, const std::filesystem::path& paint_directory,
                    const cymcp::Cancellation& cancellation, bool animation, bool transforms, bool include_hidden, bool fbx, bool glb,
@@ -726,7 +747,7 @@ Json describe_material(const Material& mat, bool include_mesh) {
     return out;
 }
 
-Json describe(const Object& object, bool include_mesh = false) {
+Json describe(const Object& object, bool include_mesh = false, BinaryWriter* file = nullptr) {
     Json out{{"id", object.id}, {"name", object.name}, {"source", object.source},
              {"position", array(object.position)}, {"dimensions", array(object.dimensions)},
              {"array_count", object.array_count}, {"array_step", array(object.array_step)},
@@ -763,9 +784,10 @@ Json describe(const Object& object, bool include_mesh = false) {
             for (const auto& key : *object.keys) out["keyframes"].push_back(describe_key(key));
         } else out["keyframes"] = object.keys->size();
     }
-    if (!object.morphs.empty()) out["morphs"] = describe_morphs(object, include_mesh);
+    if (!object.morphs.empty()) out["morphs"] = describe_morphs(object, include_mesh, file);
     if (!object.morph_edit.empty()) out["morph_edit"] = object.morph_edit;
-    if (object.rig) out["rig"] = include_mesh ? describe_rig(*object.rig, true) :
+    if (!object.zones.empty()) out["zones"] = describe_zones(object, include_mesh, file);
+    if (object.rig) out["rig"] = include_mesh ? describe_rig(*object.rig, true, file) :
         Json{{"bones", object.rig->bones.size()}, {"bound", bool(object.rig->skin)}};
     if (object.modifiers) {
         if (include_mesh) out["modifiers"] = describe_modifier_stack(object);
@@ -774,11 +796,11 @@ Json describe(const Object& object, bool include_mesh = false) {
     }
     if (include_mesh && !object.sculpt_levels.empty()) {
         auto levels = Json::array();
-        for (const auto& mesh : object.sculpt_levels) levels.push_back(mesh_json(*mesh));
+        for (const auto& mesh : object.sculpt_levels) levels.push_back(mesh_json(*mesh, false, file));
         out["sculpt_levels"] = std::move(levels);
         out["sculpt_level"] = object.sculpt_level;
     } else if (include_mesh && (object.source == "mesh" || object.source == "cad" || object.source == "bim")) {
-        if (!object.instance_of && (!object.decal || !object.decal->target)) out["mesh"] = mesh_json(*object.mesh);
+        if (!object.instance_of && (!object.decal || !object.decal->target)) out["mesh"] = mesh_json(*object.mesh, false, file);
     }
     if (!include_mesh) {
         out["vertices"] = object.mesh->vertices.size();
@@ -820,9 +842,9 @@ Json describe_lighting(const Scene& scene) {
     return {{"sky", scene.sky}, {"lights", std::move(lights)}};
 }
 
-Json describe(const Scene& scene, bool document = false) {
+Json describe(const Scene& scene, bool document = false, BinaryWriter* file = nullptr) {
     Json objects = Json::array();
-    for (const auto& object : scene.objects) objects.push_back(describe(object, document));
+    for (const auto& object : scene.objects) objects.push_back(describe(object, document, file));
     Json result{{"version", 1}, {"revision", scene.revision}, {"selected", scene.selected},
                 {"units", "metre"}, {"objects", std::move(objects)}, {"lighting", describe_lighting(scene)}};
     if (document && std::ranges::any_of(scene.objects, [](const Object& object) { return bool(object.material.paint); }))
@@ -865,6 +887,8 @@ Json describe(const Scene& scene, bool document = false) {
     if (document && std::ranges::any_of(scene.objects, [](const Object& o) {
             return !o.group.empty() || o.support || !o.mesh->uv2.empty() || (is_primitive(o.source) && (o.segments || o.rings || o.seamless)) || (seam_changed(o) && (o.rig || !o.morphs.empty() || o.body));
         })) result["version"] = 11;
+    if (document && std::ranges::any_of(scene.objects, [](const Object& o) { return !o.zones.empty(); })) result["version"] = 12;
+    if (file) result["version"] = 12;
     return result;
 }
 
@@ -909,10 +933,9 @@ void for_each_texture_path(Json& document, Visitor visit) {
     }
 }
 
-Scene load_scene(const Json& data, std::uint64_t& next_id) {
-    if ((data.at("version") != 1 && data.at("version") != 2 && data.at("version") != 3 && data.at("version") != 4 &&
-         data.at("version") != 5 && data.at("version") != 6 && data.at("version") != 7 && data.at("version") != 8 && data.at("version") != 9 && data.at("version") != 10 && data.at("version") != 11) ||
-        data.at("units") != "metre")
+Scene load_scene(const Json& data, std::uint64_t& next_id, BinaryReader* file = nullptr) {
+    const auto& version = data.at("version");
+    if (!version.is_number_integer() || version < 1 || version > 12 || data.at("units") != "metre")
         throw Error("UnsupportedProject", "Unsupported project version or unit system");
     Scene next;
     if (data.contains("animation")) {
@@ -972,11 +995,11 @@ Scene load_scene(const Json& data, std::uint64_t& next_id) {
                 if (!levels.is_array() || levels.empty() || levels.size() > 8 ||
                     !index.is_number_integer() || index.get<std::uint64_t>() >= levels.size())
                     throw Error("InvalidProject", "Invalid sculpt levels");
-                for (const auto& level : levels) object.sculpt_levels.push_back(read_mesh(level));
+                for (const auto& level : levels) object.sculpt_levels.push_back(read_mesh(level, file));
                 object.sculpt_level = index.get<std::size_t>();
                 object.mesh = object.sculpt_levels[object.sculpt_level];
             } else {
-                object.mesh = read_mesh(entry.at("mesh"));
+                object.mesh = read_mesh(entry.at("mesh"), file);
             }
         } else {
             const auto detail = [&](const char* key) {
@@ -1040,9 +1063,10 @@ Scene load_scene(const Json& data, std::uint64_t& next_id) {
         }
         if (entry.contains("rig")) {
             if (object.design) throw Error("InvalidProject", "Bake a design before attaching an armature");
-            object.rig = read_rig(entry.at("rig"), object.mesh->vertices.size());
+            object.rig = read_rig(entry.at("rig"), object.mesh->vertices.size(), file);
         }
-        read_morphs(object, entry);
+        read_morphs(object, entry, file);
+        read_zones(object, entry, file);
         if (entry.contains("modifiers")) {
             if (object.design) throw Error("InvalidProject", "Bake the design before adding mesh modifiers");
             object.modifiers = read_modifier_stack(entry.at("modifiers"));
@@ -1148,7 +1172,7 @@ bool same_document(const Scene& first, const Scene& second) {
                 a.dimensions == b.dimensions && a.sculpt_levels == b.sculpt_levels &&
                 a.sculpt_level == b.sculpt_level && a.material.name == b.material.name && a.material.texture_files == b.material.texture_files &&
                 a.material.paint == b.material.paint && a.body == b.body && a.keys == b.keys && a.rig == b.rig &&
-                a.morphs == b.morphs && a.morph_edit == b.morph_edit && a.modifiers == b.modifiers;
+                a.morphs == b.morphs && a.zones == b.zones && a.morph_edit == b.morph_edit && a.modifiers == b.modifiers;
         });
 }
 
@@ -1176,6 +1200,7 @@ std::vector<Object> import_blender(const std::filesystem::path& resources, const
     return objects;
 }
 
+#include "session_document.inl"
 #include "session_framing.inl"
 
 void prepare_render_document(Scene& document) {
@@ -1184,6 +1209,7 @@ void prepare_render_document(Scene& document) {
         object.keys.reset();
         object.rig.reset();
         object.modifier_rig.reset();
+        object.zones.clear();
         if (object.deformed_mesh) {
             object.mesh = std::move(object.deformed_mesh);
             object.morphs.clear();
@@ -1269,6 +1295,19 @@ std::shared_ptr<const MeshSurface> Session::surface_for(const Object& object) co
     return surface;
 }
 
+std::shared_ptr<const DeformationIndex> Session::deformation_index(const std::shared_ptr<const Mesh>& mesh) const {
+    std::shared_ptr<const DeformationIndex> previous;
+    {
+        std::lock_guard lock(surface_mutex_);
+        previous = deformation_;
+    }
+    if (previous && previous->mesh() == mesh) return previous;
+    auto index = std::make_shared<DeformationIndex>(mesh, previous.get());
+    std::lock_guard lock(surface_mutex_);
+    deformation_ = index;
+    return index;
+}
+
 std::uint64_t Session::document_stamp() const {
     std::lock_guard lock(mutex_);
     return scene_.document_stamp;
@@ -1316,13 +1355,15 @@ std::uint64_t Session::save_copy(const std::filesystem::path& path) const {
 }
 
 std::uint64_t Session::write_document(const Scene& scene, const ViewportState& view,
-                                      const std::filesystem::path& path, bool bundle_textures) const {
+                                      const std::filesystem::path& path, bool bundle_textures,
+                                      std::optional<bool> binary) const {
     std::shared_ptr<cymcp::PrivateFile> assets;
     {
         std::lock_guard lock(mutex_);
         assets = exchange_assets_;
     }
-    auto document = describe(scene, true);
+    ProjectArrays arrays(path, binary.value_or(array_bytes(scene) >= binary_threshold));
+    auto document = describe(scene, true, arrays.file());
     document["view"] = describe_view(view);
     for_each_texture_path(document, [&](Json& file) {
         const auto source = path_of(file);
@@ -1348,7 +1389,7 @@ std::uint64_t Session::write_document(const Scene& scene, const ViewportState& v
             file = std::string(wire.begin(), wire.end());
         }
     });
-    write_json(path, document, max_scene_bytes);
+    arrays.save(document);
     return scene.document_stamp;
 }
 
@@ -1376,6 +1417,9 @@ void Session::prepare(const Scene& base, Scene& next) {
             rig->skin = std::make_shared<std::vector<SkinWeights>>(transfer_skin(*old->mesh, *object.mesh, *rig->skin, {rig->max_influences}));
             object.rig = std::move(rig);
         }
+        if (!object.zones.empty() && old != base.objects.end() && old->mesh != object.mesh && old->zones == object.zones &&
+            (old->mesh->vertices.size() != object.mesh->vertices.size() || old->mesh->indices != object.mesh->indices))
+            object.zones = transfer_zones(*old->mesh, *object.mesh, object.zones);
         if (old == base.objects.end() || old->mesh != object.mesh || old->modifiers != object.modifiers ||
             old->morphs != object.morphs || old->morph_edit != object.morph_edit ||
             (object.modifiers && old->rig != object.rig))
@@ -2517,7 +2561,8 @@ void Session::register_tools() {
             return report;
         });
     add("scene.save", "Save the current project to a .meshshade file.", false,
-        {{"path", path_schema},{"bundle_textures",{{"type","boolean"}}}}, {"path"},
+        {{"path", path_schema},{"bundle_textures",{{"type","boolean"}}},{"binary",{{"type","boolean"},
+            {"description","Put large arrays in a binary file under the .assets folder. Automatic from 16 MiB."}}}}, {"path"},
         [this](const Json& params, const auto&) {
             Scene scene;
             ViewportState view;
@@ -2529,7 +2574,8 @@ void Session::register_tools() {
                 document = document_file_.document;
             }
             const auto path = std::filesystem::absolute(path_of(params.at("path")));
-            write_document(scene, view, path, params.value("bundle_textures", false));
+            write_document(scene, view, path, params.value("bundle_textures", false),
+                           params.contains("binary") ? std::optional(params.at("binary").get<bool>()) : std::nullopt);
             std::lock_guard lock(mutex_);
             // Another client may have opened a different document while this one was written.
             if (document == document_file_.document)
@@ -2556,7 +2602,8 @@ void Session::register_tools() {
                 const auto asset = path_of(file);
                 if (asset.is_relative()) file = cymcp::path_utf8(path.parent_path() / asset);
             });
-            auto next = load_scene(document, imported_id);
+            const auto arrays = open_arrays(document, path);
+            auto next = load_scene(document, imported_id, arrays.get());
             std::lock_guard lock(mutex_);
             // The document may have changed while the file was being read.
             check_replacement(params);

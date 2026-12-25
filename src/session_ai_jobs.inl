@@ -68,7 +68,8 @@
             "mesh.thickness","mesh.region.consolidate","uv.raster_check","uv.repair_local","mesh.repair_orientation",
             "asset.open","asset.export","asset.unpack","ai.quality.review","quality.batch","export.validate","shaderixel.exchange",
             "rig.transfer_skin","rig.refit_armature","mesh.rbf_fit_asset","mesh.verify_canonical",
-            "mesh.morph.extract_delta","mesh.morph.apply","mesh.morph.export_cydna",
+            "mesh.morph.extract_delta","mesh.morph.extract_zone","mesh.morph.apply","mesh.morph.save","mesh.morph.load","mesh.morph.freeze","mesh.morph.export_cydna",
+            "mesh.zone.store","mesh.zone.load","mesh.zone.list","mesh.zone.remove","mesh.zone.copy",
             "mesh.organic","mesh.organic.variants","mesh.organic.bridge","mesh.compare_views","material.adaptive_project",
             "ai.mesh.patch","mesh.generate_lods","unreal.prepare","ai.scheduler.inspect"}}}},{"args",{{"type","object"}}}}}};
     const auto node=arguments({{"key",profile_name},{"op",stage.at("properties").at("op")},{"args",{{"type","object"}}},

@@ -49,6 +49,8 @@
 #include <span>
 #include <iostream>
 #include <limits>
+#include <map>
+#include <random>
 #include <unordered_map>
 #include <utility>
 
@@ -622,6 +624,7 @@ struct Editor {
     std::uint64_t modeling_revision{};
     Mode modeling_view = Mode::model;
     std::uint64_t modeling_target{};
+    std::string modeling_zone;
     std::uint64_t modifier_object{};
     std::uint32_t selected_modifier{}, modifier_draft_id{};
     std::weak_ptr<const std::vector<Modifier>> modifier_draft_source;
@@ -1401,6 +1404,7 @@ struct Editor {
     }
 
 #include "desktop_modules.inl"
+#include "desktop_face.inl"
 #include "desktop_inspector.inl"
 #include "desktop_gizmo.inl"
 #include "desktop_layers.inl"

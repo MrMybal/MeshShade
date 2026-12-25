@@ -5,7 +5,7 @@ description: Automate mesh creation and connect tooling to a document.
 section: MeshShade manual
 parent: overview
 order: 6
-revision: 11
+revision: 12
 ---
 
 # CLI, SDK and MCP
@@ -143,6 +143,26 @@ if report["valid"]:
 else:
     print(report)
 ```
+
+## Mix faces by zone {#face-zones}
+
+`neutral` and `donor` need the same vertices and polygons. A named zone keeps a painted mask with the object. `mesh.morph.extract_zone` takes that zone from the donor and seats it on the skin around it. With `split`, shape, size and position get separate weights. Weight 0 gives back the neutral mesh and nothing moves outside the zone.
+
+```python
+c.zone_store(neutral, "nose")  # the painted sculpt mask
+r = c.morph_extract_zone(neutral, donor, "nose", "nose_A", split=["shape", "size", "position"])
+print(r["size"], r["seam_gap_mm"], r["flipped_faces"])
+c.morph_apply(neutral, "nose_A", 1)
+c.morph_apply(neutral, "nose_A_size", .5)
+c.invoke("mesh.region.deform", id=neutral, zone="nose", offset=[0, .001, 0],
+         contact_tolerance_mm=.05, apply=True)
+c.morph_save(neutral, "Face.msmorph")
+c.morph_freeze(neutral)
+```
+
+`contact_tolerance_mm` accepts new crossings below that depth and still reports them. Without it, any new crossing refuses the edit. `mesh.morph.freeze` bakes the `FaceIdentity` targets into the neutral mesh and keeps the expressions. `mesh.morph.load` reads the saved file on a mesh with the same triangles, or raw `.morph` files with `format="ue27"`.
+
+From 16 MiB of data, `scene.save` puts large arrays in a binary file inside the `.assets` folder. Keep that folder with the project. Pass `binary=False` to keep everything in the JSON file.
 
 ## Profiles and decals {#decals}
 

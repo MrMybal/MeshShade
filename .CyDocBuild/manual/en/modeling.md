@@ -5,7 +5,7 @@ description: Edit mesh components, build retopology and animate objects or rigs.
 section: MeshShade manual
 parent: overview
 order: 3
-revision: 2
+revision: 3
 ---
 
 # Model, sculpt and animate
@@ -35,3 +35,5 @@ Work in a shared local rest space. Keep a copy of the neutral body. To change pr
 Use `rig.refit_armature` to fit the skeleton to the new body. `mesh.rbf_fit_asset` interpolates the body deformation onto clothing or accessories. Set `transfer_skin=True` to transfer weights at the same time. For an accessory that already fits, use `rig.transfer_skin` directly. Check the joints in motion afterwards. A rig supports up to 512 bones. Binding uses four influences by default or eight with `max_influences=8`.
 
 For an expression, extract the differences between the neutral and target shapes with `mesh.morph.extract_delta`. Call `mesh.morph.edit` to sculpt a single target, then call it without a name to return to the blend. [Python example for CyDNA](doc:automation#cydna)
+
+To mix faces that share the same topology, paint a mask in **Sculpt** and keep it under **Zones** with **Store mask**. **Show** displays a zone in colour and **Copy zones from** reuses the zones of another face. Under **Face**, choose a donor for each zone, then set its **Shape**, **Size** and **Place**. **Random** draws a whole face as one undo step. **Freeze face** bakes the result into the neutral mesh and keeps the expressions. [Python example for face zones](doc:automation#face-zones)

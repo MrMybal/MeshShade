@@ -20,6 +20,8 @@ La consolidation déplace les sommets de la face d’entrée en sens inverse de 
 
 Une nouvelle intersection ou un triangle qui s’effondre bloque l’édition. **Reduce on collision** essaie successivement la moitié du déplacement de la région jusqu’à 1/32. Le rapport conserve la proposition initiale et la fraction acceptée. Une zone réservée traversée reste bloquante.
 
+Sur un visage, les paupières et les lèvres se touchent déjà et un petit mouvement peut créer des croisements sans conséquence. **Contact tolerance (mm)** accepte ceux qui restent moins profonds que ce seuil et les laisse dans le rapport. La valeur 0,05 convient à un visage. À 0, réglage par défaut, tout nouveau croisement bloque. **Area** remplace la boîte par une zone nommée du maillage. Dans le SDK, ces réglages sont `contact_tolerance_mm` et `zone`. `allow_contact=[["paupiere_haut", "paupiere_bas"]]` accepte tous les contacts entre deux zones. Le rapport contient alors `max_depth_mm`, `blocking` et `contacts`, qui donne pour chaque couple de zones le nombre de paires, la profondeur et la position.
+
 ```python
 from meshshade_sdk import Client
 

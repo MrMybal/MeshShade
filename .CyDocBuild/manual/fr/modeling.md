@@ -5,7 +5,7 @@ description: Éditer les composants, reconstruire la topologie et animer objets 
 section: Manuel MeshShade
 parent: overview
 order: 3
-sourceRevision: 2
+sourceRevision: 3
 ---
 
 # Modéliser, sculpter et animer
@@ -35,3 +35,5 @@ Travaillez dans le même repère local, en pose de repos. Gardez une copie du co
 Utilisez `rig.refit_armature` pour adapter le squelette au nouveau corps. `mesh.rbf_fit_asset` déforme un vêtement ou un accessoire en interpolant le déplacement du corps. Le paramètre `transfer_skin=True` transfère aussi les poids. Pour un accessoire déjà ajusté, utilisez directement `rig.transfer_skin`. Vérifiez ensuite les articulations en mouvement. Une armature accepte jusqu’à 512 os et la liaison utilise quatre influences par défaut, huit avec `max_influences=8`.
 
 Pour une expression, extrayez les écarts entre la forme neutre et la forme cible avec `mesh.morph.extract_delta`. `mesh.morph.edit` isole une cible pour la sculpture. Rappelez cet outil sans nom pour revenir au mélange. [Exemple Python pour CyDNA](doc:automation#cydna)
+
+Pour mélanger des visages de même topologie, peignez un masque dans **Sculpt** et gardez-le dans **Zones** avec **Store mask**. **Show** affiche une zone en couleur et **Copy zones from** reprend les zones d’un autre visage. Dans **Face**, choisissez un donneur par zone puis réglez **Shape**, **Size** et **Place**. **Random** tire un visage entier en une seule étape d’annulation. **Freeze face** fixe le résultat dans le neutre et garde les expressions. [Exemple Python pour les zones du visage](doc:automation#face-zones)

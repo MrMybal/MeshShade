@@ -135,6 +135,32 @@ class Client:
     def morph_extract_delta(self, neutral, target, name, **options):
         return self.invoke("mesh.morph.extract_delta", id=neutral, target=target, name=name, **options)
 
+    def morph_extract_zone(self, neutral, target, zone, name, **options):
+        """Take one named zone of target, such as its nose. split=["shape", "size", "position"] gives three weights."""
+        return self.invoke("mesh.morph.extract_zone", id=neutral, target=target, zone=zone, name=name, **options)
+
+    def morph_freeze(self, obj, names=None):
+        return self.invoke("mesh.morph.freeze", id=obj, **({"names": list(names)} if names is not None else {}))
+
+    def morph_save(self, obj, path, **options):
+        return self.invoke("mesh.morph.save", id=obj, path=str(Path(path).resolve()), **options)
+
+    def morph_load(self, obj, path, **options):
+        return self.invoke("mesh.morph.load", id=obj, path=str(Path(path).resolve()), **options)
+
+    def zone_store(self, obj, name):
+        """Keep the painted sculpt mask as a named zone."""
+        return self.invoke("mesh.zone.store", id=obj, name=name)
+
+    def zone_load(self, obj, name, combine="replace"):
+        return self.invoke("mesh.zone.load", id=obj, name=name, combine=combine)
+
+    def zone_list(self, obj):
+        return self.invoke("mesh.zone.list", id=obj)["zones"]
+
+    def zone_copy(self, source, obj):
+        return self.invoke("mesh.zone.copy", id=obj, source=source)
+
     def morph_edit(self, obj, name=None, **options):
         """Isolate a target for Sculpt/Organic, or resume the blend when name is omitted."""
         return self.invoke("mesh.morph.edit", id=obj, **options, **({"name": name} if name is not None else {}))

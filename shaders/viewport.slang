@@ -150,6 +150,8 @@ float4 fragmentMain(Surface surface) : SV_Target {
     result = displayColor(result);
     if (view.offsetAndMode.w == 1.0)
         result = lerp(result, float3(0.90, 0.69, 0.44), rim * 0.2);
-    result = lerp(result, float3(0.18, 0.38, 0.73), surface.mask * 0.68);
+    uint3 zone = uint3(view.extra.w) >> uint3(16, 8, 0) & 255;
+    float3 maskColor = view.extra.w > 0.0 ? float3(zone) / 255.0 : float3(0.18, 0.38, 0.73);
+    result = lerp(result, maskColor, surface.mask * 0.68);
     return float4(result, opacity);
 }

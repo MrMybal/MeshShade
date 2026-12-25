@@ -68,7 +68,7 @@
                 } else label("Select a geometry graph.");
                 break;
             case Mode::sculpt:
-                if (object) sculpt_tools(*object);
+                if (object) sculpt_tools(*object, scene);
                 else label("Select a mesh to sculpt.");
                 break;
             case Mode::paint:
@@ -172,7 +172,7 @@
         ImGui::PopID();
     }
 
-    void sculpt_tools(const Object& object) {
+    void sculpt_tools(const Object& object, const Scene& scene) {
         const auto id = object.id;
         if (object.design) {
             label("Bake this design to a mesh to sculpt it.");
@@ -181,6 +181,7 @@
         }
         auto morph_action = [this](const char* op, const Json& args) { invoke(op, args, "Morph updated"); };
         morph_controls(object, morph_action);
+        face_panel(object, scene);
         section_title("Sculpt brushes");
         const auto width = (ImGui::GetContentRegionAvail().x - 8.f) / 3.f;
         for (int i = 0; i < IM_ARRAYSIZE(sculpt_names); ++i) {
@@ -221,6 +222,7 @@
                 invoke("mesh.extract_mask", {{"id", id}, {"threshold", sculpt_mask_threshold},
                     {"thickness", sculpt_extract_thickness}}, "Masked mesh created");
         }
+        zone_controls(object, scene);
         if (!ImGui::CollapsingHeader("Topology", ImGuiTreeNodeFlags_DefaultOpen)) return;
         ImGui::Text("%zu vertices  /  %zu triangles", object.mesh->vertices.size(), object.mesh->indices.size() / 3);
         if (!object.sculpt_levels.empty()) {

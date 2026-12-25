@@ -2,8 +2,11 @@
 #include "meshshade/geometry.hpp"
 #include "organic.hpp"
 #include "parallel.hpp"
+#include "weld.hpp"
+#include "meshshade/deformation.hpp"
 #include <stb_image_write.h>
 #include <fstream>
+#include <future>
 #include <tuple>
 #include <cymcp/core.hpp>
 #include <glm/common.hpp>
@@ -41,16 +44,8 @@ struct Groups {
 
 Groups weld_positions(const Mesh& mesh, double tolerance) {
     Groups groups(mesh.vertices.size());
-    if (!tolerance) {
-        std::vector<I> order = groups.parent;
-        const auto key = [&](I id) {
-            const auto v = mesh.vertices[id].position;
-            return std::array{v.x, v.y, v.z};
-        };
-        std::sort(order.begin(), order.end(), [&](I a, I b) { return key(a) < key(b); });
-        for (std::size_t i = 1; i < order.size(); ++i)
-            if (key(order[i]) == key(order[i-1])) groups.join(order[i], order[i-1]);
-    } else {
+    if (!tolerance) groups.parent = coincident_vertices(mesh);
+    else {
         using Cell = std::array<std::int64_t,3>;
         struct Hash {
             std::size_t operator()(const Cell& c) const {
@@ -502,6 +497,7 @@ std::vector<std::uint32_t> orientation_plan(const Mesh& mesh, const cymcp::Cance
     return plan;
 }
 #include "quality.inl"
+#include "crossing.inl"
 #include "quality_uv.inl"
 #include "organic.inl"
 #include "compare_views.inl"

@@ -8,6 +8,7 @@
 #include "meshshade/physics.hpp"
 #include "meshshade/animation.hpp"
 #include "meshshade/character_fit.hpp"
+#include "meshshade/deformation.hpp"
 #include "meshshade/modifiers.hpp"
 #include "meshshade/retopology.hpp"
 #include <cymcp/core.hpp>
@@ -24,7 +25,6 @@
 namespace cymcp { class PrivateFile; }
 namespace meshshade {
 cymcp::Json thickness_grid(const Mesh&,const cymcp::Json&,const cymcp::Cancellation&);
-cymcp::Json check_deformation(const Mesh&,Mesh&,bool,const cymcp::Cancellation&);
 cymcp::Json patch_uv(Mesh&,const cymcp::Json&,const cymcp::Cancellation&);
 cymcp::Json raster_quality(const Mesh&,int,const cymcp::Cancellation&);
 Mesh simplify_level(const Mesh&, double ratio, double sharp, const cymcp::Cancellation&);
@@ -145,6 +145,7 @@ struct Object {
 
     std::shared_ptr<const Mesh> mesh;
     std::vector<MorphTarget> morphs;
+    std::vector<Zone> zones;
     std::string morph_edit;
     std::shared_ptr<const Mesh> morph_mesh;
     std::shared_ptr<const Mesh> modifier_mesh;
@@ -161,6 +162,7 @@ struct Object {
     std::shared_ptr<const Rig> modifier_rig;
     std::shared_ptr<const std::vector<Modifier>> modifiers;
     bool show_skin_weights{};
+    std::uint32_t mask_color{}; // RGB of a displayed zone. Zero keeps the colour of the sculpt mask.
     bool visible{true};
 };
 
@@ -251,6 +253,7 @@ public:
     const cymcp::Registry& tools() const { return tools_; }
     void register_extension(cymcp::Operation operation);
     std::shared_ptr<const MeshSurface> surface_for(const Object& object) const;
+    std::shared_ptr<const DeformationIndex> deformation_index(const std::shared_ptr<const Mesh>& mesh) const;
 
 private:
     // commit() and finish() need mutex_. prepare() only reads its arguments and may run without it.
@@ -263,7 +266,8 @@ private:
     template<class Apply>
     cymcp::Json transact(const cymcp::Json& params, const cymcp::CallContext& context, const Apply& apply);
     std::uint64_t write_document(const Scene& scene, const ViewportState& view,
-                                 const std::filesystem::path& path, bool bundle_textures) const;
+                                 const std::filesystem::path& path, bool bundle_textures,
+                                 std::optional<bool> binary = {}) const;
     void check_replacement(const cymcp::Json& params) const;
     void register_tools();
     void register_shapes();
@@ -289,6 +293,7 @@ private:
     std::filesystem::path unreal_live_;
     std::uint64_t unreal_stamp_{};
     mutable std::shared_ptr<const MeshSurface> surface_;
+    mutable std::shared_ptr<const DeformationIndex> deformation_;
     CyveylRender cyveyl_;
     Scene scene_;
     ViewportState viewport_;

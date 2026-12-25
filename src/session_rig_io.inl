@@ -96,7 +96,7 @@ Json describe_bone(const Bone& bone) {
             {"tail", array(bone.tail)}, {"roll", bone.roll}, {"pose", describe_pose(bone.pose)}};
 }
 
-Json describe_rig(const Rig& rig, bool skin) {
+Json describe_rig(const Rig& rig, bool skin, BinaryWriter* file = nullptr) {
     Json result{{"bones", Json::array()}, {"bound", bool(rig.skin)}};
     if (rig.max_influences == 8) result["max_influences"] = 8;
     for (const auto& bone : rig.bones) {
@@ -107,7 +107,8 @@ Json describe_rig(const Rig& rig, bool skin) {
         }
         result["bones"].push_back(std::move(value));
     }
-    if (skin && rig.skin) {
+    if (skin && rig.skin && file) result["weights"] = pack(*file, [&] { write_skin(*file, *rig.skin); });
+    else if (skin && rig.skin) {
         auto weights = Json::array();
         weights.get_ref<Json::array_t&>().reserve(rig.skin->size());
         for (const auto& row : *rig.skin) weights.push_back(describe_skin_row(row));
@@ -116,7 +117,7 @@ Json describe_rig(const Rig& rig, bool skin) {
     return result;
 }
 
-std::shared_ptr<const Rig> read_rig(const Json& data, std::size_t vertices) {
+std::shared_ptr<const Rig> read_rig(const Json& data, std::size_t vertices, BinaryReader* file = nullptr) {
     const auto& bones = data.at("bones");
     if (!bones.is_array() || bones.empty() || bones.size() > max_bones)
         throw Error("RigBones", "Invalid armature");
@@ -141,6 +142,12 @@ std::shared_ptr<const Rig> read_rig(const Json& data, std::size_t vertices) {
     }
     if (data.contains("weights")) {
         const auto& weights = data.at("weights");
+        if (is_packed(weights)) {
+            std::vector<BoneId> ids;
+            for (const auto& bone : rig->bones) ids.push_back(bone.id);
+            rig->skin = std::make_shared<std::vector<SkinWeights>>(read_skin(unpack(weights, file), ids, vertices));
+            return rig;
+        }
         if (!weights.is_array() || weights.size() != vertices)
             throw Error("SkinWeights", "The weight count must match the rest mesh");
         auto skin = std::make_shared<std::vector<SkinWeights>>();

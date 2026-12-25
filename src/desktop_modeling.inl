@@ -11,24 +11,30 @@
         const bool editing_surface = mode == Mode::sculpt || mode == Mode::paint;
         const bool editing_components = mode == Mode::model && workspaces.selection_mode() != 0;
         const auto selected = editing_components ? scene.selected : 0;
-        if ((!editing_surface && !selected) || !std::ranges::any_of(scene.objects, [&](const Object& object) {
+        const auto* zone = displayed_zone(scene);
+        const auto shown = zone ? zone->name : std::string{};
+        if (!zone && ((!editing_surface && !selected) || !std::ranges::any_of(scene.objects, [&](const Object& object) {
                 return object.modifier_mesh && (editing_surface || object.id == selected);
-            })) {
+            }))) {
             modeling_preview.reset();
             return scene;
         }
-        if (!modeling_preview || modeling_revision != scene.revision || modeling_view != mode || modeling_target != selected) {
+        if (!modeling_preview || modeling_revision != scene.revision || modeling_view != mode || modeling_target != selected ||
+            modeling_zone != shown) {
             modeling_preview = scene;
             modeling_revision = scene.revision;
             modeling_view = mode;
             modeling_target = selected;
+            modeling_zone = shown;
             for (auto& object : modeling_preview->objects) {
                 if (!object.modifier_mesh || (!editing_surface && object.id != selected)) continue;
                 object.modifier_mesh.reset();
                 object.modifier_rig.reset();
                 update_pose_mesh(object);
             }
-            modeling_preview->display_revision = (1ULL << 62) ^ (scene.revision << 4) ^ static_cast<unsigned>(mode);
+            if (zone) paint_zone(*std::ranges::find(modeling_preview->objects, zone_object, &Object::id), shown);
+            modeling_preview->display_revision = (1ULL << 62) ^ (scene.revision << 4) ^ static_cast<unsigned>(mode) ^
+                (std::hash<std::string>{}(shown) << 5 & ~(3ULL << 62));
         }
         return *modeling_preview;
     }

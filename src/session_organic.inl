@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
     Json brush=region_box;
+    brush["zone"]=morph_name_schema;
+    brush.update(contact_fields);
     brush.update(Json{{"direction",vec_schema()},{"amount_cm",numeric(0,100000)},{"max_move_cm",numeric(.001f,100000)},
         {"falloff",numeric(0,10000)},{"plane_m",numeric(-100000,100000)},{"detail",numeric(0,1)},
         {"wavelength",numeric(.0001f,10000)},{"iterations",integer(1,40)},{"reduce_on_collision",flag},
@@ -11,15 +13,17 @@
     edit["fit_guide"]=flag;
     edit["search_m"]=numeric(.00001f,100000);
     edit["replace"]=flag;
-    const auto static_target=[](const Object& o){
-        if (((o.rig || o.keys) && o.morph_edit.empty()) || o.decal || o.instance_of || o.lod_of || o.design || o.modifiers || o.array_count!=1 ||
+    // Moving the vertices in place keeps the skin of a rigged mesh. A static copy would lose it.
+    const auto static_target=[](const Object& o,bool replace=false){
+        if (o.rig && o.morph_edit.empty() && !replace) throw Error("Organic","Set replace=true to edit a rigged mesh in place");
+        if ((o.keys && !o.rig && o.morph_edit.empty()) || o.decal || o.instance_of || o.lod_of || o.design || o.modifiers || o.array_count!=1 ||
             !o.sculpt_levels.empty() || !o.mesh || o.mesh->indices.empty()) throw Error("Organic","Select an independent baked static mesh");
     };
-    const auto organics=[this,static_target,clearance,read_surface](const Json& p,const cymcp::CallContext& c) {
+    const auto organics=[this,static_target,clearance,read_surface,contact_options](const Json& p,const cymcp::CallContext& c) {
         auto next=snapshot();
         if (next.document_stamp!=p.value("expected_document_stamp",next.document_stamp)) throw Error("SceneChanged","Repeat preview");
         auto src=find_object(next,p);
-        static_target(src);
+        static_target(src,p.value("replace",false) && p.contains("mode"));
         if (!src.morph_edit.empty()) {
             if (!p.contains("mode")) throw Error("Morph", "Use a single brush on the active morph");
             src.mesh = sculpt_source(src);
@@ -34,15 +38,27 @@
             if (modes.front()!="patch") throw Error("Guide","Choose patch mode");
             guide=std::make_shared<Mesh>(read_surface(p.at("guide")));
         }
+        Json brush=p;
+        std::vector<float> weights;
+        if (p.contains("zone")) {
+            const auto& zone=find_zone(src,p.at("zone"));
+            weights=zone_weights(zone,src.mesh->vertices.size());
+            const auto box=zone_bounds(*src.mesh,zone);
+            brush["min"]=array(box.low-vec3(1.e-5f));
+            brush["max"]=array(box.high+vec3(1.e-5f));
+        } else if (modes.front()!="bridge" && (!p.contains("min") || !p.contains("max")))
+            throw Error("Bounds","Give a zone, or the min and max of a box");
+        const auto options=contact_options(src,p,true);
+        const auto index=modes.front()=="bridge"?nullptr:deformation_index(src.mesh);
         Json variants=Json::array();
         std::vector<std::shared_ptr<Mesh>> candidates;
         for (const auto& mode:modes) {
             c.cancellation.check();
             auto m=std::make_shared<Mesh>(*src.mesh);
-            auto settings=p;
+            auto settings=brush;
             settings["mode"]=mode;
             settings["seed"]=p.value("seed",42)+int(variants.size());
-            Json trial=mode=="bridge"?organic_bridge(*m,p,c.cancellation):organic_edit(src.mesh,*m,settings,guide,c.cancellation);
+            Json trial=mode=="bridge"?organic_bridge(*m,p,c.cancellation):organic_edit(*index,*m,settings,guide,options,weights,c.cancellation);
             if (trial["valid"]==true && p.contains("clearance")) {
                 auto check=clearance(*m,p.at("clearance"),c);
                 trial["clearance"]=check;
@@ -78,12 +94,15 @@
             std::size_t k=0;
             for (auto& trial:variants) if (trial.at("valid")==true) {
                 if (replace) {
-                    sculpt_target(find_object(next,p),candidates[k++]);
+                    auto& target=find_object(next,p);
+                    sculpt_target(target,candidates[k++]);
+                    if (target.morph_edit.empty()) keep_edited_mesh(target);
                     trial["id"]=src.id;
                 } else {
                     auto part=geometry_copy(src,cursor++);
                     part.name=src.name+"_"+trial.value("mode","bridge")+"_"+std::to_string(k+1);
                     part.mesh=candidates[k++];
+                    part.zones=src.zones;
                     part.visible=k==1;
                     if (part.visible) next.selected=part.id;
                     trial["id"]=part.id;
@@ -99,14 +118,14 @@
         if (!multiple) return Json(variants.at(0));
         return Json{{"variants",std::move(variants)},{"valid",!candidates.empty()},{"accepted",candidates.size()}};
     };
-    add("mesh.organic","Multiscale masked edit in local metres. Default preview. Apply creates a separate copy unless replace is requested.",
-        false,edit,{"id","min","max","mode"},organics);
+    add("mesh.organic","Multiscale masked edit in local metres, in a box or a named zone. Default preview. Apply creates a separate copy unless replace is requested.",
+        false,edit,{"id","mode"},organics);
     auto var=brush;
     var["modes"]={{"type","array"},{"minItems",1},{"maxItems",8},
         {"items",{{"type","string"},{"enum",{"squash","inflate","asymmetric","organic","erode","fracture","carve"}}}}};
     var["min_difference_cm"]=numeric(0,100000);
     add("mesh.organic.variants","Generate seeded variants, filter collisions and reject near duplicates by RMS displacement.",
-        false,var,{"id","min","max","modes"},organics);
+        false,var,{"id","modes"},organics);
     const Json ring{{"type","array"},{"minItems",3},{"maxItems",16384},{"items",integer(0,2147483647)}};
     add("mesh.organic.bridge","Connect two equally sized open boundary loops. A new copy requires unwrapping and projection.",
         false,{{"id",id_schema},{"first",ring},{"second",ring},{"apply",flag},{"expected_document_stamp",brush["expected_document_stamp"]}},
@@ -119,7 +138,7 @@
     prompt_patch["search_m"]=edit.at("search_m");
     prompt_patch["resume"]=flag;
     add("ai.mesh.patch","Experimental. Generate a donor from the selected reference crop or resume a dual.npz. Fit the local surface with a fixed exterior.",
-        false,prompt_patch,{"id","min","max","input","workspace"},[this,static_target](const Json& p,const cymcp::CallContext& c){
+        false,prompt_patch,{"id","input","workspace"},[this,static_target](const Json& p,const cymcp::CallContext& c){
             const auto scene=snapshot();
             static_target(find_object(scene,p));
             if (p.value("expected_document_stamp",scene.document_stamp)!=scene.document_stamp) throw Error("SceneChanged","Repeat patch preview");
