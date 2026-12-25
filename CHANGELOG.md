@@ -7,6 +7,7 @@
 - Un masque de sculpture se garde comme zone nommée avec `mesh.zone.store`. Les zones se rechargent, se combinent, se copient entre deux maillages de même topologie et s’enregistrent dans le projet. `mesh.region.*` accepte `zone` à la place d’une boîte.
 - `mesh.morph.extract_zone` prend une seule zone d’un autre visage, par exemple le nez. La peau autour de la zone cale le donneur. La forme, la taille et la position peuvent recevoir trois poids séparés. Les parties fermées comme les yeux restent rigides.
 - `mesh.morph.freeze` fixe le visage composé dans le neutre et garde les expressions.
+- `mesh.face.bake` fixe le visage composé et refait ses expressions. Chaque zone prend celles de son donneur, tournées, mises à l’échelle et dosées comme sa forme. Les paupières et les lèvres sont ensuite reposées et le résultat est contrôlé. Environ 35 s pour 75 expressions sur 1,9 million de sommets. **Freeze face** l’utilise quand le visage a des expressions.
 - Dans **Sculpt**, **Zones** gère les zones et les affiche en couleur. **Face** choisit un donneur par zone, règle les poids et propose un visage au hasard.
 - `mesh.morph.save` et `mesh.morph.load` échangent les cibles dans un fichier binaire. `mesh.morph.load` lit aussi les fichiers `.morph` du module ue27.
 - `mesh.surface.save` peut joindre les cibles, les zones et le skinning au fichier MSF1 avec `blocks`.

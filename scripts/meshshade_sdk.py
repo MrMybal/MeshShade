@@ -207,6 +207,10 @@ class Client:
         """Seat the eyelids on the eyeballs at rest and in the expressions. Read the figures first, then pass apply=True."""
         return self.invoke("mesh.face.seat_lids", id=obj, apply=apply, **options)
 
+    def face_bake(self, obj, parts=None, *, apply=False, **options):
+        """Fix a face composed by zones, with expressions that follow each donor. Pass name= to keep the original."""
+        return self.invoke("mesh.face.bake", id=obj, apply=apply, **options, **({"parts": parts} if parts is not None else {}))
+
     def preview_image(self, obj, *, path=None, **options):
         """Grey picture drawn on the processor, without a graphics card."""
         return self.invoke("mesh.preview_image", id=obj, **options, **({"path": str(Path(path).resolve())} if path is not None else {}))

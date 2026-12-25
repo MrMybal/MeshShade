@@ -114,7 +114,8 @@ public:
     // Displacement that seats the lids of an expression on the eyeballs. One a vertex, in metres.
     std::vector<glm::vec3> lids(std::span<const glm::vec3> positions, const Seat& seat) const;
     // Closes the slit between the lips and brings back crossings deeper than the limit, in millimetres.
-    std::vector<glm::vec3> lips(std::span<const glm::vec3> positions, double crossing) const;
+    // An expression keeps the opening it asks for.
+    std::vector<glm::vec3> lips(std::span<const glm::vec3> positions, double crossing, bool close = true) const;
 
 private:
     struct Field;

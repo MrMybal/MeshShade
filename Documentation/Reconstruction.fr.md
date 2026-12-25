@@ -135,7 +135,7 @@ Les appels JSONL du CLI et les appels MCP partagent le registre de la session. G
 
 Tous les visages doivent partager les mêmes sommets et les mêmes polygones. Peindre un masque dans **Sculpt**, ouvrir **Zones**, saisir un nom et choisir **Store mask**. **Show** affiche la zone en couleur sans modifier le masque, **Load** la remet dans le masque et **Copy zones from** reprend toutes les zones d’un autre visage. Un bord progressif donne un raccord plus doux.
 
-Ouvrir ensuite **Face**. Chaque zone a une ligne. Choisir le donneur, puis régler **Shape**, **Size** et **Place** de 0 à 1. **Random** tire un donneur et des poids pour chaque zone en une seule étape d’annulation. **Freeze face** fixe le résultat dans le neutre et garde les expressions. Une zone nommée `head` ou `tete` sert seulement de repère pour la position des autres.
+Ouvrir ensuite **Face**. Chaque zone a une ligne. Choisir le donneur, puis régler **Shape**, **Size** et **Place** de 0 à 1. **Random** tire un donneur et des poids pour chaque zone en une seule étape d’annulation. **Freeze face** fixe le résultat dans le neutre et accorde les expressions aux donneurs. Une zone nommée `head` ou `tete` sert seulement de repère pour la position des autres.
 
 ```python
 app.zone_store(base, "nez")                      # le masque peint devient une zone
@@ -276,9 +276,40 @@ Le globe est reconnu comme la pièce ronde derrière les paupières. `eyes` donn
 | `mesh.face.check` | `reference`, `expressions`, `lids`, `lips`, `eyes`, `lid_gap_mm`, `lip_crossing_mm`, `max_expression_cm`, `max_base_cm`, `fold_margin` |
 | `mesh.face.seat_lids` | `gap_mm`, `expressions`, `lids`, `eyes`, `lining`, `lining_depth_mm`, `output`, `name`, `apply` |
 
+### Fixer un visage composé avec ses expressions
+
+Les expressions d’un visage sont des déplacements calculés pour sa forme. Pendant le réglage, celles de la base suffisent. Au moment de fixer le visage, `mesh.face.bake` les recalcule zone par zone :
+
+```text
+expression = (1 − a·w) · expression_base + a·w · s · R · expression_donneur
+```
+
+`a` est le poids de la cible, `w` la zone, `s` et `R` la taille et la rotation du donneur dans `mesh.morph.extract_zone`. Les cibles de taille et de position suivent la même loi.
+
+```python
+essai = app.face_bake(base)                      # ne modifie rien
+print(essai["check"]["verdict"], essai["check"]["review"])
+app.face_bake(base, apply=True, name="Nouvelle tête",
+              expected_document_stamp=essai["document_stamp"])
+app.preview_image(base, path="planche.png", frame="visage", poses=[
+    dict(name="repos", weights={}),
+    dict(name="clin", weights=dict(eyeBlinkLeft=1, eyeBlinkRight=1)),
+    dict(name="bouche", weights=dict(jawOpen=1))])
+```
+
+Les donneurs doivent être dans la scène, avec leurs propres expressions de mêmes noms. Sans `parts`, l’outil relie chaque cible nommée `zone_donneur`, comme celles du panneau **Face**, à la zone et à l’objet de ces noms. Sinon, `parts` donne une liste de `zone`, `donor` et `name`. Répéter `ring`, `head` et `rigid_parts` s’ils ont été changés à l’extraction. Pour une zone extraite avec `mirror`, chaque côté prend les expressions de ce côté du donneur.
+
+Toutes les cibles `FaceIdentity` entrent dans le nouveau repos. `without_donor` nomme celles qui ne viennent pas d’un donneur : leur forme est gardée avec les expressions de la base. Une expression absente chez un donneur reste aussi celle de la base et compte dans `missing_expressions`.
+
+`seat` repose ensuite les paupières et ramène les lèvres qui se croisent plus que chez la base et les donneurs, si une zone les touche. `check` lance `mesh.face.check` avec la base et les donneurs comme références. Avec `name`, le résultat est un nouvel objet et l’original reste réglable.
+
+| Opération | Paramètres principaux |
+|---|---|
+| `mesh.face.bake` | `parts`, `seat`, `check`, `lids`, `lips`, `eyes`, `lip_crossing_mm`, `name`, `apply` |
+
 ## Vérification
 
-Les tests CTest s’exécutent hors ligne. Le test `meshshade_character` passe par le SDK, le CLI et MCP. Le test `meshshade_face_composer` couvre les zones, le mélange par zone, la tolérance de contact et les fichiers binaires. Le test `meshshade_photo` couvre le calage, la mesure des contours, le recalage de la forme et les images grises. Le test `meshshade_face_check` couvre le contrôle du visage et des paupières. Pour tester les échanges glTF, définir `MESHSHADE_BLENDER` avant la configuration CMake. Pour comparer le pack avec le codec et l’évaluateur CPU de CyDNA, renseigner `MESHSHADE_CYDNA_SOURCE_DIR` et ajouter les installations CySkalyr et CySokl à `CMAKE_PREFIX_PATH`.
+Les tests CTest s’exécutent hors ligne. Le test `meshshade_character` passe par le SDK, le CLI et MCP. Le test `meshshade_face_composer` couvre les zones, le mélange par zone, la tolérance de contact et les fichiers binaires. Le test `meshshade_photo` couvre le calage, la mesure des contours, le recalage de la forme et les images grises. Le test `meshshade_face_check` couvre le contrôle du visage, les paupières et les expressions d’un visage composé. Pour tester les échanges glTF, définir `MESHSHADE_BLENDER` avant la configuration CMake. Pour comparer le pack avec le codec et l’évaluateur CPU de CyDNA, renseigner `MESHSHADE_CYDNA_SOURCE_DIR` et ajouter les installations CySkalyr et CySokl à `CMAKE_PREFIX_PATH`.
 
 Pour exercer le pilote AL03, la transmission entre processus, le lot FA16 et la reprojection sur les données locales, exécuter `python -B tests/reconstruction_integration.py CHEMIN_CLI DOSSIER_ALIEN_TRELLIS DOSSIER_TRAVAIL --bake`. Ajouter `--generate` uniquement sur un hôte équipé de TRELLIS et du détourage. Le test ne lance pas Shaderixel et n’installe aucun modèle.
 

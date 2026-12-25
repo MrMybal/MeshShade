@@ -95,6 +95,23 @@ struct ZoneMorphReport {
 std::vector<MorphTarget> extract_zone(const Mesh& neutral, const Mesh& donor, const Zone& zone, const std::string& name,
                                       const ZoneMorphOptions& options, ZoneMorphReport& report);
 
+// The expressions of a face whose zones come partly from donors. Every target of extract_zone moves with the pose of its
+// donor, so the expressions follow the same law: at full weight a zone has those of the donor, turned and scaled like it.
+struct ZoneBlend {
+    const Mesh* donor{};
+    std::span<const MorphTarget> expressions; // Of the donor, found by name.
+    const Zone* zone{};
+    ZoneMorphOptions options;                 // As given to extract_zone. A mirrored zone takes both sides from the donor.
+    float shape{}, size{}, position{};        // Present weights of the three targets.
+};
+struct ZoneBlendReport {
+    ZoneMorphReport seat;
+    std::size_t expressions{};                // Found on the donor. The others keep those of the face.
+};
+// Positions only, one list an expression. blended marks the vertices that a zone reaches.
+std::vector<std::vector<MorphDelta>> blend_expressions(const Mesh& neutral, std::span<const MorphTarget* const> expressions, std::span<const ZoneBlend> zones,
+                                                       std::vector<ZoneBlendReport>& reports, std::vector<unsigned char>& blended);
+
 struct CanonicalReport {
     bool vertex_count{}, vertex_order{}, uv_count{};
     std::size_t uv_mismatches{}, broken_seams{}, asymmetric_vertices{}, asymmetric_faces{};

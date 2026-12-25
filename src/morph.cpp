@@ -232,14 +232,34 @@ std::vector<std::uint32_t> closed_parts(const Mesh& mesh, const std::vector<std:
 }
 } // namespace
 
-std::vector<MorphTarget> extract_zone(const Mesh& neutral, const Mesh& donor, const Zone& zone, const std::string& name,
-                                      const ZoneMorphOptions& options, ZoneMorphReport& report) {
+namespace {
+dvec3 position(const Mesh& mesh, std::size_t i) { return dvec3(mesh.vertices[i].position); }
+
+// Where the zone of a donor sits on the face.
+struct ZoneSeat {
+    std::vector<std::uint32_t> points; // First copy of each vertex.
+    std::vector<float> weights;        // Closed parts count whole.
+    bool pair = true;                  // Two separate places.
+    unsigned source{};                 // Larger side.
+    std::array<Similarity, 2> fits;    // One a side.
+    Similarity whole;
+};
+unsigned side_of(const Mesh& neutral, std::size_t i, const ZoneMorphOptions& options) {
+    return neutral.vertices[i].position[options.mirror_axis] < options.plane ? 1u : 0u;
+}
+
+ZoneSeat seat_zone(const Mesh& neutral, const Mesh& donor, const Zone& zone, const ZoneMorphOptions& options, ZoneMorphReport& report) {
     if (!same_topology(neutral, donor)) throw std::invalid_argument("A donor needs the same vertex and polygon order");
     if (!options.shape && !options.size && !options.position) throw std::invalid_argument("Choose shape, size or position");
     if (!(options.ring_low < options.ring_high) || options.mirror_axis > 1) throw std::invalid_argument("Invalid ring or mirror axis");
     const auto n = neutral.vertices.size();
-    const auto points = coincident_vertices(neutral);
-    auto weights = zone_weights(zone, n);
+    ZoneSeat result;
+    result.points = coincident_vertices(neutral);
+    result.weights = zone_weights(zone, n);
+    const auto& points = result.points;
+    auto& weights = result.weights;
+    auto& fits = result.fits;
+    auto& pair = result.pair;
     for (const auto& v : *zone.values) weights[points[v.vertex]] = std::max(weights[points[v.vertex]], v.value);
     for (std::size_t i = 0; i < n; ++i) weights[i] = weights[points[i]];
 
@@ -255,23 +275,18 @@ std::vector<MorphTarget> extract_zone(const Mesh& neutral, const Mesh& donor, co
     }
 
     // Eyes, ears and cheekbones are two separate places. Each gets its own fit.
-    const auto axis = options.mirror_axis;
-    const auto position = [](const Mesh& m, std::size_t i) { return dvec3(m.vertices[i].position); };
-    const auto side_of = [&](std::size_t i) { return neutral.vertices[i].position[axis] < options.plane ? 1u : 0u; };
-    bool pair = true;
     std::array<double, 2> amount{};
-    for (std::size_t i = 0; i < n; ++i) amount[side_of(i)] += weights[i];
+    for (std::size_t i = 0; i < n; ++i) amount[side_of(neutral, i, options)] += weights[i];
     for (std::size_t i = 0; pair && i < neutral.indices.size(); i += 3) {
         const auto* t = neutral.indices.data() + i;
-        pair = !(std::max({skin[t[0]], skin[t[1]], skin[t[2]]}) > options.ring_low && (side_of(t[0]) != side_of(t[1]) || side_of(t[0]) != side_of(t[2])));
+        pair = !(std::max({skin[t[0]], skin[t[1]], skin[t[2]]}) > options.ring_low && (side_of(neutral, t[0], options) != side_of(neutral, t[1], options) || side_of(neutral, t[0], options) != side_of(neutral, t[2], options)));
     }
     pair = pair && amount[0] > 0 && amount[1] > 0;
-    std::array<Similarity, 2> fits;
-    const unsigned source = amount[1] > amount[0] ? 1u : 0u;
+    result.source = amount[1] > amount[0] ? 1u : 0u;
     for (unsigned side = 0; side < (pair ? 2u : 1u); ++side) {
         std::vector<std::uint32_t> ring;
         for (std::uint32_t i = 0; i < n; ++i)
-            if (part[i] == UINT32_MAX && skin[i] > options.ring_low && skin[i] < options.ring_high && (!pair || side_of(i) == side)) ring.push_back(i);
+            if (part[i] == UINT32_MAX && skin[i] > options.ring_low && skin[i] < options.ring_high && (!pair || side_of(neutral, i, options) == side)) ring.push_back(i);
         if (ring.size() < 3) throw std::invalid_argument("Give the zone a soft edge, or widen ring. The skin between those values seats the donor");
         SimilarityFit fit;
         for (const auto i : ring) fit.center(position(donor, i), position(neutral, i), 1);
@@ -283,21 +298,30 @@ std::vector<MorphTarget> extract_zone(const Mesh& neutral, const Mesh& donor, co
         report.sides.push_back({fits[side].scale, gap / double(ring.size()), ring.size()});
     }
     if (!pair) fits[1] = fits[0];
-    Similarity whole;
     if (options.position) {
         const auto head = options.head ? zone_weights(*options.head, n) : std::vector<float>(n, 1.f);
         SimilarityFit fit;
         for (std::size_t i = 0; i < n; ++i) if (head[i] > 0) fit.center(position(donor, i), position(neutral, i), head[i]);
         fit.begin();
         for (std::size_t i = 0; i < n; ++i) if (head[i] > 0) fit.add(position(donor, i), position(neutral, i), head[i]);
-        whole = fit.solve();
+        result.whole = fit.solve();
     }
+    return result;
+}
+} // namespace
+
+std::vector<MorphTarget> extract_zone(const Mesh& neutral, const Mesh& donor, const Zone& zone, const std::string& name,
+                                      const ZoneMorphOptions& options, ZoneMorphReport& report) {
+    const auto n = neutral.vertices.size();
+    const auto [points, weights, pair, source, fits, whole] = seat_zone(neutral, donor, zone, options, report);
+    const auto axis = options.mirror_axis;
+    const auto side = [&](std::size_t i) { return side_of(neutral, i, options); };
 
     // Three displacement fields before the weight: shape, size and position. Each starts from the previous ones.
     using Moves = std::array<dvec3, 3>;
-    const auto field = [&](std::size_t i, unsigned side) -> Moves {
+    const auto field = [&](std::size_t i, unsigned on) -> Moves {
         const auto a = position(neutral, i), b = position(donor, i);
-        const auto seated = fits[side](b), full = fits[side].unscaled(b);
+        const auto seated = fits[on](b), full = fits[on].unscaled(b);
         const dvec3 none(0);
         return {options.shape ? seated - a : none, options.size ? full - seated : none, options.position ? whole(b) - full : none};
     };
@@ -342,14 +366,14 @@ std::vector<MorphTarget> extract_zone(const Mesh& neutral, const Mesh& donor, co
                 if (!hit) hit = surface.nearest(p, std::numeric_limits<float>::infinity());
                 Moves other{};
                 for (int k = 0; k < 3; ++k) {
-                    const auto corner = field(opposite->indices[3 * std::size_t(hit->triangle) + k], pair ? 1 - side_of(i) : 0);
+                    const auto corner = field(opposite->indices[3 * std::size_t(hit->triangle) + k], pair ? 1 - side(i) : 0);
                     for (int m = 0; m < 3; ++m) other[m] += double(hit->weights[k]) * corner[m];
                 }
                 for (auto& m : other) m[axis] = -m[axis];
-                const auto own = field(i, side_of(i));
+                const auto own = field(i, side(i));
                 // Both sides meet halfway at the plane, so the reflection leaves no crease.
                 const double u = std::min(1., distance / (.1 * reach + 1e-12)), keep = .5 + .5 * u * u * (3 - 2 * u);
-                const bool computed = side_of(i) == source;
+                const bool computed = side(i) == source;
                 for (int m = 0; m < 3; ++m) moves[r][m] = computed ? keep * own[m] + (1 - keep) * other[m]
                                                                    : keep * other[m] + (1 - keep) * own[m];
             }
@@ -392,7 +416,7 @@ std::vector<MorphTarget> extract_zone(const Mesh& neutral, const Mesh& donor, co
         }
         // Copies of a point move together, whichever triangle each would have found.
         for (std::size_t r = 0; r < moved.size(); ++r) moves[r] = moves[row[points[moved[r]]]];
-    } else for (std::size_t r = 0; r < moved.size(); ++r) moves[r] = field(moved[r], side_of(moved[r]));
+    } else for (std::size_t r = 0; r < moved.size(); ++r) moves[r] = field(moved[r], side(moved[r]));
 
     // Each stage adds one field, rounded like the targets so that seams keep identical copies.
     const std::array<bool, 3> wanted{options.shape, options.size, options.position};
@@ -442,6 +466,60 @@ std::vector<MorphTarget> extract_zone(const Mesh& neutral, const Mesh& donor, co
         previous = std::move(rows);
     }
     return targets;
+}
+
+std::vector<std::vector<MorphDelta>> blend_expressions(const Mesh& neutral, std::span<const MorphTarget* const> expressions, std::span<const ZoneBlend> zones,
+                                                       std::vector<ZoneBlendReport>& reports, std::vector<unsigned char>& blended) {
+    const auto n = neutral.vertices.size();
+    struct Law { std::vector<float> weights; std::array<glm::dmat3, 2> carry; };
+    std::vector<Law> laws;
+    blended.assign(n, 0);
+    for (const auto& zone : zones) {
+        auto options = zone.options;
+        options.shape = true;
+        options.position = zone.position != 0;
+        auto& report = reports.emplace_back();
+        auto seat = seat_zone(neutral, *zone.donor, *zone.zone, options, report.seat);
+        auto& law = laws.emplace_back();
+        for (int side = 0; side < 2; ++side) {
+            const auto& fit = seat.fits[side];
+            law.carry[side] = (zone.shape * fit.scale + zone.size * (1 - fit.scale)) * fit.rotation;
+            if (zone.position != 0) law.carry[side] += double(zone.position) * (seat.whole.scale * seat.whole.rotation - fit.rotation);
+        }
+        law.weights = std::move(seat.weights);
+        if (zone.shape != 0 || zone.size != 0 || zone.position != 0)
+            for (std::size_t i = 0; i < n; ++i) blended[i] |= law.weights[i] > 0;
+        for (const auto* expression : expressions) report.expressions += std::ranges::find(zone.expressions, expression->name, &MorphTarget::name) != zone.expressions.end();
+    }
+    std::vector<std::vector<MorphDelta>> result(expressions.size());
+    parallel_blocks(expressions.size(), 1, [&](std::size_t begin, std::size_t end) {
+        std::vector<dvec3> sum(n);
+        std::vector<unsigned char> listed(n);
+        std::vector<std::uint32_t> rows;
+        const auto add = [&](std::uint32_t v, dvec3 d) {
+            sum[v] += d;
+            if (!listed[v]) listed[v] = 1, rows.push_back(v);
+        };
+        for (auto e = begin; e < end; ++e) {
+            for (const auto& d : *expressions[e]->deltas) add(d.vertex, dvec3(d.position));
+            for (std::size_t z = 0; z < zones.size(); ++z) {
+                const auto donor = std::ranges::find(zones[z].expressions, expressions[e]->name, &MorphTarget::name);
+                if (donor == zones[z].expressions.end()) continue;
+                const auto& law = laws[z];
+                if (zones[z].shape != 0) for (const auto& d : *expressions[e]->deltas) if (const double w = law.weights[d.vertex]; w > 0) add(d.vertex, -w * zones[z].shape * dvec3(d.position));
+                for (const auto& d : *donor->deltas) if (const double w = law.weights[d.vertex]; w > 0)
+                    add(d.vertex, w * (law.carry[side_of(neutral, d.vertex, zones[z].options)] * dvec3(d.position)));
+            }
+            std::ranges::sort(rows);
+            for (const auto v : rows) {
+                if (const vec3 d(sum[v]); d != vec3(0)) result[e].push_back({v, d, vec3(0)});
+                sum[v] = dvec3(0);
+                listed[v] = 0;
+            }
+            rows.clear();
+        }
+    });
+    return result;
 }
 
 Zone extract_zone_mask(const Mesh& mesh, std::string name) {

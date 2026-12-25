@@ -238,7 +238,12 @@
         ImGui::EndDisabled();
         ImGui::SameLine(0, 4);
         ImGui::BeginDisabled(!used);
-        if (cyui::ghostButton("Freeze face", {-1, 28})) start_task("mesh.morph.freeze", {{"id", object.id}}, "Freeze face");
+        if (cyui::ghostButton("Freeze face", {-1, 28})) {
+            // The expressions follow the donors that are still in the scene.
+            const bool speaks = !donors.empty() && std::ranges::any_of(object.morphs, [](const auto& morph) { return morph.category == "FacsExpression"; });
+            if (speaks) start_task("mesh.face.bake", {{"id", object.id}, {"check", false}, {"apply", true}}, "Freeze face");
+            else start_task("mesh.morph.freeze", {{"id", object.id}}, "Freeze face");
+        }
         ImGui::EndDisabled();
         ImGui::EndDisabled();
     }

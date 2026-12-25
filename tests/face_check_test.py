@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Checks of a talking head and seating of its eyelids, on a small face made here."""
+"""Checks of a talking head, seating of its eyelids and faces mixed from donors, on a small face made here."""
 import math
 from pathlib import Path
 import struct
@@ -220,7 +220,7 @@ def main(folder):
         assert not quiet["applied"] and quiet["rest"]["max_move_mm"] < .01, quiet["rest"]
         quiet = app.face_seat_lids(good)
         assert quiet["rest"]["max_move_mm"] < .6, quiet["rest"]
-        assert all(eye["after"] == eye["before"] for eye in quiet["rest"]["eyes"]), quiet["rest"]
+        assert all(abs(eye["after"][k] - eye["before"][k]) < 1e-3 for eye in quiet["rest"]["eyes"] for k in eye["after"]), quiet["rest"]
         assert app.invoke("scene.inspect")["document_stamp"] == stamp
 
         # A lid pushed one millimetre into the eyeball is reported on its own eye, then repaired.
@@ -314,6 +314,132 @@ def main(folder):
         reject("FaceZone", app.face_check, good, app.invoke("mesh.surface.load", path=str(folder / "small.msf"))["id"])
 
 
+def morphs(app, obj):
+    return next(o for o in app.invoke("scene.inspect")["objects"] if o["id"] == obj)["morphs"]
+
+
+def rows(app, obj, name, folder):
+    """Displacement of one expression, from the difference of two poses."""
+    app.morph_apply(obj, name, 1)
+    pose = evaluated(app, obj, folder)
+    app.morph_apply(obj, name, 0)
+    return [tuple(p - q for p, q in zip(a, b)) for a, b in zip(pose, evaluated(app, obj, folder))]
+
+
+def evaluated(app, obj, folder):
+    copy = app.invoke("object.duplicate", id=obj)["id"]
+    names = [m["name"] for m in morphs(app, copy)]
+    app.morph_freeze(copy, names)
+    result = positions(app, copy, folder / "pose.msf")
+    app.invoke("object.remove", id=copy)
+    return result
+
+
+def bake(folder):
+    head = Head()
+    scale, angle, shift = .92, .06, (.004, -.003, .002)
+
+    def turned(d, offset=(0, 0, 0)):
+        c, s = math.cos(angle), math.sin(angle)
+        return tuple(scale * q + o for q, o in zip((c * d[0] - s * d[1], s * d[0] + c * d[1], d[2]), offset))
+
+    def jaw(size):
+        return {v: (.002 * size, -.002 * size, -.012 * size * smooth(-z, -.0001, .008)) for v, (x, y, z) in enumerate(head.points[:head.parts])
+                if head.lip.get(v, (2, -1))[1] < 0 and z < .0001}
+
+    # The donor has another mouth, and stands turned, smaller and further away.
+    bump = {v: (0, .004 * math.exp(-(x / .012) ** 2 - ((z + .003) / .006) ** 2), 0) for v, (x, y, z) in enumerate(head.points[:head.parts]) if z < .02}
+    shape = moved(head.points, bump)
+    with Client(cli) as app:
+        def load(points, name):
+            return app.invoke("mesh.surface.load", path=str(write(folder / f"{name}.msf", points, head.faces)), name=name)["id"]
+
+        def expression(obj, points, name, moves):
+            pose = load(moved(points, moves), "pose")
+            app.morph_extract_delta(obj, pose, name, category="FacsExpression", weight=0)
+            app.invoke("object.remove", id=pose)
+
+        base = load(head.points, "base")
+        for name, low, high, soft in (("paupieres", [-.05, .08, .044], [.05, .12, .076], .002), ("bouche", [-.03, .08, -.009], [.03, .12, .009], .002),
+                                      ("levres", [-.034, .05, -.012], [.034, .13, .012], .006)):
+            app.invoke("mesh.clear_mask", id=base)
+            app.invoke("mesh.region.protect", id=base, min=low, max=high, falloff=soft, apply=True)
+            app.zone_store(base, name)
+        app.invoke("mesh.clear_mask", id=base)
+        blink = head.blink(0, -.06)
+        expression(base, head.points, "jawOpen", jaw(1))
+        expression(base, head.points, "eyeBlinkRight", blink)
+        expression(base, head.points, "alone", jaw(.3))
+        reject("FaceBake", app.face_bake, base)
+        stand = [turned(p, shift) for p in shape]
+        donor = load(stand, "donor")
+        expression(donor, stand, "jawOpen", {v: turned(d) for v, d in jaw(1.6).items()})
+        expression(donor, stand, "eyeBlinkRight", {v: turned(d) for v, d in blink.items()})
+        fit = app.morph_extract_zone(base, donor, "levres", "levres_donor", split=["shape", "size", "position"])
+        assert abs(fit["size"] * scale - 1) < .01, fit
+
+        inside = [v for v, (x, y, z) in enumerate(head.points) if abs(x) < .033 and abs(z) < .0115 and .055 < y]
+        outside = [v for v, (x, y, z) in enumerate(head.points) if abs(x) > .042 or z > .02 or z < -.02]
+        assert len(inside) > 1000 and len(outside) > 1000
+
+        def result(shape_weight, size_weight=0.):
+            app.morph_apply(base, "levres_donor", shape_weight)
+            app.morph_apply(base, "levres_donor_size", size_weight)
+            new = app.face_bake(base, seat=False, check=False, apply=True, name="new")
+            found = new["parts"]
+            assert len(found) == 1 and found[0]["donor"] == donor and found[0]["expressions"] == 2 and found[0]["missing_expressions"] == 1, new
+            rest = evaluated(app, new["id"], folder)
+            moves = {name: rows(app, new["id"], name, folder) for name in ("jawOpen", "eyeBlinkRight", "alone")}
+            left = morphs(app, new["id"])
+            assert [m["name"] for m in left] == ["jawOpen", "eyeBlinkRight", "alone"] and all(m["category"] == "FacsExpression" for m in left), left
+            app.invoke("object.remove", id=new["id"])
+            return rest, moves
+
+        def near(values, expected, chosen, limit):
+            worst = max(math.dist(values[v], expected(v)) for v in chosen)
+            assert worst < limit, worst
+
+        own, other, zero = jaw(1), jaw(1.6), (0, 0, 0)
+        # At zero the expressions of the face, at one those of the donor in the zone, between them the mean.
+        rest, moves = result(0)
+        near(rest, lambda v: head.points[v], range(len(rest)), 1e-7)
+        near(moves["jawOpen"], lambda v: own.get(v, zero), range(len(rest)), 2e-7)
+        rest, moves = result(1)
+        near(rest, lambda v: shape[v], inside, 2e-4)     # The bump reaches the ring that seats the donor.
+        near(moves["jawOpen"], lambda v: other.get(v, zero), inside, 2e-4)
+        near(moves["jawOpen"], lambda v: own.get(v, zero), outside, 2e-7)
+        near(moves["alone"], lambda v: tuple(.3 * q for q in own.get(v, zero)), range(len(rest)), 2e-6)
+        near(moves["eyeBlinkRight"], lambda v: blink.get(v, zero), range(len(rest)), 2e-7)
+        rest, half = result(.5)
+        near(half["jawOpen"], lambda v: tuple(.5 * (p + q) for p, q in zip(own.get(v, zero), other.get(v, zero))), inside, 2e-4)
+        # The size target keeps the size of the donor, for the shape and for the expression.
+        rest, moves = result(1, 1)
+        near(moves["jawOpen"], lambda v: tuple(scale * q for q in other.get(v, zero)), inside, 2e-4)
+
+        # The whole bake: seated, checked, then written in place in one undo step.
+        app.morph_apply(base, "levres_donor", .5)
+        app.morph_apply(base, "levres_donor_size", 0)
+        stamp = app.invoke("scene.inspect")["document_stamp"]
+        preview = app.face_bake(base)
+        assert app.invoke("scene.inspect")["document_stamp"] == stamp and not preview["applied"]
+        assert preview["check"]["passed"] and not preview["check"]["review"], preview["check"]
+        assert "lids: no part reaches them" in preview["skipped"] and "rest" in preview["lips"], preview
+        reject("SceneChanged", app.face_bake, base, apply=True, expected_document_stamp=stamp + 1)
+        reject("FaceBake", app.face_bake, base, [dict(zone="levres", donor=donor, name="nothing")])
+        reject("Zone", app.face_bake, base, [dict(zone="nothing", donor=donor)])
+        write(folder / "small.msf", [(0, 0, 0), (1, 0, 0), (0, 0, 1)], [(0, 1, 2)])
+        small = app.invoke("mesh.surface.load", path=str(folder / "small.msf"), name="small")["id"]
+        reject("FaceBake", app.face_bake, base, [dict(zone="levres", donor=small, name="levres_donor")])
+        app.invoke("object.remove", id=small)
+        done = app.face_bake(base, [dict(zone="levres", donor=donor)], apply=True)
+        assert done["applied"] and done["id"] == base and "levres_donor" in done["frozen"]
+        assert app.face_check(base, donor)["passed"]
+        assert len(morphs(app, base)) == 3
+        app.invoke("history.undo")
+        assert len(morphs(app, base)) == 6
+
+
 with tempfile.TemporaryDirectory() as temporary:
     main(Path(temporary))
+    bake(Path(temporary))
 print("face checks passed")

@@ -236,7 +236,7 @@ std::vector<vec3> Face::Seating::lids(std::span<const vec3> positions, const Sea
     return moves;
 }
 
-std::vector<vec3> Face::Seating::lips(std::span<const vec3> positions, double crossing) const {
+std::vector<vec3> Face::Seating::lips(std::span<const vec3> positions, double crossing, bool close) const {
     const auto& f = *field_;
     std::vector<vec3> moves(positions.size()), moved(positions.begin(), positions.end());
     std::vector<dvec3> nodes(f.smooth->size());
@@ -257,7 +257,7 @@ std::vector<vec3> Face::Seating::lips(std::span<const vec3> positions, double cr
             for (int k = 0; k < 3; ++k) p += s.weights[k] * dvec3(positions[s.vertices[std::size_t(k)]]);
             return p;
         };
-        for (const auto& slit : faults.slits) if (slit.height > .1) {
+        if (close) for (const auto& slit : faults.slits) if (slit.height > .1) {
             want(0, rest(slit.upper), slit.upper, -face_.lips_up_, .5 * slit.height + .05);
             want(1, rest(slit.lower), slit.lower, face_.lips_up_, .5 * slit.height + .05);
         }

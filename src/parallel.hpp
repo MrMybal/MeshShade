@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
 #include <algorithm>
+#include <atomic>
 #include <cstddef>
 #include <exception>
 #include <thread>
@@ -26,5 +27,18 @@ void parallel_blocks(std::size_t count, std::size_t smallest, Task&& task) {
         });
     }
     for (const auto& error : errors) if (error) std::rethrow_exception(error);
+}
+
+// Run task(i) for each long job. Every job may use parallel_blocks itself, so only a few run at once.
+template<class Task>
+void parallel_jobs(std::size_t count, Task&& task) {
+    const auto workers = std::clamp<std::size_t>(std::thread::hardware_concurrency() / 4, 1, 6);
+    std::atomic<std::size_t> next{};
+    parallel_blocks(std::min(count, workers), 1, [&](std::size_t begin, std::size_t end) {
+        for (auto worker = begin; worker < end; ++worker) for (auto i = next++; i < count; i = next++) {
+            try { task(i); }
+            catch (...) { next = count; throw; }
+        }
+    });
 }
 } // namespace meshshade

@@ -304,6 +304,7 @@ private:
     void register_character();
     void register_photo();
     void register_face();
+    void register_face_bake();
     void register_plugins();
 
     std::filesystem::path resources_;

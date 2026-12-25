@@ -67,7 +67,8 @@ std::vector<float> face_zone(const Object& object, const Json& p, const char* ke
     return zone_weights(find_zone(object, name), object.mesh->vertices.size());
 }
 
-Json check_face(const Object& object, const Object* reference, const Json& p, const cymcp::Cancellation& cancellation) {
+// The first reference is the starting head. Any of them may have as many folded faces.
+Json check_face(const Object& object, std::span<const Object* const> references, const Json& p, const cymcp::Cancellation& cancellation) {
     const auto limits = face_limits(p);
     const auto verdict = [](bool good) { return good ? "bon" : "à revoir"; };
     const FacePoses poses(object, p.contains("expressions") ? &p.at("expressions") : nullptr);
@@ -78,7 +79,7 @@ Json check_face(const Object& object, const Object* reference, const Json& p, co
     const Face face(poses.mesh, options, cancellation);
 
     bool all = true;
-    auto eyes = Json::array(), checks = Json::array(), expressions = Json::array();
+    auto eyes = Json::array(), checks = Json::array();
     const auto check = [&](Json row, bool good) {
         row["verdict"] = verdict(good);
         all &= good;
@@ -101,23 +102,26 @@ Json check_face(const Object& object, const Object* reference, const Json& p, co
         check({{"check","lips_closed"},{"value_mm",state.opening},{"limit_mm",limits.opening * 2}}, state.opening <= limits.opening * 2);
         check({{"check","lips_crossing"},{"value_mm",state.crossing},{"limit_mm",limits.crossing}}, state.crossing <= limits.crossing);
     }
-    std::optional<FacePoses> other;
-    if (reference) other.emplace(*reference, nullptr);
-    else skipped.push_back("folded faces and distance to the base: no reference");
+    std::vector<FacePoses> others;
+    for (const auto* reference : references) others.emplace_back(*reference, nullptr);
+    if (others.empty()) skipped.push_back("folded faces and distance to the base: no reference");
     const auto allowed = [&](std::size_t count) { return static_cast<std::size_t>(std::ceil(double(count) * (1 + limits.folds))); };
     const auto folds = face.folds(poses.rest);
-    if (other) {
-        const auto base = face.folds(other->rest);
+    if (!others.empty()) {
+        std::size_t base = 0;
+        for (const auto& other : others) base = std::max(base, face.folds(other.rest));
         check({{"check","folded_faces"},{"value",folds},{"reference",base}}, folds <= allowed(base));
         // The head is what the expressions move. The rest of the body follows its bones.
         std::vector<unsigned char> head(poses.expressions.empty() ? 0 : poses.rest.size());
         for (const auto* expression : poses.expressions) for (const auto& d : *expression->deltas) head[d.vertex] = 1;
         float move = 0;
-        for (std::size_t i = 0; i < poses.rest.size(); ++i) if (head.empty() || head[i]) move = std::max(move, glm::distance(poses.rest[i], other->rest[i]));
+        for (std::size_t i = 0; i < poses.rest.size(); ++i) if (head.empty() || head[i]) move = std::max(move, glm::distance(poses.rest[i], others.front().rest[i]));
         check({{"check","base_distance"},{"value_cm",100 * double(move)},{"limit_cm",limits.base}}, 100 * double(move) <= limits.base);
     }
 
-    for (const auto* expression : poses.expressions) {
+    std::vector<Json> rows(poses.expressions.size());
+    parallel_jobs(rows.size(), [&](std::size_t index) {
+        const auto* expression = poses.expressions[index];
         cancellation.check();
         Json row{{"name",expression->name}};
         auto review = Json::array();
@@ -127,8 +131,15 @@ Json check_face(const Object& object, const Object* reference, const Json& p, co
         if (100 * double(move) > limits.expression) review.push_back("move");
         const auto pose = poses.at(*expression);
         row["folded_faces"] = face.folds(pose);
-        if (other) if (const auto it = std::ranges::find(reference->morphs, expression->name, &MorphTarget::name); it != reference->morphs.end()) {
-            const auto count = face.folds(other->at(*it));
+        // A reference without this expression still brings the folds of its rest.
+        std::size_t count = 0;
+        bool known = false;
+        for (std::size_t i = 0; i < others.size(); ++i) {
+            const auto it = std::ranges::find(references[i]->morphs, expression->name, &MorphTarget::name);
+            count = std::max(count, face.folds(it == references[i]->morphs.end() ? others[i].rest : others[i].at(*it)));
+            known |= it != references[i]->morphs.end();
+        }
+        if (known) {
             row["reference_folded_faces"] = count;
             if (row["folded_faces"].get<std::size_t>() > allowed(count)) review.push_back("folded_faces");
         }
@@ -154,11 +165,11 @@ Json check_face(const Object& object, const Object* reference, const Json& p, co
         if (!moved.empty()) row["lids"] = std::move(moved);
         if (!review.empty()) row["review"] = review;
         row["verdict"] = verdict(review.empty());
-        all &= review.empty();
-        expressions.push_back(std::move(row));
-    }
+        rows[index] = std::move(row);
+    });
+    for (const auto& row : rows) all &= !row.contains("review");
     return {{"id",object.id},{"verdict",verdict(all)},{"passed",all},{"eyes",std::move(eyes)},{"checks",std::move(checks)},
-            {"expressions",std::move(expressions)},{"skipped",std::move(skipped)}};
+            {"expressions",std::move(rows)},{"skipped",std::move(skipped)}};
 }
 
 Object& editable_face(Scene& scene, const Json& p) {
@@ -169,11 +180,25 @@ Object& editable_face(Scene& scene, const Json& p) {
     return obj;
 }
 
-// Expressions of a head under correction, as whole displacements from its rest.
+// A head under correction with its expressions, as displacements from its rest.
 struct FaceShape {
     Mesh rest;
-    struct Expression { std::string name; std::vector<vec3> moves; };
+    struct Expression { std::string name; std::vector<MorphDelta> rows; bool changed{}; };
     std::vector<Expression> expressions;
+
+    std::vector<vec3> moves_of(const Expression& expression) const {
+        std::vector<vec3> result(rest.vertices.size());
+        for (const auto& d : expression.rows) result[d.vertex] = d.position;
+        return result;
+    }
+    static void store(Expression& expression, std::span<const vec3> moves) {
+        std::vector<MorphDelta> rows;
+        for (std::uint32_t i = 0; i < moves.size(); ++i) if (moves[i] != vec3(0)) rows.push_back({i, moves[i], {}});
+        const auto same = [](const MorphDelta& a, const MorphDelta& b) { return a.vertex == b.vertex && a.position == b.position; };
+        if (std::ranges::equal(rows, expression.rows, same)) return;
+        expression.rows = std::move(rows);
+        expression.changed = true;
+    }
 };
 
 std::vector<vec3> pose_of(std::span<const vec3> rest, std::span<const vec3> moves, float weight) {
@@ -188,6 +213,12 @@ double add_moves(std::vector<vec3>& to, std::span<const vec3> moves, float weigh
         most = std::max(most, glm::length(moves[i]));
     }
     return 1000 * double(weight * most);
+}
+
+FaceShape face_shape(FacePoses poses) {
+    FaceShape shape{std::move(poses.mesh), {}};
+    for (const auto* expression : poses.expressions) shape.expressions.push_back({expression->name, *expression->deltas});
+    return shape;
 }
 
 struct LidSeat {
@@ -219,39 +250,45 @@ std::vector<vec3> seat_lids(FaceShape& shape, std::span<const float> zone, std::
     for (int turn = 0; turn < 6 && add_moves(rest, seating.lids(rest, seat)) > .05; ++turn) face.search(rest, cancellation);
     seat.lining = wanted.lining;
     if (seat.lining) add_moves(rest, seating.lids(rest, seat));
+    face.search(rest, cancellation); // The expressions are judged with the edges of the new rest.
     for (std::size_t i = 0; i < rest.size(); ++i) shape.rest.vertices[i].position = rest[i];
-    std::vector<vec3> moves(rest.size());
+    std::vector<vec3> correction(rest.size());
     float most = 0;
     for (std::size_t i = 0; i < rest.size(); ++i) {
-        moves[i] = rest[i] - origin[i];
-        most = std::max(most, glm::length(moves[i]));
+        correction[i] = rest[i] - origin[i];
+        most = std::max(most, glm::length(correction[i]));
     }
     const auto calm = states(rest);
     report["rest"] = {{"max_move_mm",1000 * double(most)},{"eyes",describe(start, calm)}};
-    report["expressions"] = Json::array();
     seat.rest = false;
-    for (auto& expression : shape.expressions) {
+    std::vector<Json> rows(shape.expressions.size());
+    parallel_jobs(rows.size(), [&](std::size_t index) {
+        auto& expression = shape.expressions[index];
         cancellation.check();
+        auto moves = shape.moves_of(expression);
         std::vector<unsigned char> touched(eyes);
-        for (std::size_t i = 0; i < eyes; ++i) touched[i] = std::ranges::any_of(face.eyes()[i].cover.vertices, [&](auto v) { return glm::length(expression.moves[v]) > 1e-5f; });
-        if (std::ranges::none_of(touched, [](auto t) { return t != 0; })) continue;
-        const auto before = states(pose_of(rest, expression.moves, 1));
+        for (std::size_t i = 0; i < eyes; ++i) touched[i] = std::ranges::any_of(face.eyes()[i].cover.vertices, [&](auto v) { return glm::length(moves[v]) > 1e-5f; });
+        if (std::ranges::none_of(touched, [](auto t) { return t != 0; })) return;
+        const auto before = states(pose_of(rest, moves, 1));
         // An eye that a blink leaves open stays open.
         std::vector<unsigned char> close(eyes);
         if (closes_eye(expression.name)) for (std::size_t i = 0; i < eyes; ++i) close[i] = before[i].opening < .5 * calm[i].opening;
         const auto full = [&] {
             auto own = seat;
             own.close = close;
-            return add_moves(expression.moves, seating.lids(pose_of(rest, expression.moves, 1), own));
+            return add_moves(moves, seating.lids(pose_of(rest, moves, 1), own));
         };
         auto half = seat;
         half.lining = false;
-        double move = add_moves(expression.moves, seating.lids(pose_of(rest, expression.moves, .5f), half), 2);
+        double move = add_moves(moves, seating.lids(pose_of(rest, moves, .5f), half), 2);
         move = std::max(move, full());
-        const auto after = states(pose_of(rest, expression.moves, 1));
-        report["expressions"].push_back({{"name",expression.name},{"max_move_mm",move},{"eyes",describe(before, after)}});
-    }
-    return moves;
+        const auto after = states(pose_of(rest, moves, 1));
+        FaceShape::store(expression, moves);
+        rows[index] = {{"name",expression.name},{"max_move_mm",move},{"eyes",describe(before, after)}};
+    });
+    std::erase_if(rows, [](const Json& row) { return row.is_null(); });
+    report["expressions"] = std::move(rows);
+    return correction;
 }
 
 std::vector<MorphDelta> moved_rows(std::span<const vec3> moves) {
@@ -280,12 +317,12 @@ void Session::register_face() {
         arguments(std::move(fields), {"id"}), {{"type","object"}}, true, [this](const Json& p, const cymcp::CallContext& context) {
             const auto scene = snapshot();
             const auto& object = find_object(scene, p);
-            const Object* reference = nullptr;
+            std::vector<const Object*> references;
             if (p.contains("reference")) {
-                reference = &find_object(scene, Json{{"id",p.at("reference")}});
-                if (!same_topology(*object.mesh, *reference->mesh)) throw Error("FaceZone", "The reference needs the same vertex and polygon order");
+                references.push_back(&find_object(scene, Json{{"id",p.at("reference")}}));
+                if (!same_topology(*object.mesh, *references.front()->mesh)) throw Error("FaceZone", "The reference needs the same vertex and polygon order");
             }
-            try { return check_face(object, reference, p, context.cancellation); }
+            try { return check_face(object, references, p, context.cancellation); }
             catch (const std::invalid_argument& e) { throw Error("FaceZone", e.what()); }
         }, {}});
 
@@ -316,12 +353,7 @@ void Session::register_face() {
             auto bare = obj;
             std::erase_if(bare.morphs, [&](const auto& morph) { return morph.name == name; });
             FacePoses poses(bare, p.contains("expressions") ? &p.at("expressions") : nullptr);
-            FaceShape shape{std::move(poses.mesh), {}};
-            for (const auto* expression : poses.expressions) {
-                auto& own = shape.expressions.emplace_back(expression->name, std::vector<vec3>(poses.rest.size()));
-                for (const auto& d : *expression->deltas) own.moves[d.vertex] = d.position;
-            }
-            auto original = shape;
+            auto shape = face_shape(std::move(poses));
             Json result{{"id",obj.id},{"document_stamp",next.document_stamp},{"applied",false}};
             const auto zone = zone_weights(find_zone(obj, p.contains("lids") ? p.at("lids") : Json("paupieres")), obj.mesh->vertices.size());
             std::vector<vec3> moves;
@@ -332,12 +364,9 @@ void Session::register_face() {
             const MorphShading shading(*obj.mesh);
             MorphTarget rest{name, 1.f, std::make_shared<std::vector<MorphDelta>>(shading.complete(moved_rows(moves))), "FaceIdentity"};
             obj.morphs = std::move(bare.morphs);
-            for (std::size_t i = 0; i < shape.expressions.size(); ++i) {
-                const auto& own = shape.expressions[i];
-                if (own.moves == original.expressions[i].moves) continue;
+            for (const auto& own : shape.expressions) if (own.changed) {
                 context.cancellation.check();
-                auto& morph = *std::ranges::find(obj.morphs, own.name, &MorphTarget::name);
-                morph.deltas = std::make_shared<std::vector<MorphDelta>>(shading.complete(moved_rows(own.moves)));
+                std::ranges::find(obj.morphs, own.name, &MorphTarget::name)->deltas = std::make_shared<std::vector<MorphDelta>>(shading.complete(own.rows));
             }
             if (p.value("output","morph") == "mesh") {
                 obj.mesh = std::make_shared<Mesh>(apply_morphs(*obj.mesh, std::span(&rest, 1)));
