@@ -252,6 +252,9 @@ if(BUILD_TESTING)
             COMMAND "${Python3_EXECUTABLE}" -B "${PROJECT_SOURCE_DIR}/tests/mesh_regressions.py"
                 "$<TARGET_FILE:meshshade-cli>")
         set_tests_properties(meshshade_mesh_regressions PROPERTIES SKIP_RETURN_CODE 77)
+        add_test(NAME meshshade_project_regressions
+            COMMAND "${Python3_EXECUTABLE}" -B "${PROJECT_SOURCE_DIR}/tests/project_regressions.py"
+                "$<TARGET_FILE:meshshade-cli>")
         add_test(NAME meshshade_production_tools
             COMMAND "${Python3_EXECUTABLE}" -B "${PROJECT_SOURCE_DIR}/tests/production_tools_test.py"
                 "$<TARGET_FILE:meshshade-cli>")

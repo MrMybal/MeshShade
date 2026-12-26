@@ -71,6 +71,8 @@ struct MeshFace {
 
 std::vector<MeshFace> mesh_faces(const Mesh& mesh);
 void append_face(Mesh& mesh, const MeshFace& face);
+// A quad needs both triangles on one shared diagonal. Turn the others into two triangles and return their count.
+std::size_t split_cut_quads(Mesh& mesh);
 std::vector<std::array<std::uint32_t, 2>> quad_edge_selection(const Mesh& mesh,
     std::span<const std::array<std::uint32_t, 2>> seeds, bool ring);
 

@@ -20,7 +20,9 @@ const Json group_schema{{"type", "string"}, {"minLength", 1}, {"maxLength", 256}
 std::string read_group(const Json& value) {
     if (!value.is_string()) throw Error("InvalidGroup", "Expected a group path");
     const auto& path = value.get_ref<const std::string&>();
-    if (path.size() > 256 || (!path.empty() && (path.front() == '/' || path.back() == '/')) || path.find("//") != path.npos)
+    // 256 characters of up to four bytes.
+    if (path.size() > 1024) throw Error("InvalidGroup", "The group path is too long");
+    if ((!path.empty() && (path.front() == '/' || path.back() == '/')) || path.find("//") != path.npos)
         throw Error("InvalidGroup", "Use names separated by single slashes, such as House/Roof");
     return path;
 }

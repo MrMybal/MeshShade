@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "meshshade/contacts.hpp"
+#include "parallel.hpp"
 #include "weld.hpp"
 
 #include <glm/common.hpp>
@@ -7,6 +8,7 @@
 #include <algorithm>
 #include <cmath>
 #include <limits>
+#include <mutex>
 #include <numeric>
 
 namespace meshshade {
@@ -117,8 +119,7 @@ struct ContactSearch {
         }
     }
 
-    // Cut the triangles crossing a box into pieces of about one spacing.
-    static std::vector<Sample> samples(const ContactShape& shape, dvec3 low, dvec3 high, double spacing, std::size_t limit) {
+    static std::vector<Id> triangles_in(const ContactShape& shape, dvec3 low, dvec3 high) {
         std::vector<Id> found;
         const auto collect = [&](auto& self, Id i) -> void {
             const auto& node = shape.nodes_[i];
@@ -127,6 +128,12 @@ struct ContactSearch {
             for (Id k = 0; k < node.count; ++k) found.push_back(shape.order_[node.first + k]);
         };
         collect(collect, 0);
+        return found;
+    }
+
+    // Cut some of the triangles into pieces of about one spacing.
+    static std::vector<Sample> samples(const ContactShape& shape, const std::vector<Id>& found, dvec3 low, dvec3 high,
+                                       double spacing, std::size_t limit) {
         std::vector<Sample> result;
         const auto stride = std::max<std::size_t>(1, found.size() / limit);
         const auto split = [&](auto& self, const Triangle& t, dvec3 normal, int depth) -> void {
@@ -164,7 +171,9 @@ struct ContactSearch {
 
     static void side(const PlacedShape& from, const PlacedShape& to, dvec3 low, dvec3 high, double search, double tolerance,
                      ContactDetail& out, const std::function<void()>& check) {
-        const auto points = samples(*from.shape, low - from.offset, high - from.offset, out.spacing, 1500);
+        constexpr std::size_t limit = 1500;
+        const auto found = triangles_in(*from.shape, low - from.offset, high - from.offset);
+        const auto points = samples(*from.shape, found, low - from.offset, high - from.offset, out.spacing, limit);
         const auto shift = from.offset - to.offset;
         std::size_t steps = 0;
         double opening = 0, duplicate = 0;
@@ -183,6 +192,32 @@ struct ContactSearch {
                 opening += s.area;
                 if (hit->distance > out.opening) { out.opening = hit->distance; out.opening_at = world; }
             }
+        }
+        // The samples skip triangles of a dense surface. A thin spike between two of them would go unnoticed.
+        if (found.size() > limit && to.shape->closed) {
+            std::vector<Id> corners;
+            corners.reserve(found.size() * 3);
+            for (const auto t : found) for (int k = 0; k < 3; ++k) corners.push_back(from.shape->mesh_->indices[std::size_t(t) * 3 + k]);
+            std::ranges::sort(corners);
+            corners.erase(std::unique(corners.begin(), corners.end()), corners.end());
+            struct Deepest { std::size_t first; double depth; dvec3 at; };
+            std::vector<Deepest> blocks;
+            std::mutex lock;
+            check();
+            parallel_blocks(corners.size(), 2048, [&](std::size_t begin, std::size_t end) {
+                Deepest block{begin, 0, {}};
+                for (auto i = begin; i < end; ++i) {
+                    const dvec3 point(from.shape->mesh_->vertices[corners[i]].position);
+                    if (!to.shape->inside(point + shift)) continue;
+                    const auto hit = to.shape->nearest(point + shift, std::numeric_limits<double>::infinity());
+                    if (hit && hit->distance > block.depth) block = {begin, hit->distance, point + from.offset};
+                }
+                std::lock_guard guard(lock);
+                blocks.push_back(block);
+            });
+            check();
+            std::ranges::sort(blocks, {}, &Deepest::first);
+            for (const auto& block : blocks) if (block.depth > out.depth) { out.depth = block.depth; out.depth_at = block.at; }
         }
         out.opening_area = std::max(out.opening_area, opening);
         out.duplicate_area = std::max(out.duplicate_area, duplicate);

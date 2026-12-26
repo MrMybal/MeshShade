@@ -74,6 +74,9 @@ void SketchEditor::open(Json recipe) {
     auto& sketch = recipe.at("sketch");
     if (!sketch.is_object() || recipe.at("kind") != "sketch_extrude")
         throw cymcp::Error("SketchRecipe", "The sketch editor requires an extrusion sketch");
+    // The window reads these on every frame, where a wrong type could not be corrected any more.
+    (void)recipe.value("height", 0.f);
+    (void)recipe.value("require_fully_constrained", false);
     for (const auto key : {"points", "outline", "holes", "constraints"}) {
         if (!sketch.contains(key)) sketch[key] = Json::array();
         if (!sketch.at(key).is_array()) throw cymcp::Error("SketchRecipe", "Sketch lists must be arrays");

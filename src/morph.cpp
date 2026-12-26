@@ -57,8 +57,11 @@ std::vector<MorphDelta> MorphShading::complete(std::span<const MorphDelta> moves
     const auto& indices = neutral_.indices;
     constexpr auto none = UINT32_MAX;
     std::vector<std::uint32_t> row(n, none), slot(n, none);
-    for (std::size_t r = 0; r < moves.size(); ++r) row.at(moves[r].vertex) = static_cast<std::uint32_t>(r);
     std::vector<unsigned char> touched(n);
+    for (std::size_t r = 0; r < moves.size(); ++r) {
+        row.at(moves[r].vertex) = static_cast<std::uint32_t>(r);
+        touched[points_[moves[r].vertex]] = 1;
+    }
     for (std::size_t i = 0; i < indices.size(); i += 3) {
         const auto* t = indices.data() + i;
         if ((row[t[0]] & row[t[1]] & row[t[2]]) == none) continue;
@@ -67,7 +70,7 @@ std::vector<MorphDelta> MorphShading::complete(std::span<const MorphDelta> moves
     struct Sums { glm::dvec3 before{}, after{}; };
     std::vector<Sums> sums;
     std::vector<std::uint32_t> around;
-    for (std::uint32_t i = 0; i < n; ++i) if (touched[points_[i]] || row[i] != none) {
+    for (std::uint32_t i = 0; i < n; ++i) if (touched[points_[i]]) {
         around.push_back(i);
         if (owner_[i] == i) slot[i] = static_cast<std::uint32_t>(sums.size()), sums.emplace_back();
         else slot[i] = slot[owner_[i]];

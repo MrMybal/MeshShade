@@ -160,11 +160,65 @@ def polygon_arrays(entry, use_polygons):
     return indices[source], start
 
 
+def drop_collapsed(entry, selected=()):
+    """Remove triangles that name a vertex twice: BMesh never finishes on them. Also moves the selected triangle numbers."""
+    corners = np.asarray(entry["indices"], dtype=np.int32).reshape(-1, 3)
+    good = (corners[:, 0] != corners[:, 1]) & (corners[:, 1] != corners[:, 2]) & (corners[:, 2] != corners[:, 0])
+    sizes = entry.get("face_sizes")
+    quads = np.asarray(sizes) == 4 if sizes is not None else np.zeros(len(corners), dtype=bool)
+    owner = np.repeat(np.arange(len(quads)), np.where(quads, 2, 1))
+    first = np.r_[0, np.cumsum(np.where(quads, 2, 1))[:-1]] if len(quads) else owner
+    # A quad is stored as abc acd. It stays one when its four corners differ.
+    whole = quads.copy()
+    whole[quads] = good[first[quads]] & good[first[quads] + 1] & (corners[first[quads], 1] != corners[first[quads] + 1, 2])
+    if good.all() and (whole == quads).all():
+        return entry, selected
+    whole = whole[owner]
+    kept = good | whole
+    starts = np.where(whole, np.arange(len(corners)) == first[owner], good)
+    entry = dict(entry, indices=corners[kept].ravel())
+    if sizes is not None:
+        entry["face_sizes"] = np.where(whole, 4, 3)[starts]
+    if "face_materials" in entry:
+        entry["face_materials"] = np.asarray(entry["face_materials"])[owner[starts]]
+    number = np.cumsum(kept) - 1
+    if any(not 0 <= i < len(corners) for i in selected):
+        raise ValueError("Face selection is out of range")
+    return entry, [int(number[i]) for i in selected if kept[i]]
+
+
+def orient_faces(bm):
+    """Give neighbouring faces the same winding. An open sheet has no inside: it keeps the side most of it already showed."""
+    bm.normal_update()
+    before = [face.normal.copy() for face in bm.faces]
+    bmesh.ops.recalc_face_normals(bm, faces=list(bm.faces))
+    turned = {face for face, normal in zip(bm.faces, before) if face.normal.dot(normal) < 0}
+    seen, back = set(), []
+    for start in turned:
+        if start in seen:
+            continue
+        seen.add(start)
+        island, is_open, balance = [start], False, 0.0
+        for face in island:
+            balance += face.calc_area() * (1 if face in turned else -1)
+            for edge in face.edges:
+                is_open |= len(edge.link_faces) == 1
+                for other in edge.link_faces:
+                    if other not in seen:
+                        seen.add(other)
+                        island.append(other)
+        if is_open and balance > 0:
+            back += island
+    if back:
+        bmesh.ops.reverse_faces(bm, faces=back)
+
+
 def mesh_object(entry, weld=False, use_polygons=False, glb_slots=None, textures=None, shading=False,
                 keep_winding=False):
     """Create an object. With shading, hard edges come from the normals so they survive an edit."""
     name = entry.get("name", "MeshShade Mesh")
     mesh = bpy.data.meshes.new(name)
+    entry = drop_collapsed(entry)[0]
     source, start = polygon_arrays(entry, use_polygons)
     corners = source
     positions = np.asarray(entry["positions"], dtype=np.float32)
@@ -229,7 +283,7 @@ def mesh_object(entry, weld=False, use_polygons=False, glb_slots=None, textures=
             bm.from_mesh(mesh)
             bmesh.ops.remove_doubles(bm, verts=list(bm.verts), dist=1e-6)
             if not keep_winding:
-                bmesh.ops.recalc_face_normals(bm, faces=list(bm.faces))
+                orient_faces(bm)
             bm.to_mesh(mesh)
         finally:
             bm.free()
@@ -754,6 +808,22 @@ def read_object(obj, materials, reader=extract, **options):
         return None
 
 
+def reveal(scene):
+    """Blender does not evaluate disabled objects: show all of them, and return those that were not visible."""
+    layer = bpy.context.view_layer
+    hidden = {obj for obj in scene.objects if not obj.visible_get(view_layer=layer)}
+    if hidden:
+        pending = list(layer.layer_collection.children)
+        for collection in pending:
+            collection.exclude = False
+            collection.collection.hide_viewport = False
+            pending += collection.children
+        for obj in hidden:
+            obj.hide_viewport = False
+        layer.update()
+    return hidden
+
+
 def read_scene(request):
     path = str(Path(request["path"]).absolute())
     kind = Path(path).suffix.lower()
@@ -773,6 +843,7 @@ def read_scene(request):
         if "FINISHED" not in readers[kind](filepath=path, **opts):
             raise ValueError("Blender could not import the file")
     scene = bpy.context.scene
+    hidden = reveal(scene) if kind == ".blend" else set()
     widgets = {bone.custom_shape for obj in scene.objects if obj.type == "ARMATURE" and obj.pose
                for bone in obj.pose.bones if bone.custom_shape}
     actors = [obj for obj in scene.objects if obj.type in GEOMETRY and obj not in widgets and
@@ -824,12 +895,14 @@ def read_scene(request):
     for obj, skeleton in driven:
         entry = read_object(obj, materials, lambda source, materials: import_armature(source, skeleton, units, materials))
         if entry:
+            entry["visible"] = obj not in hidden
             entries.append((entry, skeleton))
     for obj in actors:
         if obj not in skeletal_meshes:
             rest = (MIRROR if obj in mirrored else Matrix.Identity(4)) if obj in targets else None
             entry = read_object(obj, materials, transform=rest)
             if entry:
+                entry["visible"] = obj not in hidden
                 entries.append((entry, obj))
     placed = read_instances(OBJECT_LIMIT - len(entries), materials)
     if targets:
@@ -1104,7 +1177,9 @@ def edit_bmesh(obj, action, request):
             direction = sum((face.normal * face.calc_area() for face in faces), Vector())
             if direction.length < 1e-9:
                 raise ValueError("The selected faces have no shared extrusion direction")
-            result = bmesh.ops.extrude_face_region(mesh, geom=faces, use_keep_orig=False)
+            # With its edges and vertices, a region that borders other faces moves instead of leaving a wall inside.
+            geometry = [*faces, *{e for f in faces for e in f.edges}, *{v for f in faces for v in f.verts}]
+            result = bmesh.ops.extrude_face_region(mesh, geom=geometry, use_keep_orig=False)
             vertices = [item for item in result["geom"] if isinstance(item, bmesh.types.BMVert)]
             bmesh.ops.translate(mesh, verts=vertices, vec=direction.normalized() * (value or .15))
         elif action == "inset":
@@ -1210,6 +1285,8 @@ def edit_mesh(request):
     indexed = {"extrude", "inset", "delete_faces", "delete_edges", "delete_vertices", "subdivide_edges",
                "weld", "smooth", "recalculate_normals", "bridge_edges", "fill_holes", "loop_cut"}
     edge_bevel = action == "bevel" and "edges" in request
+    mesh, faces = drop_collapsed(request["mesh"], request.get("faces", ()))
+    request = dict(request, mesh=mesh, **({"faces": faces} if "faces" in request else {}))
     use_polygons, request = editing_polygons(request)
     obj = mesh_object(request["mesh"], weld=not edge_bevel and action not in indexed | {"uv"},
                       use_polygons=use_polygons, shading=action != "remesh", keep_winding=action == "decimate")

@@ -184,6 +184,6 @@
                 if (ImGui::Button("Run / resume")) run("workflow.run",payload);
                 ImGui::EndDisabled();
             }
-        } catch (const std::exception& e) {graph_notice=e.what();}
+        } catch (const std::exception& e) {graph_notice=to_utf8(e.what());}
         if (!graph_notice.empty()) ImGui::TextWrapped("%s",graph_notice.c_str());
     }

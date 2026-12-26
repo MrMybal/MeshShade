@@ -89,7 +89,7 @@
                         change["operation"] = operation;
                         change["value"] = coordinates(value);
                         change["pivot"] = coordinates(local_pivot);
-                        change["vertices"] = gesture.vertices;
+                        change["vertices"] = std::vector<std::uint32_t>(vertices.begin(), vertices.end());
                         applied = invoke("mesh.transform_vertices", std::move(change), "Components transformed");
                     } else if (animating) {
                         applied = invoke("animation.key_set", {{"id", gesture.object}, {"frame", orbit.animation_frame},
@@ -183,9 +183,17 @@
             const auto radial = radial_point(rect, view, mouse, pivot, direction);
             if (gizmo_tool == GizmoTool::rotate ? bool(radial) : bool(anchor)) {
                 const auto pose = components ? ObjectPose{} : object_pose(*selected);
+                // The edit moves every copy of a split corner, and so must its preview.
+                std::vector<std::uint32_t> moved;
+                if (components) {
+                    const auto points = coincident_vertices(*selected->mesh);
+                    std::vector<unsigned char> chosen(points.size());
+                    for (const auto vertex : vertices) chosen[points[vertex]] = 1;
+                    for (std::uint32_t i = 0; i < points.size(); ++i) if (chosen[points[i]]) moved.push_back(i);
+                }
                 moving = MoveDrag{selected->id, scene.content_revision, nearest, gizmo_tool, pivot, direction,
                     radial.value_or(vec3(0)), pose, pose, rect, view, anchor.value_or(0), length,
-                    {vertices.begin(), vertices.end()}};
+                    std::move(moved)};
             }
         }
         for (int axis = 0; axis < 3; ++axis) {

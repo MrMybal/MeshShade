@@ -111,6 +111,7 @@
             if (next.objects.size()>=max_objects) throw Error("SceneLimit","No room for reconstructed surface");
             Object part;
             part.name=obj.name+"_Volume";
+            part.group=obj.group;
             part.source="mesh";
             part.mesh=std::move(surface);
             part.position=obj.position;

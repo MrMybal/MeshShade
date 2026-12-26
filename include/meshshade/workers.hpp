@@ -33,6 +33,8 @@ inline std::filesystem::path cyveyl_worker(const std::filesystem::path& resource
 }
 
 std::filesystem::path path_of(const cymcp::Json& value);
+// System and worker messages use the code page of Windows. JSON only holds UTF-8.
+std::string to_utf8(std::string text);
 cymcp::Json read_json(const std::filesystem::path& path, std::size_t limit);
 void write_bytes(const std::filesystem::path& path, std::string_view data, std::size_t limit);
 void write_json(const std::filesystem::path& path, const cymcp::Json& value, std::size_t limit);

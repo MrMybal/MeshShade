@@ -1,5 +1,39 @@
 # Changelog
 
+## [Non publié]
+
+### Projets
+
+- Plusieurs éditions valides donnaient un projet que MeshShade refusait ensuite d’ouvrir : quads coupés par une couture UV, dimensions sous un millimètre, noms accentués longs, emplacements de matériaux d’une cage de retopologie, UV1 sans UV0, niveaux de détail modifiés. Ces projets s’ouvrent, y compris ceux déjà enregistrés avec des quads coupés. Une position ou une échelle hors limites est refusée au moment de l’édition, avec un message clair.
+- Deux projets de même nom avec des extensions différentes ne s’effacent plus leur fichier binaire sous `Nom.assets`.
+- Un projet enregistré en JSON garde l’ombrage de ses coutures et de ses formes figées. Les images rendues correspondent à la vue.
+- Une primitive sculptée garde ses sommets après la réouverture. Descendre puis remonter d’un niveau de sculpture ne floute plus les poids, les zones et les repères.
+- Les images JPEG d’un projet suivent un « enregistrer sous » dans un autre dossier.
+
+### Modélisation
+
+- `mesh.blender_edit` : l’extrusion ne laisse plus les faces d’origine à l’intérieur du solide. Une nappe ouverte garde son orientation. Les triangles réduits à un point ne bloquent plus Blender.
+- Les décalcomanies projetées prennent l’ombrage de la surface au lieu d’apparaître à facettes. Les coutures des câbles, des graphes et du modificateur de soudure restent lisses.
+- `scene.check_contacts` trouve une pointe fine qui traverse une surface dense.
+- `mesh.reconstruct_volume` n’écrit plus hors de sa grille pour certaines boîtes.
+- Dans la vue, déplacer un sommet d’une couture entraîne ses copies pendant l’aperçu. Régler une cible de morphing ne crée qu’une étape d’annulation.
+
+### Import et export
+
+- L’import d’un `.blend` place correctement les objets désactivés ou exclus, avec leurs modificateurs, et les laisse masqués.
+- L’export OBJ ne remplace plus une image déjà présente dans le dossier.
+- Un message de Windows avec accents ne ferme plus le CLI et le serveur MCP.
+
+### Visage et photos
+
+- `mesh.face.check` ne répond plus « bon » quand rien n’a été mesuré.
+- `view.photo.solve` accepte les photos prises à plus de 50 m. Changer l’origine demande de recalculer les caméras.
+
+### Performances
+
+- Sur 65 000 quads, une subdivision Catmull-Clark à deux niveaux passe d’environ 3,3 s à 0,5 s. La soudure est environ trois fois plus rapide, le lissage deux fois.
+- L’export OBJ d’un million de sommets passe d’environ 3 s à 0,8 s.
+
 ## [0.17.0] - 2026-12-25
 
 ### MCP et SDK Python

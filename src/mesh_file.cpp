@@ -123,12 +123,12 @@ std::shared_ptr<const Mesh> read_mesh(BinaryReader& file) {
     mesh->face_sizes = file.rows<std::uint8_t>(faces);
     std::size_t cursor = 0;
     for (const auto size : mesh->face_sizes) {
-        const auto* t = mesh->indices.data() + cursor;
         cursor += size == 4 ? 6 : 3;
-        if ((size != 3 && size != 4) || cursor > corners || (size == 4 && (t[0] != t[3] || t[2] != t[4]))) file.fail();
+        if ((size != 3 && size != 4) || cursor > corners) file.fail();
     }
     if ((faces && cursor != corners) || (slots && slots != mesh->face_count())) file.fail();
     mesh->face_materials = file.rows<std::uint32_t>(slots);
+    split_cut_quads(*mesh); // Version 0.17.0 could save quads cut along a UV seam.
     return mesh;
 }
 

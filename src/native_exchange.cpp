@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <bit>
 #include <cctype>
+#include <charconv>
 #include <cstring>
 #include <fstream>
 #include <map>
@@ -310,10 +311,11 @@ void write_glb(const std::filesystem::path& path, const std::vector<Part>& parts
     report["triangles"] = triangles;
 }
 
-std::string number(float value) {
-    char text[32];
-    std::snprintf(text, sizeof text, "%.9g", static_cast<double>(value + 0.f));
-    return text;
+// The shortest text that reads back as the same value.
+template<class Number>
+void append_number(std::string& target, Number value) {
+    std::array<char, 32> text;
+    target.append(text.data(), std::to_chars(text.data(), text.data() + text.size(), value + Number(0)).ptr);
 }
 
 void write_obj(const std::filesystem::path& path, const std::vector<Part>& parts, Materials& materials, bool upright,
@@ -322,24 +324,42 @@ void write_obj(const std::filesystem::path& path, const std::vector<Part>& parts
     std::string library = "# MeshShade\n", output;
     const auto line = [](std::string& target, const char* tag, std::initializer_list<float> values) {
         target += tag;
-        for (const auto value : values) target += " " + number(value);
+        for (const auto value : values) {
+            target += ' ';
+            append_number(target, value);
+        }
         target += '\n';
     };
     std::map<std::string, std::string> written;
     std::map<std::string, std::string> copies;
     std::vector<std::pair<std::filesystem::path, std::string>> images;
     std::set<std::string> names;
+    auto companion = path;
+    companion.replace_extension(".mtl");
+    // The library lists the images it came with. An export may replace those, never another file.
+    const std::string mark = "# image ";
+    std::set<std::string> owned;
+    if (std::ifstream previous(companion, std::ios::binary); previous)
+        for (std::string text; std::getline(previous, text);) if (text.starts_with(mark)) owned.insert(text.substr(mark.size()));
+    std::size_t suffix = 0;
     const auto copy = [&](const std::filesystem::path& source) {
         const auto key = cymcp::path_utf8(source);
         auto& name = copies[key];
-        if (name.empty()) {
-            // The numeric prefix keeps equal file names from different folders apart.
-            auto extension = cymcp::path_utf8(source.extension());
-            name = stem + "_" + std::to_string(copies.size()) + extension;
+        if (!name.empty()) return name;
+        const auto extension = cymcp::path_utf8(source.extension());
+        auto data = read_file(source);
+        for (;;) {
+            name = stem + "_" + std::to_string(++suffix) + extension;
             std::ranges::replace(name, ' ', '_');
-            images.emplace_back(path.parent_path() / path_of(name), read_file(source));
+            const auto file = path.parent_path() / path_of(name);
+            std::error_code error;
+            const bool taken = std::filesystem::exists(file, error), ours = !taken || owned.contains(name);
+            if (!ours && (std::filesystem::file_size(file, error) != data.size() || read_file(file) != data)) continue;
+            if (!ours) return name;
+            library += mark + name + "\n";
+            images.emplace_back(file, std::move(data));
+            return name;
         }
-        return name;
     };
     const auto material = [&](const Object& object, std::size_t slot) {
         const auto surface = materials.read(object, slot);
@@ -386,8 +406,13 @@ void write_obj(const std::filesystem::path& path, const std::vector<Part>& parts
             for (const auto& face : faces) {
                 output += 'f';
                 for (int k = 0; k < face.size; ++k) {
-                    const auto id = std::to_string(base + face.vertices[k]);
-                    output += " " + id + "/" + id + "/" + id;
+                    const auto id = base + face.vertices[k];
+                    output += ' ';
+                    append_number(output, id);
+                    output += '/';
+                    append_number(output, id);
+                    output += '/';
+                    append_number(output, id);
                 }
                 output += '\n';
             }
@@ -396,12 +421,10 @@ void write_obj(const std::filesystem::path& path, const std::vector<Part>& parts
         triangles += mesh.indices.size() / 3;
     }
     for (const auto& [file, data] : images) write_bytes(file, data, export_limit);
-    auto companion = path;
-    companion.replace_extension(".mtl");
     write_bytes(companion, library, export_limit);
     write_bytes(path, output, export_limit);
     report["materials"] = written.size();
-    report["images"] = images.size();
+    report["images"] = copies.size();
     report["triangles"] = triangles;
 }
 

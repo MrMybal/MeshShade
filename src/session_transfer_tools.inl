@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-    add("mesh.transfer_attributes","Measure or transfer linear RGBA, sculpt masks, UV1 to UV3 and polygon materials onto a static mesh. Retains the target UV0.",
+    add("mesh.transfer_attributes","Measure or transfer linear RGBA, sculpt masks, UV1 to UV3 and polygon materials onto a static mesh. Retains the target UV0. The extra UVs need one, so a target without UV0 takes that of the source as well.",
         false,{{"source",id_schema},{"target",id_schema},{"fit_bounds",{{"type","boolean"}}},{"colors",{{"type","boolean"}}},{"mask",{{"type","boolean"}}},
                {"uv1",{{"type","boolean"}}},{"materials",{{"enum",{"none","atlas","copy"}}}},
                {"max_distance",numeric(0,4000000)},{"apply",{{"type","boolean"}}},
@@ -29,10 +29,15 @@
             const auto materials=p.value("materials","none");
             const bool colors=p.value("colors",true) && !from->colors.empty();
             const bool uv1=p.value("uv1",true) && !from->uv1.empty();
+            const auto has_uv=[](const Mesh& mesh) {
+                return mesh.uv_present || std::ranges::any_of(mesh.vertices,[](const Vertex& v) { return v.uv!=glm::vec2(0); });
+            };
+            const bool uv0=uv1 && !has_uv(to);
             const bool mask=p.value("mask",true);
             const bool apply=p.value("apply",false);
             auto mesh=apply?std::make_shared<Mesh>(*target.mesh):nullptr;
             if (mesh && colors) mesh->colors.resize(to.vertices.size());
+            if (mesh && uv0) mesh->uv_present=true;
             if (mesh && uv1) for (const auto layer:Mesh::extra_uvs()) ((*mesh).*layer).assign(((*from).*layer).empty()?0:to.vertices.size(),{});
             const float distance=p.value("max_distance",4000000.f);
             auto samples=Json::array();
@@ -45,6 +50,7 @@
                     reversed+=glm::dot(v.normal,from->vertices[i].normal)<0;
                     if (mesh && colors) mesh->colors[i]=from->colors[i];
                     if (mesh && uv1) for (const auto layer:Mesh::extra_uvs()) if (!((*from).*layer).empty()) ((*mesh).*layer)[i]=((*from).*layer)[i];
+                    if (mesh && uv0) mesh->vertices[i].uv=from->vertices[i].uv;
                     if (mesh && mask) mesh->vertices[i].mask=from->vertices[i].mask;
                     continue;
                 }
@@ -65,6 +71,7 @@
                 };
                 if (colors) mesh->colors[i]=glm::clamp(sample(from->colors),0.f,1.f);
                 if (uv1) for (const auto layer:Mesh::extra_uvs()) if (!((*from).*layer).empty()) ((*mesh).*layer)[i]=sample((*from).*layer);
+                if (uv0) mesh->vertices[i].uv=from->vertices[idx[0]].uv*w.x+from->vertices[idx[1]].uv*w.y+from->vertices[idx[2]].uv*w.z;
                 if (mask) mesh->vertices[i].mask=glm::clamp(from->vertices[idx[0]].mask*w.x+
                     from->vertices[idx[1]].mask*w.y+from->vertices[idx[2]].mask*w.z,0.f,1.f);
             }
@@ -118,7 +125,7 @@
             Json report{{"source",source.id},{"target",target.id},{"document_stamp",next.document_stamp},
                 {"vertices",to.vertices.size()},{"matched",matched},{"misses",missing},{"missed_vertices",samples},
                 {"correspondence",exact?"indexed":"nearest"},{"opposing_normals",reversed},{"max_distance_m",maximum},{"mean_distance_m",matched?sum/matched:0},
-                {"colors",colors},{"mask",mask},{"uv1",uv1},{"materials",materials},{"slot_faces",counts},
+                {"colors",colors},{"mask",mask},{"uv0",uv0},{"uv1",uv1},{"materials",materials},{"slot_faces",counts},
                 {"face_misses",face_misses},{"applied",false}};
             if (!apply) return report;
             if (missing || face_misses) throw Error("TransferMiss","Unmatched vertices or faces. Preview with a larger max_distance");

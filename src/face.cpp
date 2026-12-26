@@ -230,10 +230,20 @@ Face::Face(const Mesh& rest, const Options& options, const cymcp::Cancellation& 
     for (std::size_t i = 0; i < rest.indices.size(); i += 3) ++size[part[points[rest.indices[i]]]];
     cancellation.check();
 
-    // The skin holds the zones.
+    // The skin holds the zones. A zone painted through a dense eyeball has more vertices there, on a much smaller part.
     const auto skin_of = [&](std::span<const float> zone) {
-        std::vector<std::uint32_t> votes(n);
-        for (std::uint32_t v = 0; v < n; ++v) if (zone[v] > 0) ++votes[part[points[v]]];
+        std::vector<double> votes(n);
+        std::vector<dvec3> low(n, dvec3(1e30)), high(n, dvec3(-1e30));
+        for (std::uint32_t v = 0; v < n; ++v) {
+            const auto p = part[points[v]];
+            votes[p] += zone[v] > 0;
+            low[p] = glm::min(low[p], place(v));
+            high[p] = glm::max(high[p], place(v));
+        }
+        for (std::uint32_t p = 0; p < n; ++p) if (votes[p] > 0) {
+            const auto extent = high[p] - low[p];
+            votes[p] *= std::max(glm::dot(extent, extent), 1e-30);
+        }
         return static_cast<std::uint32_t>(std::ranges::max_element(votes) - votes.begin());
     };
     const auto skin = !options.lids.empty() ? skin_of(options.lids) : !options.lips.empty() ? skin_of(options.lips)

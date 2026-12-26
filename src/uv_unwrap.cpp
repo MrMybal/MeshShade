@@ -101,11 +101,13 @@ Json unwrap_mesh(Mesh& mesh, const UnwrapOptions& options, const cymcp::Cancella
         used += std::abs(double(u.x) * v.y - double(u.y) * v.x) / 2;
     }
     const auto before = mesh.vertices.size();
+    // Charts grow by triangle, so a seam may follow the diagonal of a quad.
+    const auto cut = split_cut_quads(result);
     mesh = std::move(result);
     return {{"charts", output.chartCount}, {"channel", options.second_channel ? "uv1" : "uv"},
             {"coverage", used}, {"resolution", page}, {"padding", options.padding},
             {"split_vertices", mesh.vertices.size() > before ? mesh.vertices.size() - before : 0},
-            {"unmapped_vertices", skipped}};
+            {"split_quads", cut}, {"unmapped_vertices", skipped}};
 }
 
 } // namespace meshshade

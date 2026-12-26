@@ -181,13 +181,16 @@ def canonical(c):
 
 def mcp(folder):
     with subprocess.Popen([cli, "mcp"], text=True, encoding="utf-8", stdin=subprocess.PIPE, stdout=subprocess.PIPE) as p:
-        def rpc(method, params, msg_id=1):
+        # MCP forbids using an id twice in a session.
+        ids = iter(range(1, 1000))
+
+        def rpc(method, params, answered=True):
             request = dict(jsonrpc="2.0", method=method, params=params)
-            if msg_id:
-                request["id"] = msg_id
+            if answered:
+                request["id"] = next(ids)
             p.stdin.write(json.dumps(request) + "\n")
             p.stdin.flush()
-            if msg_id:
+            if answered:
                 return json.loads(p.stdout.readline())["result"]
 
         def call(name, /, **args):
@@ -196,7 +199,7 @@ def mcp(folder):
             return result["structuredContent"]
 
         rpc("initialize", dict(protocolVersion="2025-11-25", capabilities={}, clientInfo=dict(name="offline", version="1")))
-        rpc("notifications/initialized", {}, None)
+        rpc("notifications/initialized", {}, False)
         page, names = {}, set()
         while True:
             result = rpc("tools/list", page)

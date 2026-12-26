@@ -152,11 +152,6 @@ Json describe_zone(const Mesh& mesh, const Zone& zone) {
             {"soft_edge", std::ranges::any_of(*zone.values, [](const auto& v) { return v.value < 1; })}};
 }
 
-// A project stores a primitive by its dimensions. An edited one must keep its own vertices.
-void keep_edited_mesh(Object& object) {
-    if (is_primitive(object.source)) object.source = "mesh";
-}
-
 const std::shared_ptr<const Mesh>& sculpt_source(const Object& object) {
     return object.morph_edit.empty() ? object.mesh : morphed_mesh(object);
 }

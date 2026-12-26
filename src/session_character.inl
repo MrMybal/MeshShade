@@ -271,7 +271,6 @@ void Session::register_character() {
                 masked += mask > 0;
             }
             apply_sculpt_edit(obj, std::move(mesh), false);
-            keep_edited_mesh(obj);
             return Json{{"name",p.at("name")},{"combine",combine},{"masked",masked}};
         });
     add("mesh.zone.list", "Named zones of id: point count, local bounds and whether the edge is soft.",

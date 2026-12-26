@@ -33,7 +33,7 @@
                     for (auto k:{"reference","input","underside"}) if (reconstruction_result.at("views").contains(k))
                         quality_views.emplace_back(k,load_textures({{"base_color",reconstruction_result["views"][k]}})->images[0]);
                 }
-            } catch (const std::exception& e) {reconstruction_text=e.what();}
+            } catch (const std::exception& e) {reconstruction_text=to_utf8(e.what());}
         }
         if (!reconstruction_open) return;
         ImGui::SetNextWindowSize({830,800},ImGuiCond_FirstUseEver);

@@ -155,6 +155,19 @@ key.data[0].co.z += 1
 key.value = .25
 bpy.ops.export_scene.fbx(filepath=str(folder / "shape.fbx"))
 bpy.ops.wm.save_as_mainfile(filepath=str(folder / "shape.blend"))
+
+clear()
+cube("Shown")
+for name, x in (("Disabled", 3), ("Excluded", 9)):
+    obj = cube(name, location=(x, 0, 0))
+    obj.modifiers.new("Subsurf", "SUBSURF").levels = 1
+backup = bpy.data.collections.new("Backup")
+bpy.context.scene.collection.children.link(backup)
+obj.users_collection[0].objects.unlink(obj)
+backup.objects.link(obj)
+bpy.data.objects["Disabled"].hide_viewport = True
+bpy.context.view_layer.layer_collection.children["Backup"].exclude = True
+bpy.ops.wm.save_as_mainfile(filepath=str(folder / "hidden.blend"))
 '''
 
 
@@ -421,6 +434,67 @@ def collection_instances(root, work):
     with Client(str(cli)) as c:
         assert c.invoke("scene.import_file", path=str(root / "red.blend"))["imported"] == 2
         assert any(near(obj["position"], (5, 0, 0), 1e-4) for obj in objects(c))
+
+
+def hidden_objects(root, work):
+    """Blender does not evaluate disabled objects. They keep their place and modifiers, and stay hidden."""
+    with Client(str(cli)) as c:
+        assert c.invoke("scene.import_file", path=str(root / "hidden.blend"))["imported"] == 3
+        found = {o["name"]: o for o in objects(c)}
+        assert [found[n]["position"][0] for n in ("Shown", "Disabled", "Excluded")] == [0, 3, 9]
+        assert [found[n].get("visible", True) for n in ("Shown", "Disabled", "Excluded")] == [True, False, False]
+        assert found["Shown"]["triangles"] == 12 and found["Disabled"]["triangles"] == found["Excluded"]["triangles"] == 48
+
+
+def collapsed_triangles(root, work):
+    """Blender never finished on a face that names a vertex twice."""
+    corners = [[x, y, z] for x in (0, 1) for y in (0, 1) for z in (0, 1)]
+    quads = [(0, 1, 3, 2), (4, 6, 7, 5), (0, 4, 5, 1), (2, 3, 7, 6), (0, 2, 6, 4), (1, 5, 7, 3)]
+    box = dict(name="Box", positions=corners, indices=[0, 1, 1] + [q[i] for q in quads for i in (0, 1, 2, 0, 2, 3)] + [0, 0, 0],
+               face_sizes=[3] + [4] * 6 + [3], face_materials=[1, 0, 1, 0, 0, 0, 0, 1], materials=[{"name": "A"}, {"name": "B"}])
+    with Client(str(cli)) as c:
+        for method, options, triangles in (("uv", {}, 12), ("extrude", dict(faces=[1, 2], value=.5), 20), ("delete_faces", dict(faces=[3, 4]), 10)):
+            i = c.invoke("mesh.create", **box)["id"]
+            c.invoke("mesh.blender_edit", id=i, method=method, **options)
+            mesh = c.invoke("mesh.read", id=i)
+            assert len(mesh["indices"]) == 3 * triangles, (method, len(mesh["indices"]) // 3)
+            # The selection and the slots follow the faces that remain.
+            assert (1 in mesh.get("face_materials", [])) == (method != "delete_faces"), method
+
+
+def extruded_region(root, work):
+    """The original faces used to stay inside the solid, and could turn some of the others."""
+    corners = [[x, y, z] for x in (0, 1) for y in (0, 1) for z in (0, 1)]
+    quads = [(0, 1, 3, 2), (4, 6, 7, 5), (0, 4, 5, 1), (2, 3, 7, 6), (0, 2, 6, 4), (1, 5, 7, 3)]
+    with Client(str(cli)) as c:
+        for faces, value, volume in (([0, 1], .5, 1.5), ([2, 3], .5, 1.5), ([2, 3], -.2, .8), ([0], .5, 1.25)):
+            i = c.invoke("mesh.create", name="Box", positions=corners, indices=[q[k] for q in quads for k in (0, 1, 2, 0, 2, 3)],
+                         face_sizes=[4] * 6)["id"]
+            c.invoke("mesh.blender_edit", id=i, method="extrude", faces=faces, value=value)
+            mesh = c.invoke("mesh.read", id=i)
+            points = [tuple(round(v, 5) for v in p) for p in mesh["positions"]]
+            solid = [[points[k] for k in mesh["indices"][t:t + 3]] for t in range(0, len(mesh["indices"]), 3)]
+            edges = [tuple(sorted((t[a], t[a - 1]))) for t in solid for a in range(3)]
+            assert all(edges.count(edge) == 2 for edge in edges), (faces, value)
+            total = sum(p[0] * (q[1] * r[2] - q[2] * r[1]) + p[1] * (q[2] * r[0] - q[0] * r[2]) + p[2] * (q[0] * r[1] - q[1] * r[0])
+                        for p, q, r in solid) / 6
+            assert abs(total - volume) < 1e-4, (faces, value, total)
+
+
+def sheet_orientation(root, work):
+    """An open sheet has no inside: an edit keeps the side its faces already show."""
+    with Client(str(cli)) as c:
+        for bend in (1, -1):
+            for up in (True, False):
+                points = [[x / 4, y / 4, bend * ((x / 4 - .5) ** 2 + (y / 4 - .5) ** 2)] for y in range(5) for x in range(5)]
+                indices = []
+                for a in (y * 5 + x for y in range(4) for x in range(4)):
+                    quad = (a, a + 1, a + 6, a + 5) if up else (a, a + 5, a + 6, a + 1)
+                    indices += [quad[i] for i in (0, 1, 2, 0, 2, 3)]
+                i = c.invoke("mesh.create", name="Sheet", positions=points, indices=indices, face_sizes=[4] * 16)["id"]
+                c.invoke("mesh.blender_edit", id=i, method="subdivision", value=1)
+                mean = sum(n[2] for n in c.invoke("mesh.read", id=i)["normals"])
+                assert (mean > 0) == up, (bend, up, mean)
 
 
 def flat_shading(root, work):
@@ -705,6 +779,7 @@ def shared_instances(root, work):
 
 CHECKS = [bone_widgets, exported_textures, exported_paint, shading_after_edits, authored_normals, accented_path,
           imported_textures, imported_values, animation_clips, animated_parents, shape_keys, collection_instances,
+          hidden_objects, collapsed_triangles, extruded_region, sheet_orientation,
           flat_shading, emissive_factor, tolerant_import, tolerant_ifc, client_timeouts, cancelled_export,
           obj_with_materials, missing_folder, warm_blender, shared_instances]
 

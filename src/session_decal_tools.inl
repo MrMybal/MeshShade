@@ -28,6 +28,8 @@
                     if (mode=="mesh" && (ptr->decal || ptr->material_count()!=1 || ptr->material.paint ||
                         ptr->material.coating || ptr->material.shaderixel || ptr->design))
                         throw Error("InvalidDecal","Use an unpainted UV object with one regular material");
+                    if (mode=="mesh" && (!ptr->morphs.empty() || !ptr->zones.empty() || ptr->instance_of || ptr->lod_of))
+                        throw Error("InvalidDecal","A decal is an independent mesh without morphs or zones. Duplicate and bake it first");
                 } else {
                     if (next.objects.size()>=max_objects) throw Error("SceneLimit","Object limit reached");
                     ptr=&next.objects.emplace_back();

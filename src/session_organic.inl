@@ -90,7 +90,6 @@
         if (p.value("apply",false) && !candidates.empty()) {
             std::lock_guard lock(mutex_);
             if (scene_.revision!=next.revision) throw Error("SceneChanged","Repeat preview");
-            auto cursor=next_id_.load();
             std::size_t k=0;
             for (auto& trial:variants) if (trial.at("valid")==true) {
                 if (replace) {
@@ -99,7 +98,7 @@
                     if (target.morph_edit.empty()) keep_edited_mesh(target);
                     trial["id"]=src.id;
                 } else {
-                    auto part=geometry_copy(src,cursor++);
+                    auto part=geometry_copy(src,next_id_++);
                     part.name=src.name+"_"+trial.value("mode","bridge")+"_"+std::to_string(k+1);
                     part.mesh=candidates[k++];
                     part.zones=src.zones;
@@ -113,7 +112,6 @@
             if (!replace) find_object(next,p).visible=false;
             c.cancellation.check();
             commit(std::move(next));
-            next_id_=cursor;
         }
         if (!multiple) return Json(variants.at(0));
         return Json{{"variants",std::move(variants)},{"valid",!candidates.empty()},{"accepted",candidates.size()}};

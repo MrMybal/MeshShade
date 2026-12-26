@@ -36,10 +36,10 @@ int run(const std::vector<std::string>& args, const std::filesystem::path& execu
                     std::cout << cymcp::dispatch_app(tools, cymcp::parse_json(line)).dump() << std::endl;
                 } catch (const cymcp::Error& error) {
                     std::cout << Json{{"ok", false}, {"error", {{"code", error.code},
-                                                               {"message", error.what()}}}}.dump() << std::endl;
+                                                               {"message", meshshade::to_utf8(error.what())}}}}.dump() << std::endl;
                 } catch (const std::exception& error) {
                     std::cout << Json{{"ok", false}, {"error", {{"code", "InvalidRequest"},
-                                                               {"message", error.what()}}}}.dump() << std::endl;
+                                                               {"message", meshshade::to_utf8(error.what())}}}}.dump() << std::endl;
                 }
             }
         } else if (args[0] == "mcp" && (args.size() == 1 || (args.size() == 3 && args[1] == "--tools"))) {

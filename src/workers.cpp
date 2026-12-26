@@ -25,6 +25,24 @@ std::filesystem::path path_of(const Json& value) {
     return std::filesystem::path(std::u8string(text.begin(), text.end()));
 }
 
+std::string to_utf8(std::string text) {
+    try {
+        (void)Json(text).dump();
+        return text;
+    } catch (const Json::exception&) {}
+#ifdef _WIN32
+    const auto size = MultiByteToWideChar(CP_ACP, 0, text.data(), static_cast<int>(text.size()), nullptr, 0);
+    std::wstring wide(static_cast<std::size_t>(std::max(size, 0)), L'\0');
+    MultiByteToWideChar(CP_ACP, 0, text.data(), static_cast<int>(text.size()), wide.data(), size);
+    const auto length = WideCharToMultiByte(CP_UTF8, 0, wide.data(), size, nullptr, 0, nullptr, nullptr);
+    std::string result(static_cast<std::size_t>(std::max(length, 0)), '\0');
+    WideCharToMultiByte(CP_UTF8, 0, wide.data(), size, result.data(), length, nullptr, nullptr);
+    if (!result.empty()) return result;
+#endif
+    for (auto& c : text) if (static_cast<unsigned char>(c) > 127) c = '?';
+    return text;
+}
+
 Json read_json(const std::filesystem::path& path, std::size_t limit) {
     std::error_code error;
     const auto bytes = std::filesystem::file_size(path, error);

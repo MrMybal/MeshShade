@@ -233,7 +233,7 @@ Mesh rbf_transfer_mesh(const Mesh& base, const Mesh& target, const Mesh& asset, 
     Mesh result = asset;
     for (auto& v : result.vertices) v.position = field.warp(v.position, result.custom_normals ? &v.normal : nullptr);
     if (options.push_outside_margin > 0) push_outside(target, result, options.push_outside_margin);
-    if (!result.custom_normals) calculate_normals(result);
+    if (!result.custom_normals) update_normals(result, asset);
     return result;
 }
 

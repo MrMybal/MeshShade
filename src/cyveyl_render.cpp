@@ -456,7 +456,7 @@ int main(int argc, char** argv) {
         try {
             response["result"] = render(engine, resources, cymcp::parse_json(line));
         } catch (const std::exception& e) {
-            response["error"] = e.what();
+            response["error"] = to_utf8(e.what());
         }
         std::cout << "MeshShadeResult " << response.dump() << std::endl;
         if (response.contains("error")) return 1;

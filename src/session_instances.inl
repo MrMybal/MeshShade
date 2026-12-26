@@ -57,6 +57,7 @@ Object geometry_copy(const Object& source, std::uint64_t id) {
     Object result;
     result.id=id;
     result.name=source.name;
+    result.group=source.group;
     result.source="mesh";
     result.mesh=modified_mesh(source);
     result.dimensions=source.dimensions;
@@ -74,6 +75,16 @@ const Object& instance_source(const Scene& scene, std::uint64_t id) {
     const auto it=std::ranges::find(scene.objects,id,&Object::id);
     if (it==scene.objects.end()) throw Error("InstanceSource","Missing source. Detach linked instances before removing it");
     return *it;
+}
+
+// A level is a static mesh of its own. Any other edit leaves it as an independent object.
+bool is_static_level(const Object& level, const Object& base) {
+    return !base.lod_of && !level.instance_of && !level.rig && !level.decal;
+}
+
+void detach_level(Object& level) {
+    level.lod_of=0;
+    level.lod_distance=0;
 }
 
 Json check_connections(const Scene& scene, double tolerance=1e-4) {

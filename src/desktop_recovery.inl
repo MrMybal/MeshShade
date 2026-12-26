@@ -166,7 +166,7 @@ private:
             written_ = copy_.get();
             on_disk_ = true;
             error.clear();
-        } catch (const std::exception& failure) { error = failure.what(); }
+        } catch (const std::exception& failure) { error = to_utf8(failure.what()); }
         // Large documents take longer to write, so copy them less often.
         const auto now = glfwGetTime();
         next_ = now + std::clamp((now - started_) * 20, interval_, std::max(interval_, 600.));

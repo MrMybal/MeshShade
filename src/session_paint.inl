@@ -47,20 +47,29 @@ WetPaint wet_settings(const Json& params) {
 
 std::vector<PaintDab> project_contacts(const Object& source, std::span<const glm::vec3> trail,
     glm::vec3 direction, float reach, float spacing, const cymcp::Cancellation& cancellation) {
+    // Paint belongs to the base triangles, so modifiers stay out of the way as in the editor.
+    auto painted = source;
+    if (painted.modifier_mesh) {
+        painted.modifier_mesh.reset();
+        painted.deformed_mesh.reset();
+        update_pose_mesh(painted);
+    }
+    const MeshSurface surface(effective_mesh(painted));
     std::vector<PaintDab> contacts;
     std::size_t queries{};
     const auto project = [&](glm::vec3 point) {
         if (++queries > 512) throw Error("PaintContact", "Use a shorter trail or a larger brush radius");
         if (queries % 16 == 1) cancellation.check();
-        std::uint32_t triangle{};
-        const auto origin = point - source.position;
-        const auto distance = intersect(*effective_mesh(source), origin, direction, &triangle);
-        if (!distance || *distance > reach) return;
-        const auto normal = surface_normal(*source.mesh, triangle);
+        const auto hit = surface.ray(point - source.position, direction);
+        if (!hit || hit->distance > reach) return;
+        const auto normal = surface_normal(*source.mesh, hit->triangle);
         const auto posed_normal = object_orientation(source.rotation) * (normal / source.scale);
         if (glm::dot(glm::normalize(posed_normal), -direction) < .12f) return;
-        const auto pressure = std::max(.08f, 1 - *distance / reach);
-        contacts.push_back({object_to_local(source, origin + direction * *distance), normal, pressure});
+        const auto pressure = std::max(.08f, 1 - hit->distance / reach);
+        glm::vec3 center{};
+        for (int i = 0; i < 3; ++i)
+            center += source.mesh->vertices[source.mesh->indices[std::size_t(hit->triangle) * 3 + i]].position * hit->weights[i];
+        contacts.push_back({center, normal, pressure});
     };
     project(trail.front());
     for (std::size_t i = 1; i < trail.size(); ++i) {

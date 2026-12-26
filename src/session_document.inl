@@ -56,7 +56,17 @@ public:
     }
 
 private:
-    // A copy of the project in the same folder may still use the previous file.
+    // The start of a document, where its array file is named.
+    static std::string head(const std::filesystem::path& path) {
+        std::string text(4096, '\0');
+        std::ifstream file(path, std::ios::binary);
+        file.read(text.data(), static_cast<std::streamsize>(text.size()));
+        text.resize(static_cast<std::size_t>(file.gcount()));
+        return text;
+    }
+
+    // Scene.json, Scene.meshshade and their copies share one .assets folder, so a file one of them names must stay.
+    // A project may have any extension.
     void discard_unused() const {
         std::error_code error;
         std::vector<std::filesystem::path> old;
@@ -64,13 +74,10 @@ private:
             if (entry.path() != path_ && is_array_file(entry.path())) old.push_back(entry.path());
         if (old.empty()) return;
         for (const auto& entry : std::filesystem::directory_iterator(document_.parent_path(), error)) {
-            if (entry.path() == document_ || entry.is_directory(error) ||
-                cymcp::path_utf8(entry.path().filename()).find(".meshshade") == std::string::npos) continue;
-            std::string head(4096, '\0');
-            std::ifstream file(entry.path(), std::ios::binary);
-            if (!file) return;
-            file.read(head.data(), static_cast<std::streamsize>(head.size()));
-            std::erase_if(old, [&](const auto& path) { return head.find(cymcp::path_utf8(path.filename())) != std::string::npos; });
+            if (entry.path() == document_ || !entry.is_regular_file(error)) continue;
+            const auto text = head(entry.path());
+            if (text.empty() && entry.file_size(error)) return;
+            std::erase_if(old, [&](const auto& path) { return text.find(cymcp::path_utf8(path.filename())) != std::string::npos; });
         }
         if (error) return;
         for (const auto& path : old) std::filesystem::remove(path, error);

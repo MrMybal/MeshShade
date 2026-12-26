@@ -12,7 +12,7 @@
         try {
             uv_lookup = index_paint_uv(*uv_mesh, {}, {uv_preview_side, slot});
         } catch (const std::exception& failure) {
-            uv_issue = failure.what();
+            uv_issue = to_utf8(failure.what());
         }
     }
 

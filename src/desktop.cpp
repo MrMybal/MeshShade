@@ -3,6 +3,7 @@
 #include "desktop_entry.hpp"
 #include "cyinstaller_update.hpp"
 #include "path_scene.hpp"
+#include "weld.hpp"
 #include "workspaces.hpp"
 #include "meshshade/automation.hpp"
 #include "meshshade/preview.hpp"
@@ -802,7 +803,7 @@ struct Editor {
             if (status) message = status;
             return true;
         } catch (const std::exception& exception) {
-            error = exception.what();
+            error = to_utf8(exception.what());
             return false;
         }
     }
@@ -831,10 +832,10 @@ struct Editor {
                 if (assistant_request == AssistantRequest::catalogue) modelhub_catalogue = std::move(result);
                 else proposal = std::move(result);
             } catch (const cymcp::Error& exception) {
-                assistant_error = exception.what();
+                assistant_error = to_utf8(exception.what());
                 assistant_error_code = exception.code;
             } catch (const std::exception& exception) {
-                assistant_error = exception.what();
+                assistant_error = to_utf8(exception.what());
             }
         }
         ImGui::SetNextWindowSize({540, 0}, ImGuiCond_Appearing);
@@ -937,7 +938,7 @@ struct Editor {
                 link_error = result.at("errors").empty() ? std::string{} : result.at("errors")[0].get<std::string>();
                 if (result.at("updated") != 0) message = "Shaderixel updated";
                 if (result.at("unreal").get<bool>()) message = "Unreal manifest updated";
-            } catch (const std::exception& e) { link_error = e.what(); }
+            } catch (const std::exception& e) { link_error = to_utf8(e.what()); }
         }
         const auto now = glfwGetTime();
         if (now < next_sync || file_job.valid() || inspector.editing || close_requested) return;
@@ -960,7 +961,7 @@ struct Editor {
             if (job_tool == "scene.open" || job_tool == "scene.save") finish_project_io();
         } catch (const std::exception& exception) {
             job_error.clear();
-            error = exception.what();
+            error = to_utf8(exception.what());
             const auto* failure = dynamic_cast<const cymcp::Error*>(&exception);
             if (failure && failure->code == "UnsavedChanges" && job_tool == "scene.open" && !deferred_project) {
                 // Another client edited the scene after the changes shown to the user were discarded.
@@ -1029,7 +1030,7 @@ struct Editor {
             if (cyui::primaryButton("Run extension")) {
                 try {
                     start_task(plugin_tool, cymcp::parse_json(plugin_arguments.data()), "Extension");
-                } catch (const std::exception& failure) { error = failure.what(); }
+                } catch (const std::exception& failure) { error = to_utf8(failure.what()); }
             }
             ImGui::EndDisabled();
             if (job_title == "Extension" && job_result.is_object()) {
@@ -1113,7 +1114,7 @@ struct Editor {
                     }
                     return;
                 } catch (const std::exception& failure) {
-                    error = failure.what();
+                    error = to_utf8(failure.what());
                     next_file = action;
                 }
             }
@@ -1166,7 +1167,7 @@ struct Editor {
                     file_path.fill(0);
                     std::copy(selected_path->begin(), selected_path->end(), file_path.begin());
                 }
-            } catch (const std::exception& failure) { error = failure.what(); }
+            } catch (const std::exception& failure) { error = to_utf8(failure.what()); }
         }
 #endif
         if (active_file == FileAction::render_png) {
@@ -1294,7 +1295,7 @@ struct Editor {
             } else if (active_file == FileAction::open || active_file == FileAction::save) {
                 try {
                     begin_project_io(active_file, path_of(params.at("path")));
-                } catch (const std::exception& failure) { error = failure.what(); }
+                } catch (const std::exception& failure) { error = to_utf8(failure.what()); }
             } else start_task(command.tool, std::move(params), command.title);
             ImGui::CloseCurrentPopup();
         }
@@ -1796,7 +1797,7 @@ int execute_render(const std::filesystem::path& resources, const std::filesystem
             response["result"] = {{"views", std::move(results)}};
         } else response["result"] = render(options);
     } catch (const std::exception& error) {
-        response["error"] = error.what();
+        response["error"] = to_utf8(error.what());
     }
     write_json(output, response, 1024 * 1024);
     return 0;
@@ -2004,7 +2005,7 @@ int meshshade::run_desktop(const std::vector<std::string>& args, const std::file
         auto& editor = *static_cast<Editor*>(glfwGetWindowUserPointer(handle));
         try {
             if (count > 0) editor.file_drop(paths[0]);
-        } catch (const std::exception& failure) { editor.error = failure.what(); }
+        } catch (const std::exception& failure) { editor.error = to_utf8(failure.what()); }
     });
     glfwSetWindowRefreshCallback(window.get(), [](GLFWwindow* handle) {
         static_cast<Editor*>(glfwGetWindowUserPointer(handle))->activity.exposed = true;
@@ -2291,7 +2292,7 @@ int meshshade::run_desktop(const std::vector<std::string>& args, const std::file
                 failed_view = attempted_view;
                 retry_at = glfwGetTime() + 2;
             }
-            editor.error = failure.what();
+            editor.error = to_utf8(failure.what());
             if (++failures >= 20 || (gpu && gpu->device_lost())) {
                 std::string kept;
                 try {

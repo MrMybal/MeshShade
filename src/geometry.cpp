@@ -399,7 +399,7 @@ Mesh make_cable(float length, float sag, float radius, unsigned segments, unsign
             append_face(mesh, {{first, cap ? a : b, cap ? b : a, 0}, 3});
         }
     }
-    calculate_normals(mesh);
+    update_normals(mesh, Mesh(mesh)); // The first and last sides meet at the UV seam.
     return mesh;
 }
 
@@ -476,6 +476,33 @@ void append_face(Mesh& mesh, const MeshFace& face) {
     if (face.material && mesh.face_materials.empty()) mesh.face_materials.resize(mesh.face_sizes.size());
     if (face.material || !mesh.face_materials.empty()) mesh.face_materials.push_back(face.material);
     mesh.face_sizes.push_back(face.size);
+}
+
+std::size_t split_cut_quads(Mesh& mesh) {
+    const auto cut = [&](std::size_t first) {
+        return mesh.indices[first] != mesh.indices[first + 3] || mesh.indices[first + 2] != mesh.indices[first + 4];
+    };
+    std::size_t count = 0, first = 0;
+    for (const auto size : mesh.face_sizes) {
+        count += size == 4 && cut(first);
+        first += size == 4 ? 6 : 3;
+    }
+    if (!count) return 0;
+    std::vector<std::uint8_t> sizes;
+    std::vector<std::uint32_t> materials;
+    sizes.reserve(mesh.face_sizes.size() + count);
+    if (!mesh.face_materials.empty()) materials.reserve(mesh.face_sizes.size() + count);
+    first = 0;
+    for (std::size_t face = 0; face < mesh.face_sizes.size(); ++face) {
+        const auto size = mesh.face_sizes[face];
+        const bool split = size == 4 && cut(first);
+        sizes.insert(sizes.end(), split ? 2 : 1, split ? std::uint8_t(3) : size);
+        if (!mesh.face_materials.empty()) materials.insert(materials.end(), split ? 2 : 1, mesh.face_materials[face]);
+        first += size == 4 ? 6 : 3;
+    }
+    mesh.face_sizes = std::move(sizes);
+    mesh.face_materials = std::move(materials);
+    return count;
 }
 
 std::vector<std::array<std::uint32_t, 2>> quad_edge_selection(const Mesh& mesh,
@@ -831,7 +858,7 @@ Mesh extract_sculpt_mask(const Mesh& mesh, float threshold, float thickness) {
             triangle(edge.b, edge.a + top, edge.b + top);
         }
     }
-    calculate_normals(out);
+    update_normals(out, Mesh(out));
     return out;
 }
 

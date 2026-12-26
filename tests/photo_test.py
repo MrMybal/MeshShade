@@ -145,6 +145,16 @@ def calibration(c, folder):
                 near(found[key], expected[key], limit)
             near(found["px_per_cm"], expected["px_per_cm"], .02 * expected["px_per_cm"])
             assert not any(e.get("misplaced") for e in view["errors"])
+    # Any distance the tool accepts gives a camera, up to a long lens and an orthographic picture.
+    points, triangles = head()
+    for distance in (4000, 6000, 1000000):
+        obj = c.invoke("mesh.create", name="far", positions=points, indices=triangles)["id"]
+        camera = dict(cameras["face"], distance_cm=float(distance))
+        c.photo_load(obj, png(folder / "far.png", *sizes["face"]), "face", pose="front", distance=distance, origin=[0, 0, 160], pivot=[0, 6, -3])
+        c.photo_mark(obj, "face", [dict(name=n, vertex=v, px=project(points[v], camera)) for n, v in pick(points).items()])
+        view, = c.photo_solve(obj)["views"]
+        assert view["rms_mm"] < .08 and view["camera"]["distance_cm"] > 3000, (distance, view)
+        c.invoke("object.remove", id=obj)
     # Without an origin the pivot goes to the middle of the landmarks. The pictures stay the same.
     points, triangles = head()
     obj = c.invoke("mesh.create", name="free", positions=points, indices=triangles)["id"]

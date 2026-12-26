@@ -90,7 +90,7 @@ Json production_graph(const std::filesystem::path& resources,const Json& p,const
         } catch (const std::exception& e) {
             state["ok"]=false;
             state["blocked"]=key;
-            state["reason"]=e.what();
+            state["reason"]=to_utf8(e.what());
             checkpoint();
             c.cancellation.check();
             break;
@@ -106,7 +106,7 @@ Json production_graph(const std::filesystem::path& resources,const Json& p,const
         } catch (const std::exception& e) {
             state["ok"]=state["complete"]=false;
             state["blocked"]="save_document";
-            state["reason"]=e.what();
+            state["reason"]=to_utf8(e.what());
             checkpoint();
             c.cancellation.check();
         }

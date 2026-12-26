@@ -12,6 +12,7 @@
 #include "meshshade/face.hpp"
 #include "meshshade/contacts.hpp"
 #include "parallel.hpp"
+#include "schema.hpp"
 #include "weld.hpp"
 #include "binary_file.hpp"
 #include "meshshade/mesh_file.hpp"
@@ -48,10 +49,11 @@ Json array(vec3 value) { return Json::array({value.x, value.y, value.z}); }
 
 float number(const Json& value, float low, float high) {
     if (!value.is_number()) throw Error("InvalidNumber", "Expected a number");
-    const double result = value.get<double>();
+    // Compare what is kept: .001 is below .001f until it is rounded.
+    const auto result = static_cast<float>(value.get<double>());
     if (!std::isfinite(result) || result < low || result > high)
         throw Error("InvalidNumber", "Value out of range");
-    return static_cast<float>(result);
+    return result;
 }
 
 vec3 vector(const Json& value, float low = -100000.0f, float high = 100000.0f) {
@@ -62,12 +64,10 @@ vec3 vector(const Json& value, float low = -100000.0f, float high = 100000.0f) {
 
 Json vec_schema(float low = -100000.0f, float high = 100000.0f) {
     return {{"type", "array"}, {"minItems", 3}, {"maxItems", 3},
-            {"items", {{"type", "number"}, {"minimum", low}, {"maximum", high}}}};
+            {"items", number_schema(low, high)}};
 }
 
-Json numeric(float low, float high) {
-    return {{"type", "number"}, {"minimum", low}, {"maximum", high}};
-}
+Json numeric(float low, float high) { return number_schema(low, high); }
 
 const Json id_schema{{"type", "integer"}, {"minimum", 1}, {"maximum", 9007199254740991ULL}};
 const Json path_schema{{"type", "string"}, {"minLength", 1}, {"maxLength", 4096}};
@@ -292,7 +292,30 @@ Mesh material_surface(const Mesh& mesh, std::size_t slot) {
     return result;
 }
 
-std::shared_ptr<const Mesh> read_mesh(const Json& data, BinaryReader* file = nullptr) {
+// Smooth UV seams and baked shapes keep normals that a plain recalculation would not give back.
+bool needs_normals(const Mesh& mesh) {
+    Mesh plain;
+    plain.vertices = mesh.vertices;
+    plain.indices = mesh.indices;
+    calculate_normals(plain);
+    bool differs = false;
+    for (std::size_t i = 0; i < mesh.vertices.size(); ++i) {
+        const auto normal = mesh.vertices[i].normal;
+        if (!(glm::dot(normal, normal) > 1e-6f)) return false;
+        differs |= glm::dot(normal, plain.vertices[i].normal) < .99999f;
+    }
+    return differs;
+}
+
+Json stored_mesh(const Mesh& mesh, BinaryWriter* file) {
+    if (file || mesh.custom_normals || !needs_normals(mesh)) return mesh_json(mesh, false, file);
+    auto result = mesh_json(mesh, true);
+    result["computed_normals"] = true;
+    return result;
+}
+
+// A saved project may hold quads that an older version cut along a UV seam. Open them as triangles.
+std::shared_ptr<const Mesh> read_mesh(const Json& data, BinaryReader* file = nullptr, bool saved = false) {
     if (is_packed(data)) return read_mesh(unpack(data, file));
     const auto& positions = data.at("positions");
     const auto& indices = data.at("indices");
@@ -355,7 +378,7 @@ std::shared_ptr<const Mesh> read_mesh(const Json& data, BinaryReader* file = nul
             const auto count = size.get<std::uint8_t>();
             const auto length = count == 4 ? 6u : 3u;
             if (cursor + length > mesh->indices.size() ||
-                (count == 4 && (mesh->indices[cursor] != mesh->indices[cursor + 3] ||
+                (count == 4 && !saved && (mesh->indices[cursor] != mesh->indices[cursor + 3] ||
                                 mesh->indices[cursor + 2] != mesh->indices[cursor + 4])))
                 throw Error("InvalidMesh", "Quad triangles must share the polygon diagonal");
             cursor += length;
@@ -364,6 +387,7 @@ std::shared_ptr<const Mesh> read_mesh(const Json& data, BinaryReader* file = nul
         if (cursor != mesh->indices.size()) throw Error("InvalidMesh", "Polygon list does not cover the mesh");
     }
     if (data.contains("face_materials")) read_face_materials(*mesh, data.at("face_materials"));
+    if (saved) split_cut_quads(*mesh);
     const auto normals = data.find("normals"), corners = data.find("corner_normals");
     const auto unit_normal = [](const Json& value) {
         const auto n = vector(value);
@@ -374,9 +398,11 @@ std::shared_ptr<const Mesh> read_mesh(const Json& data, BinaryReader* file = nul
         if (corners != data.end()) throw Error("InvalidMesh", "Choose vertex or polygon corner normals");
         if (!normals->is_array() || normals->size() != positions.size())
             throw Error("InvalidMesh", "Expected one normal per position");
-        for (std::size_t i = 0; i < positions.size(); ++i)
-            mesh->vertices[i].normal = unit_normal(normals->at(i));
-        mesh->custom_normals = true;
+        mesh->custom_normals = !data.value("computed_normals", false);
+        for (std::size_t i = 0; i < positions.size(); ++i) {
+            const auto normal = unit_normal(normals->at(i));
+            mesh->vertices[i].normal = mesh->custom_normals ? normal : vector(normals->at(i));
+        }
     } else calculate_normals(*mesh);
     const auto corner_colors = data.find("corner_colors");
     if (corners != data.end() || corner_colors != data.end()) {
@@ -602,6 +628,7 @@ Object imported_mesh(const Json& entry, std::string source) {
     Object object;
     object.name = entry.at("name").get<std::string>();
     object.source = std::move(source);
+    object.visible = entry.value("visible", true);
     if (entry.contains("position")) object.position = vector(entry.at("position"));
     if (entry.contains("dimensions")) object.dimensions = vector(entry.at("dimensions"), 0.001f, 10000);
     if (entry.contains("bim")) object.design = std::make_shared<Json>(entry.at("bim"));
@@ -661,6 +688,11 @@ Material read_shaderixel(const Json& preset) {
             number(base.at("metal"), 0, 1), std::make_shared<Json>(preset)};
 }
 
+// A project stores a primitive by its dimensions. An edited one must keep its own vertices.
+void keep_edited_mesh(Object& object) {
+    if (is_primitive(object.source)) object.source = "mesh";
+}
+
 void apply_sculpt_edit(Object& object, std::shared_ptr<const Mesh> edited, bool positions_changed = true) {
     if (!object.sculpt_levels.empty()) {
         auto previous = object.mesh;
@@ -679,6 +711,7 @@ void apply_sculpt_edit(Object& object, std::shared_ptr<const Mesh> edited, bool 
         }
     }
     object.mesh = std::move(edited);
+    keep_edited_mesh(object);
 }
 
 #include "session_morph_io.inl"
@@ -827,11 +860,11 @@ Json describe(const Object& object, bool include_mesh = false, BinaryWriter* fil
     }
     if (include_mesh && !object.sculpt_levels.empty()) {
         auto levels = Json::array();
-        for (const auto& mesh : object.sculpt_levels) levels.push_back(mesh_json(*mesh, false, file));
+        for (const auto& mesh : object.sculpt_levels) levels.push_back(stored_mesh(*mesh, file));
         out["sculpt_levels"] = std::move(levels);
         out["sculpt_level"] = object.sculpt_level;
     } else if (include_mesh && (object.source == "mesh" || object.source == "cad" || object.source == "bim")) {
-        if (!object.instance_of && (!object.decal || !object.decal->target)) out["mesh"] = mesh_json(*object.mesh, false, file);
+        if (!object.instance_of && (!object.decal || !object.decal->target)) out["mesh"] = stored_mesh(*object.mesh, file);
     }
     if (!include_mesh) {
         out["vertices"] = object.mesh->vertices.size();
@@ -965,6 +998,17 @@ void for_each_texture_path(Json& document, Visitor visit) {
     }
 }
 
+// load_scene() refuses these values. Refuse them during the edit, while the project can still be saved.
+void check_placement(const Object& object) {
+    try {
+        read_pose(describe_pose(object_pose(object)));
+        vector(array(object.array_step));
+    } catch (const Error&) {
+        throw Error("InvalidPose", "The edit would move, turn or scale " + object.name + " outside the supported range");
+    }
+    read_group(Json(object.group));
+}
+
 Scene load_scene(const Json& data, std::uint64_t& next_id, BinaryReader* file = nullptr) {
     const auto& version = data.at("version");
     if (!version.is_number_integer() || version < 1 || version > 12 || data.at("units") != "metre")
@@ -995,11 +1039,13 @@ Scene load_scene(const Json& data, std::uint64_t& next_id, BinaryReader* file = 
         Object object;
         const auto source = entry.at("source").get<std::string>();
         const auto name = entry.at("name").get<std::string>();
-        const auto dimensions = vector(entry.at("dimensions"), 0.001f, 10000.f);
+        // The size of a stored mesh is informative. A primitive is built from it.
+        const bool stored = source == "mesh" || source == "cad" || source == "bim" || source == "graph";
+        const auto dimensions = glm::clamp(vector(entry.at("dimensions"), stored ? -1e30f : .001f, stored ? 1e30f : 10000.f), .001f, 10000.f);
         const auto position = vector(entry.at("position"));
         if (entry.contains("design"))
             object.design = std::make_shared<Json>(entry.at("design"));
-        if (source == "mesh" || source == "cad" || source == "bim" || source == "graph") {
+        if (stored) {
             object.name = name;
             object.source = source;
             object.dimensions = dimensions;
@@ -1027,11 +1073,11 @@ Scene load_scene(const Json& data, std::uint64_t& next_id, BinaryReader* file = 
                 if (!levels.is_array() || levels.empty() || levels.size() > 8 ||
                     !index.is_number_integer() || index.get<std::uint64_t>() >= levels.size())
                     throw Error("InvalidProject", "Invalid sculpt levels");
-                for (const auto& level : levels) object.sculpt_levels.push_back(read_mesh(level, file));
+                for (const auto& level : levels) object.sculpt_levels.push_back(read_mesh(level, file, true));
                 object.sculpt_level = index.get<std::size_t>();
                 object.mesh = object.sculpt_levels[object.sculpt_level];
             } else {
-                object.mesh = read_mesh(entry.at("mesh"), file);
+                object.mesh = read_mesh(entry.at("mesh"), file, true);
             }
         } else {
             const auto detail = [&](const char* key) {
@@ -1110,6 +1156,8 @@ Scene load_scene(const Json& data, std::uint64_t& next_id, BinaryReader* file = 
             refresh_wear(object);
         }
         next_id = std::max(next_id, object.id + 1);
+        // A new object must not become the target of a support whose own target is gone.
+        if (object.support) next_id = std::max(next_id, object.support->target + 1);
         next.objects.push_back(std::move(object));
     }
     for (auto& obj:next.objects) if (obj.instance_of) {
@@ -1117,10 +1165,9 @@ Scene load_scene(const Json& data, std::uint64_t& next_id, BinaryReader* file = 
         update_pose_mesh(obj);
         refresh_wear(obj);
     }
-    for (const auto& obj:next.objects) if (obj.lod_of) {
+    for (auto& obj:next.objects) if (obj.lod_of) {
         const auto& base=instance_source(next,obj.lod_of);
-        if (base.lod_of || obj.instance_of || obj.rig || obj.decal)
-            throw Error("LOD","Invalid level reference");
+        if (!is_static_level(obj,base)) detach_level(obj);
     }
     if (!next.connections.empty()) check_connections(next);
     refresh_projectors(next);
@@ -1201,7 +1248,7 @@ bool same_document(const Scene& first, const Scene& second) {
     return first.connections==second.connections && first.physics == second.physics && first.retopology == second.retopology &&
         first.animation == second.animation && first.sky == second.sky && first.lights == second.lights &&
         std::ranges::equal(first.objects, second.objects, [](const Object& a, const Object& b) {
-            return a.group==b.group && a.support==b.support && a.segments==b.segments && a.rings==b.rings && a.lod_of==b.lod_of && a.lod_distance==b.lod_distance && a.instance_of==b.instance_of && a.sockets == b.sockets && a.id == b.id && a.name == b.name && a.source == b.source && a.design == b.design &&
+            return a.group==b.group && a.support==b.support && a.segments==b.segments && a.rings==b.rings && a.seamless==b.seamless && a.material.gltf==b.material.gltf && a.lod_of==b.lod_of && a.lod_distance==b.lod_distance && a.instance_of==b.instance_of && a.sockets == b.sockets && a.id == b.id && a.name == b.name && a.source == b.source && a.design == b.design &&
                 a.dimensions == b.dimensions && a.sculpt_levels == b.sculpt_levels &&
                 a.sculpt_level == b.sculpt_level && a.material.name == b.material.name && a.material.texture_files == b.material.texture_files &&
                 a.material.paint == b.material.paint && a.body == b.body && a.keys == b.keys && a.rig == b.rig &&
@@ -1410,12 +1457,11 @@ std::uint64_t Session::write_document(const Scene& scene, const ViewportState& v
             folder.parent_path().parent_path().filename()==".meshshade-ai" ||
             (cymcp::path_utf8(folder.filename()).starts_with("uv-") && folder.filename().native().size()==35);
         if (bundle || (assets && source.parent_path() == assets->path().parent_path()) ||
-            (source.parent_path().extension() == ".assets" && source.stem().native().size() == 64 &&
-             (source.extension() == ".png" || source.extension() == ".jpg"))) {
+            (folder.extension() == ".assets" && source.stem().native().size() == 64)) {
             auto directory = path;
             directory.replace_extension(".assets");
             std::filesystem::create_directories(directory);
-            const auto dest = bundle ? directory / (cymcp::sha256_file(source)+source.extension().string()) : directory / source.filename();
+            const auto dest = directory / (bundle ? path_of(cymcp::sha256_file(source)) += source.extension() : source.filename());
             if (source != dest && !std::filesystem::copy_file(source, dest, std::filesystem::copy_options::skip_existing)
                 && cymcp::sha256_file(dest) != dest.stem().string())
                 throw Error("TextureWrite", "A different image already exists at " + cymcp::path_utf8(dest));
@@ -1431,6 +1477,25 @@ std::uint64_t Session::write_document(const Scene& scene, const ViewportState& v
     return scene.document_stamp;
 }
 
+void ToolRegistry::add(cymcp::Operation operation) {
+    operation.handler = [handler = std::move(operation.handler)](const Json& params, const cymcp::CallContext& context) {
+        try {
+            return handler(params, context);
+        } catch (const Error& e) {
+            auto text = to_utf8(e.what());
+            if (text == e.what()) throw;
+            throw Error(e.code, std::move(text), e.provider_code);
+        } catch (const Json::exception&) {
+            throw;
+        } catch (const std::filesystem::filesystem_error& e) {
+            throw Error("FileError", to_utf8(e.what()));
+        } catch (const std::exception& e) {
+            throw Error("InvalidRequest", to_utf8(e.what()));
+        }
+    };
+    Registry::add(std::move(operation));
+}
+
 void Session::register_extension(cymcp::Operation operation) {
     tools_.add(std::move(operation));
 }
@@ -1440,7 +1505,41 @@ void Session::commit(Scene next) {
     finish(std::move(next));
 }
 
+LevelPaint level_paint(const Object& object) {
+    return {object.rig ? object.rig->skin : nullptr, object.zones, object.photos};
+}
+
+// Going down a level and back up must not blur what was painted on the fine one.
+// The paint of a level comes back as long as nothing was repainted on the levels visited since.
+bool recall_level(const Object& old, Object& object) {
+    auto& kept = object.level_paint;
+    const auto now = level_paint(old);
+    if (const auto left = kept.find(old.sculpt_level); left != kept.end() && left->second != now) kept.clear();
+    kept.insert_or_assign(old.sculpt_level, now);
+    const auto found = kept.find(object.sculpt_level);
+    if (found == kept.end()) return false;
+    const auto& paint = found->second;
+    if (bool(paint.skin) != bool(now.skin) || (paint.skin && paint.skin->size() != object.mesh->vertices.size())) return false;
+    if (paint.skin) {
+        auto rig = std::make_shared<Rig>(*object.rig);
+        std::set<BoneId> bones;
+        for (const auto& bone : rig->bones) bones.insert(bone.id);
+        for (const auto& weights : *paint.skin) for (const auto& influence : weights)
+            if (influence.weight > 0 && !bones.contains(influence.bone)) return false;
+        rig->skin = paint.skin;
+        object.rig = std::move(rig);
+    }
+    object.zones = paint.zones;
+    object.photos = paint.photos;
+    return true;
+}
+
 void Session::prepare(const Scene& base, Scene& next) {
+    for (const auto& object : next.objects) {
+        const auto old = std::ranges::find(base.objects, object.id, &Object::id);
+        if (old == base.objects.end() || object_pose(*old) != object_pose(object) || old->array_step != object.array_step ||
+            old->group != object.group) check_placement(object);
+    }
     // Evaluate owners first, independently of object list order.
     for (auto& object : next.objects) {
         if (object.instance_of) continue;
@@ -1448,19 +1547,23 @@ void Session::prepare(const Scene& base, Scene& next) {
         if (!object.morphs.empty() && old != base.objects.end() && old->mesh != object.mesh &&
             !same_topology(*old->mesh, *object.mesh))
             throw Error("MorphTopology", "Remove morph targets before changing indexed topology");
-        if (object.rig && object.rig->skin && old != base.objects.end() && old->rig && old->mesh != object.mesh &&
+        const bool level_changed = old != base.objects.end() && object.sculpt_level != old->sculpt_level &&
+            object.sculpt_levels == old->sculpt_levels && level_paint(*old) == level_paint(object);
+        const bool recalled = level_changed && recall_level(*old, object);
+        if (!recalled && object.rig && object.rig->skin && old != base.objects.end() && old->rig && old->mesh != object.mesh &&
             old->rig->skin == object.rig->skin && (old->mesh->vertices.size() != object.mesh->vertices.size() ||
                                               old->mesh->indices != object.mesh->indices)) {
             auto rig = std::make_shared<Rig>(*object.rig);
             rig->skin = std::make_shared<std::vector<SkinWeights>>(transfer_skin(*old->mesh, *object.mesh, *rig->skin, {rig->max_influences}));
             object.rig = std::move(rig);
         }
-        if (!object.zones.empty() && old != base.objects.end() && old->mesh != object.mesh && old->zones == object.zones &&
+        if (!recalled && !object.zones.empty() && old != base.objects.end() && old->mesh != object.mesh && old->zones == object.zones &&
             (old->mesh->vertices.size() != object.mesh->vertices.size() || old->mesh->indices != object.mesh->indices))
             object.zones = transfer_zones(*old->mesh, *object.mesh, object.zones);
-        if (object.photos && old != base.objects.end() && old->mesh != object.mesh && old->photos == object.photos &&
+        if (!recalled && object.photos && old != base.objects.end() && old->mesh != object.mesh && old->photos == object.photos &&
             (old->mesh->vertices.size() != object.mesh->vertices.size() || old->mesh->indices != object.mesh->indices))
             object.photos = std::make_shared<const PhotoSet>(transfer_photos(*old->mesh, *object.mesh, *object.photos));
+        if (level_changed && !recalled) object.level_paint.insert_or_assign(object.sculpt_level, level_paint(object));
         if (old == base.objects.end() || old->mesh != object.mesh || old->modifiers != object.modifiers ||
             old->morphs != object.morphs || old->morph_edit != object.morph_edit ||
             (object.modifiers && old->rig != object.rig))
@@ -1497,11 +1600,8 @@ void Session::prepare(const Scene& base, Scene& next) {
     for (auto& obj:next.objects) if (obj.lod_of) {
         const auto before=std::ranges::find(base.objects,obj.lod_of,&Object::id);
         const auto after=std::ranges::find(next.objects,obj.lod_of,&Object::id);
-        if (after==next.objects.end() || (before!=base.objects.end() &&
-            modified_mesh(*before)!=modified_mesh(*after))) {
-            obj.lod_of=0;
-            obj.lod_distance=0;
-        }
+        if (after==next.objects.end() || !is_static_level(obj,*after) || (before!=base.objects.end() &&
+            modified_mesh(*before)!=modified_mesh(*after))) detach_level(obj);
     }
     refresh_projectors(next,&base);
     if (next.physics && next.physics == base.physics && !same_physics_inputs(base, next)) next.physics.reset();
@@ -1600,7 +1700,7 @@ Json Session::sync_links(bool debounce) {
                 compose_paint(mat);
                 updates.push_back({object.id, slot, std::move(mat), current});
             } catch (const std::exception& e) {
-                errors.push_back(object.name + " / " + std::to_string(slot) + " - " + e.what());
+                errors.push_back(object.name + " / " + std::to_string(slot) + " - " + to_utf8(e.what()));
             }
         }
     }
@@ -2273,6 +2373,8 @@ void Session::register_tools() {
                 source = std::move(mesh);
             };
             object.extra_materials.erase(object.extra_materials.begin() + slot - 1);
+            for (auto& linked : next.objects) if (linked.instance_of == object.id && slot < linked.material_count())
+                linked.extra_materials.erase(linked.extra_materials.begin() + slot - 1);
             if (object.sculpt_levels.empty()) remap(object.mesh);
             else {
                 for (auto& level : object.sculpt_levels) remap(level);
@@ -2607,11 +2709,12 @@ void Session::register_tools() {
             Scene next = scene_;
             if (next.objects.size() + objects.size() > max_objects)
                 throw Error("SceneLimit", "Object limit exceeded");
-            next.selected = next_id_.load();
+            const auto first = next.objects.size();
             for (auto& object : objects) {
                 object.id = next_id_++;
                 next.objects.push_back(std::move(object));
             }
+            next.selected = next.objects.at(first).id;
             commit(std::move(next));
             Json report{{"imported", objects.size()}, {"selected", scene_.selected}};
             if (!warnings.empty()) report["warnings"] = std::move(warnings);
@@ -2651,9 +2754,12 @@ void Session::register_tools() {
             auto document = read_json(path, max_scene_bytes);
             std::optional<ViewportState> view;
             if (document.contains("view")) {
-                const auto& input = document.at("view");
-                cymcp::validate(input, tools_.describe("view.set").at("inputSchema"));
-                view = apply_view(ViewportState{}, input);
+                // A camera out of range must not make the project unreadable.
+                try {
+                    const auto& input = document.at("view");
+                    cymcp::validate(input, tools_.describe("view.set").at("inputSchema"));
+                    view = apply_view(ViewportState{}, input);
+                } catch (const std::exception&) { view = ViewportState{}; }
             }
             for_each_texture_path(document, [&](Json& file) {
                 const auto asset = path_of(file);
@@ -2802,9 +2908,6 @@ void Session::register_engineering() {
             if (params.contains("id")) {
                 auto& previous = find_object(next, params);
                 if (previous.source != "bim") throw Error("InvalidOperation", "Select a BIM element");
-                object.id = previous.id;
-                if (!params.contains("name")) object.name = previous.name;
-                object.material = previous.material;
                 if (previous.design) {
                     for (const auto key : {"storey", "guid", "ifc_uuid", "axis"}) {
                         if (previous.design->contains(key)) metadata[key] = previous.design->at(key);
@@ -2819,8 +2922,17 @@ void Session::register_engineering() {
                 if (params.contains("storey")) metadata["storey"] = params.at("storey");
                 if (!metadata.contains("guid") && !metadata.contains("ifc_uuid"))
                     metadata["ifc_uuid"] = cymcp::random_token(16);
-                object.design = std::make_shared<Json>(metadata);
-                previous = object;
+                previous.design = std::make_shared<Json>(std::move(metadata));
+                previous.name = params.value("name", previous.name);
+                previous.position = object.position;
+                previous.dimensions = object.dimensions;
+                if (object.mesh->face_count() == previous.mesh->face_count() && !previous.mesh->face_materials.empty()) {
+                    auto mesh = std::make_shared<Mesh>(*object.mesh);
+                    mesh->face_materials = previous.mesh->face_materials;
+                    object.mesh = std::move(mesh);
+                }
+                previous.mesh = std::move(object.mesh);
+                object = previous;
             } else {
                 if (next.objects.size() >= max_objects) throw Error("SceneLimit", "Object limit reached");
                 object.id = next_id_++;
@@ -2952,11 +3064,12 @@ void Session::register_engineering() {
                     } else next.animation = {first, last, fps};
                 }
                 const auto rigs = std::ranges::count_if(imported, [](const Object& object) { return bool(object.rig); });
-                next.selected = next_id_.load();
+                const auto first = next.objects.size();
                 for (auto& object : imported) {
                     object.id = next_id_++;
                     next.objects.push_back(std::move(object));
                 }
+                next.selected = next.objects.at(first).id;
                 commit(std::move(next));
                 Json report{{"imported", imported.size()}, {"selected", scene_.selected}};
                 if (!ifc) report["blender"] = cymcp::path_utf8(blender);
@@ -3121,7 +3234,7 @@ void Session::register_modeling() {
                 }
                 index+=length;
             }
-            if (!edited->custom_normals) calculate_normals(*edited);
+            if (!edited->custom_normals) update_normals(*edited, *obj.mesh);
             context.cancellation.check();
             std::lock_guard lock(mutex_);
             if (scene.document_stamp!=scene_.document_stamp) throw Error("SceneChanged","Repeat the winding check");
@@ -3437,6 +3550,7 @@ void Session::register_modeling() {
          [](Scene& next, const Json& params) {
             auto& object = find_object(next, params);
             if (object.design) throw Error("InvalidOperation", "Bake the object before sculpting");
+            if (std::ranges::none_of(object.mesh->vertices, [](const auto& vertex) { return vertex.mask > 0; })) return describe(object);
             auto mesh = std::make_shared<Mesh>(*object.mesh);
             for (auto& vertex : mesh->vertices) vertex.mask = 0;
             apply_sculpt_edit(object, std::move(mesh), false);
@@ -3537,7 +3651,7 @@ void Session::register_modeling() {
                     const auto normal = (glm::conjugate(axes) * vertex.normal) * object.scale;
                     if (glm::dot(normal, normal) > 1e-16f) vertex.normal = glm::normalize(normal);
                 }
-                if (!local->custom_normals) calculate_normals(*local);
+                if (!local->custom_normals) update_normals(*local, *mesh);
                 mesh = std::move(local);
             }
             context.cancellation.check();

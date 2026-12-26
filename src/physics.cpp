@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "meshshade/physics.hpp"
 #include "meshshade/session.hpp"
+#include "schema.hpp"
 
 #include <glm/geometric.hpp>
 #include <algorithm>
@@ -51,9 +52,7 @@ Mesh particle_mesh(std::span<const vec3> positions, float size) {
 } // namespace
 
 Json physics_body_schema() {
-    const auto range = [](float low, float high) {
-        return Json{{"type", "number"}, {"minimum", low}, {"maximum", high}};
-    };
+    const auto range = number_schema;
     const auto limit = [](int low, int high) {
         return Json{{"type", "integer"}, {"minimum", low}, {"maximum", high}};
     };
@@ -187,6 +186,7 @@ Json describe_physics_cache(const PhysicsCache& cache, bool include_samples) {
 bool apply_physics_sample(Object& object, const PhysicsTrack& track, int frame) {
     if (frame <= 0 || static_cast<std::size_t>(frame) > track.samples.size()) return false;
     const auto& pose = track.samples[static_cast<std::size_t>(frame - 1)];
+    const auto neutral = object.mesh;
     if (track.kind == "particles") {
         object.mesh = std::make_shared<Mesh>(particle_mesh(pose.vertices, object.body->value("particle_radius", .04f)));
     } else if (track.kind == "fluid_domain") {
@@ -206,10 +206,14 @@ bool apply_physics_sample(Object& object, const PhysicsTrack& track, int frame) 
             }
         } else {
             for (std::size_t i = 0; i < mesh->vertices.size(); ++i) mesh->vertices[i].position = pose.vertices[i];
-            calculate_normals(*mesh);
+            update_normals(*mesh, *effective_mesh(object));
         }
         object.mesh = std::move(mesh);
     }
+    // The sample already holds the morphs that were active during the bake.
+    if (!object.morphs.empty() && !same_topology(*neutral, *object.mesh)) object.morphs.clear();
+    for (auto& morph : object.morphs) morph.weight = 0;
+    object.morph_mesh.reset();
     object.source = "mesh";
     object.rotation = {};
     object.scale = glm::vec3(1);

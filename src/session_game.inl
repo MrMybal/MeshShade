@@ -32,8 +32,11 @@
             const auto scale=p.contains("height_cm")?.01f*p.at("height_cm").get<float>()/(upper.z-lower.z):1.f;
             const auto dims=(upper-lower)*scale;
             if (glm::any(glm::greaterThan(dims,vec3(100000)))) throw Error("Game","Rescaled mesh exceeds the workspace");
-            for (auto& v:high->vertices) v.position=(v.position-pivot)*scale;
-            calculate_normals(*high);
+            for (auto& v:high->vertices) {
+                v.position=(v.position-pivot)*scale;
+                v.normal=glm::normalize(v.normal/src.scale);
+            }
+            if (!high->custom_normals) update_normals(*high,*src.mesh);
             const auto folder=std::filesystem::absolute(path_of(p.at("workspace")))/(name+"-"+cymcp::random_token(16));
             std::filesystem::create_directories(folder);
             Json info{{"asset",name},{"pivot_offset_m",array(pivot)},{"scale_factor",scale},{"dimensions_cm",array(dims*100.f)},

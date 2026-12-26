@@ -46,7 +46,7 @@ struct CyveylPreview {
                     }
                 } catch (const std::exception& e) {
                     if (active==key && !stop.cancelled()) {
-                        error=std::string("Cyveyl: ")+e.what();
+                        error="Cyveyl: "+to_utf8(e.what());
                         failed=key;
                     }
                 }

@@ -131,7 +131,7 @@
                     passed+=ok;
                 } catch (const std::exception& e) {
                     c.cancellation.check();
-                    row["error"]=e.what();
+                    row["error"]=to_utf8(e.what());
                 }
                 summary["items"].push_back(std::move(row));
                 summary["processed"]=++done;

@@ -139,7 +139,7 @@ Json organic_edit(const DeformationIndex& index,Mesh& out,const Json& p,std::sha
     r["valid"]=safety["valid"];
     r["max_distance_m"]=peak*safety.at("accepted_fraction").get<double>();
     r["review"]=std::move(safety);
-    if (r.at("valid")==true) {out.custom_normals=false;calculate_normals(out);}
+    if (r.at("valid")==true) {out.custom_normals=false;update_normals(out,*src);}
     return r;
 }
 
@@ -183,7 +183,7 @@ Json organic_bridge(Mesh& m,const Json& p,const cymcp::Cancellation& cancel) {
         if (!m.face_materials.empty()) m.face_materials.insert(m.face_materials.end(),2,0);
     }
     m.custom_normals=false;
-    calculate_normals(m);
+    update_normals(m,Mesh(m));
     const auto after=analyze_topology(m,{{"intersections",true},{"limit",2}},cancel).at("welded");
     bool valid=after.at("self_intersections")==0 && after.at("winding_conflicts")==0 &&
                after.at("non_manifold_edges")==0 && after.at("singular_vertices")==0 &&

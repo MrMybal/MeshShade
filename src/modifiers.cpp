@@ -2,6 +2,7 @@
 #include "meshshade/modifiers.hpp"
 #include "meshshade/surface.hpp"
 #include "graph_operators.hpp"
+#include "schema.hpp"
 #include "weld.hpp"
 
 #include <glm/common.hpp>
@@ -11,11 +12,10 @@
 #include <cmath>
 #include <limits>
 #include <list>
-#include <map>
 #include <mutex>
-#include <set>
 #include <tuple>
 #include <unordered_map>
+#include <utility>
 
 namespace meshshade {
 namespace {
@@ -27,7 +27,7 @@ using Index = std::uint32_t;
 
 const auto axis_schema = Json{{"enum", {"x", "y", "z"}}};
 const auto boolean = Json{{"type", "boolean"}};
-const auto number = [](float low, float high) { return Json{{"type", "number"}, {"minimum", low}, {"maximum", high}}; };
+const auto number = number_schema;
 const auto integer = [](int low, int high) { return Json{{"type", "integer"}, {"minimum", low}, {"maximum", high}}; };
 const auto xyz = Json{{"type", "array"}, {"items", number(-10000.f, 10000.f)}, {"minItems", 3}, {"maxItems", 3}};
 const auto kind = [](std::string_view code, std::string_view label, Json defaults, Json properties) {
@@ -71,7 +71,11 @@ struct Edge {
     unsigned count{};
 };
 
-using Edges = std::unordered_map<std::uint64_t, Edge>;
+// Edges in the order the faces meet them, and the edge that leaves each face corner.
+struct Edges {
+    std::vector<Edge> list;
+    std::vector<Index> at;
+};
 
 Vertex average(const Mesh& mesh, const MeshFace& face) {
     Vertex value{};
@@ -89,13 +93,26 @@ Vertex average(const Mesh& mesh, const MeshFace& face) {
 }
 
 Edges mesh_edges(const Mesh& mesh, const std::vector<MeshFace>& faces) {
+    std::vector<std::array<Index, 2>> ends;
+    ends.reserve(mesh.indices.size());
+    for (const auto& face : faces) for (unsigned i = 0; i < face.size; ++i)
+        ends.push_back({face.vertices[i], face.vertices[(i + 1) % face.size]});
+    const auto first = first_matches(ends.size(), [&](std::uint32_t i) {
+        const auto [a, b] = ends[i];
+        return std::array{std::min(a, b), std::max(a, b)};
+    });
     Edges result;
-    result.reserve(mesh.indices.size() / 2);
+    result.list.reserve(ends.size() / 2);
+    result.at.resize(ends.size());
+    std::size_t corner = 0;
     for (const auto& face : faces) {
         const auto center = average(mesh, face).position;
-        for (unsigned i = 0; i < face.size; ++i) {
-            const auto a = face.vertices[i], b = face.vertices[(i + 1) % face.size];
-            auto& edge = result.try_emplace(edge_key(a, b), Edge{a, b}).first->second;
+        for (unsigned i = 0; i < face.size; ++i, ++corner) {
+            if (first[corner] == corner) {
+                result.at[corner] = static_cast<Index>(result.list.size());
+                result.list.push_back({ends[corner][0], ends[corner][1]});
+            } else result.at[corner] = result.at[first[corner]];
+            auto& edge = result.list[result.at[corner]];
             edge.centers += center;
             ++edge.count;
         }
@@ -109,26 +126,13 @@ Mesh catmull_clark(const Mesh& mesh) {
     for (const auto& face : faces) corners += face.size;
     if (!fits_generation(mesh.vertices.size() + faces.size(), corners * 6)) throw Error("ModifierLimit", "Subdivision exceeds the triangle limit");
     const auto edges = mesh_edges(mesh, faces);
-    if (!fits_generation(mesh.vertices.size() + faces.size() + edges.size(), corners * 6))
+    if (!fits_generation(mesh.vertices.size() + faces.size() + edges.list.size(), corners * 6))
         throw Error("ModifierLimit", "Subdivision exceeds the vertex limit");
     // A UV seam splits indices without making a geometric boundary.
-    std::map<std::array<float, 3>, Index> coincident;
-    std::vector<Index> alias;
-    alias.reserve(mesh.vertices.size());
-    for (std::size_t i = 0; i < mesh.vertices.size(); ++i) {
-        const auto p = mesh.vertices[i].position;
-        alias.push_back(coincident.try_emplace({p.x, p.y, p.z}, static_cast<Index>(i)).first->second);
-    }
-    Edges surface_edges;
-    for (const auto& face : faces) {
-        const auto center = average(mesh, face).position;
-        for (unsigned i = 0; i < face.size; ++i) {
-            const auto a = alias[face.vertices[i]], b = alias[face.vertices[(i + 1) % face.size]];
-            auto& edge = surface_edges.try_emplace(edge_key(a, b), Edge{a, b}).first->second;
-            edge.centers += center;
-            ++edge.count;
-        }
-    }
+    const auto alias = coincident_vertices(mesh);
+    auto welded = faces;
+    for (auto& face : welded) for (unsigned i = 0; i < face.size; ++i) face.vertices[i] = alias[face.vertices[i]];
+    const auto surface = mesh_edges(mesh, welded);
     struct Sums { vec3 faces{}, rings{}, border{}; unsigned face_count{}, edge_count{}, border_count{}; };
     std::vector<Sums> sums(mesh.vertices.size());
     Mesh output;
@@ -136,11 +140,9 @@ Mesh catmull_clark(const Mesh& mesh) {
     output.colors = mesh.colors;
     for (const auto layer : Mesh::extra_uvs()) output.*layer = mesh.*layer;
     output.uv_present = mesh.uv_present;
-    output.vertices.reserve(mesh.vertices.size() + edges.size() + faces.size());
+    output.vertices.reserve(mesh.vertices.size() + edges.list.size() + faces.size());
     output.indices.reserve(corners * 6);
     output.face_sizes.reserve(corners);
-    std::unordered_map<std::uint64_t, Index> split;
-    split.reserve(edges.size());
     for (const auto& face : faces) {
         const auto center = average(mesh, face);
         output.vertices.push_back(center);
@@ -158,21 +160,20 @@ Mesh catmull_clark(const Mesh& mesh) {
             ++sum.face_count;
         }
     }
-    // Assign edge-point indices in face order, independent of hash table iteration order.
-    for (const auto& face : faces) for (unsigned i = 0; i < face.size; ++i) {
-        const auto a = face.vertices[i], b = face.vertices[(i + 1) % face.size];
-        const auto key = edge_key(a, b);
-        if (split.contains(key)) continue;
-        const auto& edge = surface_edges.at(edge_key(alias[a], alias[b]));
+    // One point per edge, in the order of the list.
+    const auto split = static_cast<Index>(output.vertices.size());
+    for (std::size_t corner = 0; corner < edges.at.size(); ++corner) {
+        if (split + edges.at[corner] != output.vertices.size()) continue;
+        const auto [a, b, centers, count] = edges.list[edges.at[corner]];
+        const auto& edge = surface.list[surface.at[corner]];
         const auto& va = mesh.vertices[a];
         const auto& vb = mesh.vertices[b];
         const auto midpoint = (va.position + vb.position) * .5f;
-        split.emplace(key, static_cast<Index>(output.vertices.size()));
         output.mix_channels(mesh, a, b, .5f);
         output.vertices.push_back({edge.count == 2 ? (midpoint * 2.f + edge.centers) * .25f : midpoint,
                                   {}, (va.uv + vb.uv) * .5f, (va.mask + vb.mask) * .5f});
     }
-    for (const auto& [key, edge] : surface_edges) {
+    for (const auto& edge : surface.list) {
         const auto pa = mesh.vertices[edge.a].position, pb = mesh.vertices[edge.b].position;
         const auto midpoint = (pa + pb) * .5f;
         for (int side = 0; side < 2; ++side) {
@@ -195,25 +196,21 @@ Mesh catmull_clark(const Mesh& mesh) {
                         (count - 3.f) * position) / count;
         }
     }
+    std::size_t first = 0;
     for (std::size_t k = 0; k < faces.size(); ++k) {
         const auto& face = faces[k];
-        for (unsigned i = 0; i < face.size; ++i) {
-            const auto a = face.vertices[i], b = face.vertices[(i + 1) % face.size],
-                prev = face.vertices[(i + face.size - 1) % face.size];
-            append_face(output, {{a, split.at(edge_key(a, b)), static_cast<Index>(mesh.vertices.size() + k),
-                                 split.at(edge_key(prev, a))}, 4, face.material});
-        }
+        for (unsigned i = 0; i < face.size; ++i)
+            append_face(output, {{face.vertices[i], split + edges.at[first + i], static_cast<Index>(mesh.vertices.size() + k),
+                                 split + edges.at[first + (i + face.size - 1) % face.size]}, 4, face.material});
+        first += face.size;
     }
     calculate_normals(output);
-    std::map<std::array<float, 3>, vec3> averaged;
-    for (const auto& vertex : output.vertices) {
-        const auto p = vertex.position;
-        averaged.try_emplace({p.x, p.y, p.z}, vec3(0)).first->second += vertex.normal;
-    }
-    for (auto& vertex : output.vertices) {
-        const auto p = vertex.position;
-        const auto normal = averaged.at({p.x, p.y, p.z});
-        if (glm::dot(normal, normal) > 1e-10f) vertex.normal = glm::normalize(normal);
+    const auto points = coincident_vertices(output);
+    std::vector<vec3> averaged(points.size(), vec3(0));
+    for (std::size_t i = 0; i < points.size(); ++i) averaged[points[i]] += output.vertices[i].normal;
+    for (std::size_t i = 0; i < points.size(); ++i) {
+        const auto normal = averaged[points[i]];
+        if (glm::dot(normal, normal) > 1e-10f) output.vertices[i].normal = glm::normalize(normal);
     }
     return output;
 }
@@ -221,14 +218,16 @@ Mesh catmull_clark(const Mesh& mesh) {
 using Cell = std::array<std::int64_t, 3>;
 struct CellHash {
     std::size_t operator()(const Cell& cell) const {
-        std::size_t value = 0;
-        for (auto coordinate : cell)
-            value ^= std::hash<std::int64_t>{}(coordinate) + 0x9e3779b9u + (value << 6) + (value >> 2);
-        return value;
+        std::uint64_t value = 0;
+        for (const auto coordinate : cell) {
+            value = (value ^ static_cast<std::uint64_t>(coordinate)) * 0x9e3779b97f4a7c15ull;
+            value ^= value >> 32;
+        }
+        return static_cast<std::size_t>(value);
     }
 };
 
-Cell cell_at(vec3 position, float size) {
+Cell cell_at(vec3 position, double size) {
     return {static_cast<std::int64_t>(std::floor(static_cast<double>(position.x) / size)),
             static_cast<std::int64_t>(std::floor(static_cast<double>(position.y) / size)),
             static_cast<std::int64_t>(std::floor(static_cast<double>(position.z) / size))};
@@ -238,17 +237,25 @@ Mesh weld(const Mesh& mesh, float distance, bool preserve_uv) {
     Mesh output;
     output.vertices.reserve(mesh.vertices.size());
     output.indices.reserve(mesh.indices.size());
-    std::unordered_map<Cell, std::vector<Index>, CellHash> cells;
+    // Kept vertices by cell: the last one of each cell, then the one before it. Cells are wide, so few need a search.
+    constexpr auto none = std::numeric_limits<Index>::max();
+    const double size = double(distance) * 4, reach = double(distance) * 1.001;
+    std::unordered_map<Cell, Index, CellHash> cells;
+    std::vector<Index> before;
     std::vector<Index> remap;
     remap.reserve(mesh.vertices.size());
     for (auto vertex : mesh.vertices) {
-        const auto center = cell_at(vertex.position, distance);
-        Index match = std::numeric_limits<Index>::max();
+        Cell low, high;
+        for (int k = 0; k < 3; ++k) {
+            low[k] = static_cast<std::int64_t>(std::floor((vertex.position[k] - reach) / size));
+            high[k] = static_cast<std::int64_t>(std::floor((vertex.position[k] + reach) / size));
+        }
+        Index match = none;
         float nearest = distance * distance;
-        for (int x = -1; x <= 1; ++x) for (int y = -1; y <= 1; ++y) for (int z = -1; z <= 1; ++z) {
-            const auto found = cells.find({center[0] + x, center[1] + y, center[2] + z});
+        for (auto x = low[0]; x <= high[0]; ++x) for (auto y = low[1]; y <= high[1]; ++y) for (auto z = low[2]; z <= high[2]; ++z) {
+            const auto found = cells.find({x, y, z});
             if (found == cells.end()) continue;
-            for (const auto index : found->second) {
+            for (auto index = found->second; index != none; index = before[index]) {
                 const auto& current = output.vertices[index];
                 const auto n = vertex.position - current.position;
                 const auto squared = glm::dot(n, n);
@@ -262,17 +269,19 @@ Mesh weld(const Mesh& mesh, float distance, bool preserve_uv) {
                 match = index;
             }
         }
-        if (match == std::numeric_limits<Index>::max()) {
+        if (match == none) {
             match = static_cast<Index>(output.vertices.size());
-            cells[center].push_back(match);
+            auto& last = cells.try_emplace(cell_at(vertex.position, size), none).first->second;
+            before.push_back(std::exchange(last, match));
             output.copy_channels(mesh, remap.size());
             output.vertices.push_back(vertex);
         } else output.vertices[match].mask = std::max(vertex.mask, output.vertices[match].mask);
         remap.push_back(match);
     }
     // Duplicate polygons collapse, but the two sides of a double-sided card are distinct.
-    std::set<std::array<Index, 4>> used;
-    for (auto face : mesh_faces(mesh)) {
+    std::vector<MeshFace> polygons;
+    std::vector<std::array<Index, 4>> keys;
+    for (const auto& face : mesh_faces(mesh)) {
         MeshFace dedup{{}, 0, face.material};
         for (unsigned i = 0; i < face.size; ++i) {
             const auto index = remap[face.vertices[i]];
@@ -282,11 +291,14 @@ Mesh weld(const Mesh& mesh, float distance, bool preserve_uv) {
         if (dedup.size < 3) continue;
         auto key = dedup.vertices;
         std::rotate(key.begin(), std::min_element(key.begin(), key.begin() + dedup.size), key.begin() + dedup.size);
-        if (dedup.size == 3) key[3] = std::numeric_limits<Index>::max();
-        if (used.insert(key).second) append_face(output, dedup);
+        if (dedup.size == 3) key[3] = none;
+        polygons.push_back(dedup);
+        keys.push_back(key);
     }
+    const auto same = first_matches(keys.size(), [&](std::uint32_t i) { return keys[i]; });
+    for (std::size_t i = 0; i < polygons.size(); ++i) if (same[i] == i) append_face(output, polygons[i]);
     if (mesh.custom_normals) output.custom_normals = true;
-    else calculate_normals(output);
+    else procedural::calculate_normals(output, procedural::smooth_groups(output));
     return output;
 }
 
@@ -508,10 +520,10 @@ void smooth(Mesh& mesh, const Json& params) {
     const auto groups = procedural::smooth_groups(mesh);
     auto faces = mesh_faces(mesh);
     for (auto& face : faces) for (unsigned i = 0; i < face.size; ++i) face.vertices[i] = points[face.vertices[i]];
-    const auto edges = mesh_edges(mesh, faces);
+    const auto edges = mesh_edges(mesh, faces).list;
     std::vector<std::vector<Index>> neighbors(mesh.vertices.size());
     std::vector<unsigned char> border(mesh.vertices.size());
-    for (const auto& [key, edge] : edges) {
+    for (const auto& edge : edges) {
         if (edge.a == edge.b) continue;
         neighbors[edge.a].push_back(edge.b);
         neighbors[edge.b].push_back(edge.a);

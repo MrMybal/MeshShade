@@ -231,9 +231,8 @@
                     }
                 }
                 if (apply) {
-                    if (!protect) {m->custom_normals=false;calculate_normals(*m);}
+                    if (!protect) {m->custom_normals=false;update_normals(*m,*obj.mesh);}
                     apply_sculpt_edit(obj,std::move(m),!protect);
-                    keep_edited_mesh(obj);
                     ctx.cancellation.check();
                     std::lock_guard lock(mutex_);
                     if (next.revision!=scene_.revision) throw Error("SceneChanged","Repeat the preview");

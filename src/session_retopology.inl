@@ -285,6 +285,7 @@ void Session::register_retopology() {
         Object result;
         result.id = next_id_++;
         result.name = std::move(name);
+        result.group = target.group;
         result.source = "mesh";
         result.mesh = std::move(mesh);
         result.material.color = {0.24f, .56f, .66f};

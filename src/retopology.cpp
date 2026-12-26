@@ -86,6 +86,7 @@ void append_retopology_faces(Retopology& draft, std::span<const MeshFace> faces)
     Topology topology;
     for (auto face : draft.faces) topology.insert(draft, face, false);
     for (auto face : faces) {
+        face.material = 0; // The finished cage has one material, whatever mesh it started from.
         topology.insert(draft, face, true);
         draft.faces.push_back(face);
     }

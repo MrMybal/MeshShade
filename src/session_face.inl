@@ -168,6 +168,7 @@ Json check_face(const Object& object, std::span<const Object* const> references,
         rows[index] = std::move(row);
     });
     for (const auto& row : rows) all &= !row.contains("review");
+    if (checks.empty() && rows.empty()) all = false; // Nothing was measured. The skipped list tells why.
     return {{"id",object.id},{"verdict",verdict(all)},{"passed",all},{"eyes",std::move(eyes)},{"checks",std::move(checks)},
             {"expressions",std::move(rows)},{"skipped",std::move(skipped)}};
 }

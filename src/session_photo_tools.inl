@@ -53,9 +53,12 @@ void Session::register_photo() {
         {"origin", centimetres}, {"pivot", centimetres},
         {"front", {{"enum",{"-y","+y"}},{"description","Direction the face looks at in local space, default -y. X stays the left of the subject, so choose +y for raw Unreal points."}}}};
     const auto place = [](PhotoSet& set, const Json& p) {
+        const auto before = std::tuple(set.origin, set.pivot, set.front_y);
         if (p.contains("origin")) set.origin = glm::dvec3(vector(p.at("origin"), -1e7f, 1e7f));
         if (p.contains("pivot")) set.pivot = glm::dvec3(vector(p.at("pivot"), -1e7f, 1e7f));
         if (p.contains("front")) set.front_y = p.at("front") == "+y";
+        // Every camera was found in the previous frame.
+        if (before != std::tuple(set.origin, set.pivot, set.front_y)) for (auto& view : set.views) view.solved = false;
     };
     auto fields = frame_fields;
     fields["path"] = path_schema;

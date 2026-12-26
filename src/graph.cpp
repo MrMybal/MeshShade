@@ -90,7 +90,7 @@ struct Evaluator {
                 model = glm::scale(model, scale);
                 for (auto& vertex : out->vertices)
                     vertex.position = glm::vec3(model * glm::vec4(vertex.position, 1));
-                calculate_normals(*out);
+                update_normals(*out, *input);
             } else if (kind == "subdivide") {
                 *out = subdivide(*input);
             } else if (kind == "array") {

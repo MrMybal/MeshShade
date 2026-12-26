@@ -22,16 +22,22 @@ Mesh decal_patch(const Object& projector, const Object& receiver) {
     const float minimum=std::max(0.f,std::cos(glm::radians(d.angle)));
     Mesh result;
     if (!receiver.visible) return result;
+    // The patch is shaded like the surface below it.
+    result.custom_normals=true;
+    struct Corner { vec3 at,normal; };
     // Intersection of a triangle and six half spaces has at most nine corners.
-    std::array<vec3,12> a{},b{};
+    std::array<Corner,12> a{},b{};
     for (unsigned copy=0;copy<receiver.array_count;++copy) {
         const auto origin=receiver.position+float(copy)*receiver.array_step-projector.position;
         for (std::size_t k=0;k<mesh.indices.size();k+=3) {
-            for (int j=0;j<3;++j) a[j]=inv*(origin+mesh.vertices[mesh.indices[k+j]].position);
-            const auto normal=glm::cross(a[1]-a[0],a[2]-a[0]);
+            for (int j=0;j<3;++j) {
+                const auto& vertex=mesh.vertices[mesh.indices[k+j]];
+                a[j]={inv*(origin+vertex.position),(inv*vertex.normal)*projector.scale};
+            }
+            const auto normal=glm::cross(a[1].at-a[0].at,a[2].at-a[0].at);
             if (normal.z<=minimum*glm::length(normal)) continue;
-            for (int j=0;j<3;++j) a[j]/=projector.scale;
-            const auto lo=glm::min(a[0],glm::min(a[1],a[2])), hi=glm::max(a[0],glm::max(a[1],a[2]));
+            for (int j=0;j<3;++j) a[j].at/=projector.scale;
+            const auto lo=glm::min(a[0].at,glm::min(a[1].at,a[2].at)), hi=glm::max(a[0].at,glm::max(a[1].at,a[2].at));
             if (glm::any(glm::greaterThan(lo,box)) || glm::any(glm::lessThan(hi,-box))) continue;
             unsigned n=3;
             for (int side=0;side<6 && n>=3;++side) {
@@ -40,9 +46,10 @@ Mesh decal_patch(const Object& projector, const Object& receiver) {
                 const auto dist=[&](vec3 v){return box[dim]+(side%2?-v[dim]:v[dim]);};
                 for (unsigned j=0;j<n;++j) {
                     const auto from=a[j],to=a[(j+1)%n];
-                    const float x=dist(from), y=dist(to);
+                    const float x=dist(from.at), y=dist(to.at);
                     if (x>=0) b.at(count++)=from;
-                    if ((x>0 && y<0)||(x<0 && y>0)) b.at(count++)=glm::mix(from,to,x/(x-y));
+                    if ((x>0 && y<0)||(x<0 && y>0))
+                        b.at(count++)={glm::mix(from.at,to.at,x/(x-y)),glm::mix(from.normal,to.normal,x/(x-y))};
                 }
                 std::swap(a,b);
                 n=count;
@@ -53,18 +60,19 @@ Mesh decal_patch(const Object& projector, const Object& receiver) {
                 throw Error("MeshLimit","Reduce projector size or simplify the receiving mesh");
             const auto before=result.indices.size();
             for (unsigned i=1;i+1<n;++i) {
-                if (glm::length(glm::cross(a[i]-a[0],a[i+1]-a[0]))<1.e-14f) continue;
+                if (glm::length(glm::cross(a[i].at-a[0].at,a[i+1].at-a[0].at))<1.e-14f) continue;
                 result.indices.insert(result.indices.end(),{start,start+i,start+i+1});
             }
             if (before==result.indices.size()) continue;
             for (unsigned i=0;i<n;++i) {
-                const auto uv=glm::vec2(a[i])/glm::vec2(projector.dimensions)+.5f;
-                a[i].z+=d.offset/projector.scale.z;
-                result.vertices.push_back({a[i],{},glm::clamp(uv,0.f,1.f)});
+                auto [at,shading]=a[i];
+                const auto uv=glm::vec2(at)/glm::vec2(projector.dimensions)+.5f;
+                at.z+=d.offset/projector.scale.z;
+                if (glm::dot(shading,shading)<1.e-12f) shading=normal*projector.scale;
+                result.vertices.push_back({at,glm::normalize(shading),glm::clamp(uv,0.f,1.f)});
             }
         }
     }
-    calculate_normals(result);
     return result;
 }
 
@@ -123,5 +131,6 @@ void decal_texture(Material& mat,Decal& decal,const Json& args,const Json& schem
     mat.color=vec3(1);
     mat.roughness=maps.contains("orm")?1.f:.55f;
     mat.metallic=maps.contains("orm")?1.f:0.f;
+    mat.parallax={}; // It needs a height map, which decals do not have.
     compose_paint(mat);
 }

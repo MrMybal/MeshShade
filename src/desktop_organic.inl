@@ -33,8 +33,15 @@
                 ImGui::PushID(morph.name.c_str());
                 if (ImGui::SmallButton("Edit")) run("mesh.morph.edit", {{"id",obj.id},{"name",morph.name}});
                 ImGui::SameLine();
-                auto value = morph.weight;
-                if (ImGui::SliderFloat(morph.name.c_str(), &value, 0, 1))
+                // One edit when the slider is released, so that a drag is one undo step.
+                const auto slider = ImGui::GetID(morph.name.c_str());
+                auto value = face_slider == slider ? face_weight : morph.weight;
+                ImGui::SliderFloat(morph.name.c_str(), &value, 0, 1);
+                if (ImGui::IsItemActive()) {
+                    face_slider = slider;
+                    face_weight = value;
+                } else if (face_slider == slider) face_slider = 0;
+                if (ImGui::IsItemDeactivatedAfterEdit())
                     invoke("mesh.morph.apply", {{"id",obj.id},{"name",morph.name},{"weight",value}}, "Blend updated");
                 ImGui::PopID();
             }

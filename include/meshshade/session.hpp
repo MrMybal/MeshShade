@@ -17,6 +17,7 @@
 #include <atomic>
 #include <cstdint>
 #include <filesystem>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -120,6 +121,14 @@ struct ModuleSocket {
     bool operator==(const ModuleSocket&) const = default;
 };
 
+// What an object paints on one sculpt level, kept while another level is active.
+struct LevelPaint {
+    std::shared_ptr<const std::vector<SkinWeights>> skin;
+    std::vector<Zone> zones;
+    std::shared_ptr<const PhotoSet> photos;
+    bool operator==(const LevelPaint&) const = default;
+};
+
 struct Object {
     std::uint64_t id{};
     std::uint64_t instance_of{}, lod_of{};
@@ -158,6 +167,7 @@ struct Object {
     std::shared_ptr<const cymcp::Json> design;
     std::vector<std::shared_ptr<const Mesh>> sculpt_levels;
     std::size_t sculpt_level{};
+    std::map<std::size_t, LevelPaint> level_paint;
     std::shared_ptr<const cymcp::Json> body;
     std::shared_ptr<const std::vector<TransformKey>> keys;
     std::shared_ptr<const Rig> rig;
@@ -250,6 +260,13 @@ struct DocumentFile {
     std::uint64_t generation{}, document{};
 };
 
+// Every tool failure reaches the caller as an Error with a readable UTF-8 message.
+class ToolRegistry : public cymcp::Registry {
+public:
+    using Registry::Registry;
+    void add(cymcp::Operation operation);
+};
+
 // One Session owns a document and the typed tools for every client of that document.
 class Session {
 public:
@@ -330,7 +347,7 @@ private:
     std::uint64_t next_document_stamp_ = 1;
     DocumentFile document_file_;
     bool protect_unsaved_{};
-    cymcp::Registry tools_;
+    ToolRegistry tools_;
 };
 
 } // namespace meshshade

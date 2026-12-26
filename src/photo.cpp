@@ -45,10 +45,13 @@ dvec3 vec3_from(const Json& value) {
     }
     return v;
 }
-dvec2 pixel_from(const Json& value) {
+// The tools count 128 characters, which take up to four bytes each.
+constexpr std::size_t max_name_bytes = 512;
+
+dvec2 pixel_from(const Json& value, double limit = 1e6) {
     if (!value.is_array() || value.size() != 2) throw Error("PhotoFile", "Expected a pixel");
     const dvec2 v(value[0].get<double>(), value[1].get<double>());
-    if (!std::isfinite(v.x + v.y) || std::max(std::abs(v.x), std::abs(v.y)) > 1e6) throw Error("PhotoFile", "Pixel out of range");
+    if (!std::isfinite(v.x + v.y) || std::max(std::abs(v.x), std::abs(v.y)) > limit) throw Error("PhotoFile", "Pixel out of range");
     return v;
 }
 double number_in(const Json& entry, const char* key, double fallback, double low, double high) {
@@ -264,6 +267,7 @@ std::vector<double> solve_photos(PhotoSet& set, std::span<const std::size_t> cho
         size.push_back(camera.scale);
     }
     // Seven unknowns a view: pitch, yaw, roll, scale, centre, inverse distance per metre. Then one weight a shape.
+    // The distance stays below 10 km, the longest one a project can hold.
     const auto n = 7 * chosen.size() + shapes;
     std::vector<double> x(n);
     for (std::size_t v = 0; v < cameras.size(); ++v) {
@@ -283,7 +287,7 @@ std::vector<double> solve_photos(PhotoSet& set, std::span<const std::size_t> cho
         std::vector<std::array<dmat3, 4>> turns;
         for (std::size_t v = 0; v < chosen.size(); ++v) {
             const auto* c = at.data() + 7 * v;
-            if (!(c[3] > 0) || !(c[6] > .02)) return std::numeric_limits<double>::infinity();
+            if (!(c[3] > 0) || !(c[6] >= 1e-4)) return std::numeric_limits<double>::infinity();
             turns.push_back({turn(c[0], c[1], c[2]), turn(c[0], c[1], c[2], 0), turn(c[0], c[1], c[2], 1), turn(c[0], c[1], c[2], 2)});
         }
         std::vector<std::size_t> used;
@@ -568,7 +572,7 @@ PhotoSet read_photos(const Json& data, std::size_t vertices) {
     if (!views.is_array() || views.size() > max_photo_views) throw Error("PhotoFile", "Expected at most 32 views");
     for (const auto& entry : views) {
         PhotoView view;
-        view.name = text_in(entry, "name", 128);
+        view.name = text_in(entry, "name", max_name_bytes);
         if (std::ranges::find(set.views, view.name, &PhotoView::name) != set.views.end()) throw Error("PhotoFile", "Duplicate view name");
         view.image = text_in(entry, "image", 32768);
         const auto size = pixel_from(entry.at("size_px"));
@@ -580,7 +584,7 @@ PhotoSet read_photos(const Json& data, std::size_t vertices) {
         if (entry.contains("px_per_cm")) {
             view.solved = true;
             view.camera = {number_in(entry, "pitch", 0, -10, 10), number_in(entry, "yaw", 0, -10, 10), number_in(entry, "roll", 0, -10, 10),
-                           number_in(entry, "px_per_cm", 0, 1e-6, 1e6), pixel_from(entry.at("centre_px")),
+                           number_in(entry, "px_per_cm", 0, 1e-6, 1e6), pixel_from(entry.at("centre_px"), 1e12),
                            number_in(entry, "distance_cm", 167, 1, 1e6)};
         }
         const auto check = [&](const Json& index) {
@@ -592,7 +596,7 @@ PhotoSet read_photos(const Json& data, std::size_t vertices) {
         if (!marks.is_object() || marks.size() > max_photo_marks) throw Error("PhotoFile", "Too many landmarks");
         for (const auto& [name, item] : marks.items()) {
             PhotoLandmark mark{name, pixel_from(item.at("px")), {}, number_in(item, "weight", 1, 0, 100)};
-            if (name.empty() || name.size() > 128) throw Error("PhotoFile", "Invalid landmark name");
+            if (name.empty() || name.size() > max_name_bytes) throw Error("PhotoFile", "Invalid landmark name");
             if (item.contains("vertices")) {
                 const auto weights = vec3_from(item.at("weights"));
                 if (item.at("vertices").size() != 3 || std::abs(weights.x + weights.y + weights.z - 1) > 1e-3)
@@ -606,7 +610,7 @@ PhotoSet read_photos(const Json& data, std::size_t vertices) {
         if (!contours.is_array() || contours.size() > max_photo_marks) throw Error("PhotoFile", "Too many contours");
         for (const auto& item : contours) {
             PhotoContour contour;
-            contour.name = text_in(item, "name", 128);
+            contour.name = text_in(item, "name", max_name_bytes);
             if (std::ranges::find(view.contours, contour.name, &PhotoContour::name) != view.contours.end())
                 throw Error("PhotoFile", "Duplicate contour name");
             const auto& line = item.at("px");
@@ -625,6 +629,8 @@ PhotoSet read_photos(const Json& data, std::size_t vertices) {
             contour.zone = item.value("zone", "");
             view.contours.push_back(std::move(contour));
         }
+        // A camera without an origin was found around zero. Solving another photo must not move it.
+        if (view.solved && !set.origin) set.origin = dvec3(0);
         set.views.push_back(std::move(view));
     }
     return set;

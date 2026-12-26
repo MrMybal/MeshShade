@@ -139,7 +139,8 @@
             ImGui::Text("Existing near the edit %d    New %d    After reduction %d    %s",initial["existing"].get<int>(),
                 initial["introduced"].get<int>(),report["evaluated"]["introduced"].get<int>(),r.value("applied",false)?"Applied":"Not applied");
             const auto& pairs=initial["new_pairs"];
-            if (!pairs.empty() && obj && r["id"]==obj->id) {
+            // The preview of an organic edit names its source, not a new object.
+            if (!pairs.empty() && obj && r.value("id",r.value("source",std::uint64_t{}))==obj->id) {
                 quality_conflict=std::clamp(quality_conflict,0,int(pairs.size())-1);
                 ImGui::SliderInt("Conflict",&quality_conflict,0,int(pairs.size())-1);
                 if (ImGui::Button("Focus Regions box on conflict")) for (int i=0;i<3;++i) {

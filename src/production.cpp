@@ -188,7 +188,8 @@ Mesh volume_surface(const Mesh& mesh, const Json& options, Json& report, const c
     }
     const auto resolution=options.value("resolution",96);
     const auto cell=std::max({size.x,size.y,size.z})/resolution;
-    const auto shape=glm::ivec3(glm::ceil(size/cell));
+    // Rounding must not give the longest side one cell more than the views below.
+    const auto shape=glm::min(glm::ivec3(glm::ceil(size/cell)),glm::ivec3(resolution));
     if (std::min({shape.x,shape.y,shape.z})<3) throw Error("Volume","Increase resolution for thin parts");
     const auto smooth=options.value("smooth",3);
     // Empty margin around the shape, wide enough for the filter to treat border and inner faces alike.

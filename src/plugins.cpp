@@ -89,7 +89,7 @@ void Session::register_plugins() {
                 installed.push_back({{"id", id}, {"description", description},
                                      {"version", version}, {"tools", std::move(names)}});
             } catch (const std::exception& failure) {
-                failures.push_back({{"manifest", cymcp::path_utf8(manifest)}, {"message", failure.what()}});
+                failures.push_back({{"manifest", cymcp::path_utf8(manifest)}, {"message", to_utf8(failure.what())}});
             }
         }
     }

@@ -187,7 +187,7 @@ void Workspaces::cad(const Object* object, bool busy, const UiCommand& start, bo
             if (recipe.value("kind", "") != "sketch_extrude") recipe = cad_example(6);
             sketch_editor.open(std::move(recipe));
             error.clear();
-        } catch (const std::exception& failure) { error = failure.what(); }
+        } catch (const std::exception& failure) { error = to_utf8(failure.what()); }
     }
     if (auto draft = sketch_editor.modal(busy, start)) {
         set_text(recipe_text, draft->dump(2));
@@ -216,10 +216,12 @@ void Workspaces::cad(const Object* object, bool busy, const UiCommand& start, bo
             if (replace) args["id"] = object->id;
             start("cad.set", std::move(args), "Solid evaluation");
             error.clear();
-        } catch (const std::exception& failure) { error = failure.what(); }
+        } catch (const std::exception& failure) { error = to_utf8(failure.what()); }
     };
-    if (cyui::primaryButton(design ? "Update solid" : "Create solid")) apply(static_cast<bool>(design));
-    if (design) {
+    // An imported solid has no recipe to edit. Updating it would replace it with the example above.
+    const bool editable = design && design->at("recipe").value("kind", "") != "brep";
+    if (cyui::primaryButton(editable ? "Update solid" : "Create solid")) apply(editable);
+    if (editable) {
         ImGui::SameLine();
         if (cyui::ghostButton("Create solid")) apply(false);
     }
@@ -773,12 +775,16 @@ void Workspaces::box_select(const Object& object, ImVec2 low, ImVec2 high, bool 
         vertices.reserve(edges.size() * 2);
         for (const auto& edge : edges) vertices.insert(vertices.end(), edge.begin(), edge.end());
     } else {
-        for (std::uint32_t i = 0; i < mesh.indices.size() / 3; ++i) {
-            const auto* corners = mesh.indices.data() + i * 3;
-            if (!inside((mesh.vertices[corners[0]].position + mesh.vertices[corners[1]].position +
-                         mesh.vertices[corners[2]].position) / 3.f)) continue;
-            faces.push_back(i);
-            vertices.insert(vertices.end(), corners, corners + 3);
+        // A quad is taken or left as a whole, like with a click.
+        std::uint32_t triangle = 0;
+        for (const auto& face : mesh_faces(mesh)) {
+            const auto first = triangle;
+            triangle += face.size - 2u;
+            glm::vec3 center{};
+            for (unsigned n = 0; n < face.size; ++n) center += mesh.vertices[face.vertices[n]].position;
+            if (!inside(center / float(face.size))) continue;
+            for (auto i = first; i < triangle; ++i) faces.push_back(i);
+            vertices.insert(vertices.end(), face.vertices.begin(), face.vertices.begin() + face.size);
         }
         std::ranges::sort(faces);
         faces.erase(std::unique(faces.begin(), faces.end()), faces.end());
