@@ -102,7 +102,7 @@ class SurfaceProfiles {
         for (const auto* channel : {"base_color", "normal"}) {
             if (!files.contains(channel) || !files.at(channel).is_string()) continue;
             for (const auto& profile : list)
-                if (profile.maps.contains(channel) && same(profile.maps.at(channel).template get<std::string>(), files.at(channel).get<std::string>()))
+                if (profile.maps.contains(channel) && same(profile.maps.at(channel).template get<std::string>(), files.at(channel).template get<std::string>()))
                     return &profile;
         }
         return nullptr;
