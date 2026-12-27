@@ -5,7 +5,7 @@ description: Automate mesh creation and connect tooling to a document.
 section: MeshShade manual
 parent: overview
 order: 6
-revision: 15
+revision: 16
 ---
 
 # CLI, SDK and MCP
@@ -13,6 +13,7 @@ revision: 15
 ## CLI and SDK {#cli}
 
 ```text
+meshshade-cli --version
 meshshade-cli describe
 meshshade-cli invoke scene.inspect
 meshshade-cli mcp
@@ -68,6 +69,8 @@ MeshShade.exe --mcp-port 8765 --mcp-tools modeling
 ```
 
 The profiles are `full` (default), `essential`, `modeling`, `materials`, `sculpt`, `animation`, `production` and `cad`. `MESHSHADE_MCP_TOOLS` makes the same choice for the editor. The `--mcp-profile` access profile is separate and still applies.
+
+The `materials` and `production` profiles both include `material.audit`. In Python, run `report = app.audit_materials()` on the open scene. Check `report["issue_counts"]` for totals and `report["slots"]` for per-material details. Review any suggested `fix` before applying it. The audit leaves the scene unchanged.
 
 For faces and reference photos, use `--tools sculpt` or `--tools animation`. Both expose `mesh.zone.*`, `view.photo.*`, `mesh.photo.*`, `mesh.face.*` and `mesh.preview_image`. Choose `animation` for `mesh.morph.extract_zone`, `mesh.morph.freeze`, `mesh.morph.save` and `mesh.morph.load`. The `production` profile includes `mesh.export_unreal_update` and `mesh.preview_image`.
 
@@ -376,11 +379,11 @@ with Client("meshshade-cli.exe") as c:
 
 - **Blender**. One instance stays ready after the first operation and closes after 60 idle seconds. `MESHSHADE_WARM_BLENDER=0` restores one process per operation. Imports read a single animation. `clip` selects it by name, and `warnings` lists the others along with unsupported content.
 - **GLB and glTF**. Embedded, base64 and local PNG or JPEG images under the source folder are deduplicated by content. Move the project together with its `.assets` directory. Projects with glTF metadata or new channels require project format 8. GLB export rebuilds tangents with Blender and converts DirectX normals to OpenGL. UV1 to UV3, transforms and sampler settings survive exchange. The viewport samples UV0 and supports a subset of PBR extensions. Read `exchange.warnings`.
-- **FBX**. Sockets become `SOCKET_` nodes with a SHA-256-linked `.meshshade.json` manifest. Map symmetric `peer` connections to `neutral`. For one module, pass a list of boxes as `ucx` to `scene.export_file`. Each box has `centre` and full `size` in metres with three optional orthonormal `axes`, in exported mesh coordinates after rotation and scale. The manifest and reimport report retain the supplied volumes.
+- **FBX**. If Blender wrote vertex colors as sRGB, pass `vertex_colors="srgb"` to `scene.import_file` to convert them to linear values. FBX does not specify the encoding, so check the source export settings before choosing. Sockets become `SOCKET_` nodes with a SHA-256-linked `.meshshade.json` manifest. Map symmetric `peer` connections to `neutral`. For one module, pass a list of boxes as `ucx` to `scene.export_file`. Each box has `centre` and full `size` in metres with three optional orthonormal `axes`, in exported mesh coordinates after rotation and scale. The manifest and reimport report retain the supplied volumes.
 - **Topology**. In the editor, open **Model → Modifiers → Topology and UVs** for a base mesh report and a winding preview. `mesh.analyze_topology` compares original indices to a virtual weld. Default `tolerance` is zero for exact positions, in local metres. `limit` caps details without changing counts. Indices start at zero. `checks` sorts every check into `passed`, `failed`, `not_run` or `no_data`. Self-intersections and UV overlaps only run on request. Each sample gives its scene position and material. Intersection and contact checks compare triangles with no shared vertex. UV overlap counts pairs of intersecting interiors on UV0. Density assumes a square image. Review intentional openings, contacts and stacked islands manually.
 - **Orientation and bevel**. `mesh.repair_orientation` previews a minimal set of polygon reversals per component. Use `apply=True` for an undoable edit. Custom normals and global orientation are retained. The `bevel` type for `modifier.add` takes local `radius`, `segments`, `angle`, `smooth` and `clamp`. Colors and UV1 to UV3 are interpolated from the nearest triangle on new surfaces. Check seams after editing.
 - **Stretch and borders**. `uv.stretch` reports, per material, the share of area whose texture is stretched beyond 4:1, adjustable with `threshold`. Object and texture scale both count. `material.clean_borders` finds saw-toothed material borders along diagonals, `apply=true` straightens them.
-- **Attributes**. Supply `uv1`, `uv2` and `uv3` alongside `uv` in `mesh.create`, in that order and not limited to the 0–1 tile. Names of imported channels are not kept. Use `colors` per vertex or `corner_colors` per polygon corner. `mesh.read` returns linear RGBA values in [0, 1] on split vertices. `Client.ice_mesh` encodes opaque `qanga.ice.v1` data from normalized curvature and measured thickness in cm. Material extras describe `COLOR_0`. Multiply squared alpha by `spanCm` to recover clamped thickness. Generic viewers may tint the material with the mask. Configure the target shader to read data.
+- **Attributes**. Supply `uv1`, `uv2` and `uv3` alongside `uv` in `mesh.create`, in that order and not limited to the 0–1 tile. MeshShade preserves the names of imported UV and color layers when you save the project or export to BLEND or FBX. Use `colors` per vertex or `corner_colors` per polygon corner. `mesh.read` returns linear RGBA values in [0, 1] on split vertices. `Client.ice_mesh` encodes opaque `qanga.ice.v1` data from normalized curvature and measured thickness in cm. Material extras describe `COLOR_0`. Multiply squared alpha by `spanCm` to recover clamped thickness. Generic viewers may tint the material with the mask. Configure the target shader to read data.
 - **Projection**. `material.bake_high_to_low` returns a `miss_mask` path. White pixels mark missed rays. With `transfer_material=True`, the same hits also transfer base color, ORM and available `source_mesh_maps` and `vertex_colors`. This requires untransformed repeating UV0 and flattened coatings. Source masks remain separate from the newly baked `mesh_maps`.
 
 ## Local MCP {#mcp}

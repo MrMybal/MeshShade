@@ -5,7 +5,7 @@ description: Automatiser la création de maillages et connecter des outils au do
 section: Manuel MeshShade
 parent: overview
 order: 6
-sourceRevision: 15
+sourceRevision: 16
 ---
 
 # CLI, SDK et MCP
@@ -13,6 +13,7 @@ sourceRevision: 15
 ## CLI et SDK {#cli}
 
 ```text
+meshshade-cli --version
 meshshade-cli describe
 meshshade-cli invoke scene.inspect
 meshshade-cli mcp
@@ -68,6 +69,8 @@ MeshShade.exe --mcp-port 8765 --mcp-tools modeling
 ```
 
 Les profils sont `full` (défaut), `essential`, `modeling`, `materials`, `sculpt`, `animation`, `production` et `cad`. `MESHSHADE_MCP_TOOLS` fait le même choix pour l’éditeur. Le profil d’accès `--mcp-profile` reste indépendant et continue de s’appliquer.
+
+Les profils `materials` et `production` proposent tous les deux `material.audit`. En Python, lancez `report = app.audit_materials()` sur la scène ouverte. Consultez les totaux dans `report["issue_counts"]` et le détail par matériau dans `report["slots"]`. Vérifiez les corrections proposées dans `fix` avant de les appliquer. Le contrôle laisse la scène intacte.
 
 Pour les visages et les photos de référence, utilisez `--tools sculpt` ou `--tools animation`. Les deux profils proposent `mesh.zone.*`, `view.photo.*`, `mesh.photo.*`, `mesh.face.*` et `mesh.preview_image`. Choisissez `animation` pour `mesh.morph.extract_zone`, `mesh.morph.freeze`, `mesh.morph.save` et `mesh.morph.load`. Le profil `production` inclut `mesh.export_unreal_update` et `mesh.preview_image`.
 
@@ -376,11 +379,11 @@ with Client("meshshade-cli.exe") as c:
 
 - **Blender**. Une instance reste prête après la première opération et se ferme après 60 secondes d’inactivité. `MESHSHADE_WARM_BLENDER=0` rétablit un processus par opération. L’import lit une seule animation. `clip` la choisit par son nom et `warnings` liste les autres, ainsi que les éléments non pris en charge.
 - **GLB et glTF**. Les images PNG et JPEG intégrées, encodées en base64 ou situées sous le dossier source sont mutualisées par empreinte. Déplacer le projet avec son dossier `.assets`. Les documents utilisant les nouveaux canaux ou les métadonnées glTF nécessitent le format de projet 8. L’export GLB recalcule les tangentes avec Blender et convertit les normales DirectX en OpenGL. Les coordonnées UV1 à UV3, les transformations et les échantillonneurs se conservent à l’échange. Le rendu local utilise UV0 et ne reproduit pas toutes les extensions PBR. Consulter `exchange.warnings`.
-- **FBX**. Les prises deviennent des nœuds `SOCKET_` accompagnés d’un manifeste `.meshshade.json` lié au fichier par SHA-256. Le rôle symétrique `peer` correspond à la polarité `neutral`. Pour un module, passer à `scene.export_file` une liste `ucx` de boîtes. Chaque boîte contient `centre` et `size` en mètres et éventuellement les trois axes unitaires orthogonaux dans `axes`. Ces données sont exprimées dans le repère du maillage exporté, rotation et échelle appliquées. Les volumes fournis restent dans le manifeste et dans le rapport de réimportation.
+- **FBX**. Si Blender a écrit les couleurs de sommet en sRGB, passez `vertex_colors="srgb"` à `scene.import_file` pour les convertir en valeurs linéaires. Le FBX ne précise pas cet encodage. Vérifiez le réglage choisi à l’export. Les prises deviennent des nœuds `SOCKET_` accompagnés d’un manifeste `.meshshade.json` lié au fichier par SHA-256. Le rôle symétrique `peer` correspond à la polarité `neutral`. Pour un module, passer à `scene.export_file` une liste `ucx` de boîtes. Chaque boîte contient `centre` et `size` en mètres et éventuellement les trois axes unitaires orthogonaux dans `axes`. Ces données sont exprimées dans le repère du maillage exporté, rotation et échelle appliquées. Les volumes fournis restent dans le manifeste et dans le rapport de réimportation.
 - **Topologie**. Dans l’éditeur, ouvrir **Model → Modifiers → Topology and UVs** pour contrôler le maillage de base et prévisualiser les corrections d’orientation. `mesh.analyze_topology` compare les indices bruts et une soudure virtuelle, exacte par défaut. `tolerance` est en mètres locaux. `limit` borne les listes, les totaux restent complets. Les indices commencent à zéro. `checks` range chaque contrôle dans `passed`, `failed`, `not_run` ou `no_data`. Les auto-intersections et les recouvrements UV ne sont calculés que sur demande. Chaque exemple donne sa position dans la scène et son matériau. Les contacts et auto-intersections comparent les triangles sans sommet commun. Les recouvrements UV mesurent les paires d’intérieurs qui se chevauchent sur UV0. La densité suppose une carte carrée. Décider manuellement quels contacts, trous ou superpositions sont voulus.
 - **Orientation et congés**. `mesh.repair_orientation` propose le nombre minimal d’inversions locales par composante. `apply=True` les applique avec annulation possible. La commande conserve les normales personnalisées et le sens global. `modifier.add` accepte le type `bevel` avec `radius`, `segments`, `angle`, `smooth` et `clamp` dans le repère local. Les couleurs et les UV1 à UV3 des nouvelles surfaces sont interpolées depuis le triangle le plus proche. Contrôler les coutures après modification.
 - **Étirement et frontières**. `uv.stretch` donne par matériau la part de surface dont la texture est étirée au-delà de 4:1, réglable avec `threshold`. L’échelle de l’objet et celle de la texture sont prises en compte. `material.clean_borders` repère les frontières de matériaux en dents de scie le long des diagonales, `apply=true` les redresse.
-- **Attributs**. `mesh.create` accepte `uv1`, `uv2` et `uv3` en plus de `uv`, dans cet ordre et sans limite à la tuile 0–1. Les noms des canaux importés ne sont pas conservés. Il accepte aussi `colors` par sommet ou `corner_colors` par coin de polygone. `mesh.read` renvoie les valeurs RGBA linéaires dans [0, 1] sur les sommets dédoublés. `Client.ice_mesh` encode le profil opaque `qanga.ice.v1` depuis la courbure normalisée et l’épaisseur mesurée en centimètres. Les métadonnées des matériaux GLB décrivent les canaux de `COLOR_0`. L’alpha au carré multiplié par `spanCm` redonne l’épaisseur bornée. Un consommateur générique peut multiplier la couleur par le masque. Configurer le matériau cible pour lire des données.
+- **Attributs**. `mesh.create` accepte `uv1`, `uv2` et `uv3` en plus de `uv`, dans cet ordre et sans limite à la tuile 0–1. MeshShade conserve les noms des couches UV et couleur importées à l’enregistrement du projet et à l’export BLEND ou FBX. `mesh.create` accepte aussi `colors` par sommet ou `corner_colors` par coin de polygone. `mesh.read` renvoie les valeurs RGBA linéaires dans [0, 1] sur les sommets dédoublés. `Client.ice_mesh` encode le profil opaque `qanga.ice.v1` depuis la courbure normalisée et l’épaisseur mesurée en centimètres. Les métadonnées des matériaux GLB décrivent les canaux de `COLOR_0`. L’alpha au carré multiplié par `spanCm` redonne l’épaisseur bornée. Un consommateur générique peut multiplier la couleur par le masque. Configurer le matériau cible pour lire des données.
 - **Projection**. `material.bake_high_to_low` renvoie `miss_mask`, blanc pour les rayons manqués. Avec `transfer_material=True`, le calcul réutilise les impacts pour la couleur, l’ORM et les éventuels `source_mesh_maps` et `vertex_colors`. La projection utilise UV0 avec répétition, sans transformation. Aplatir au préalable les revêtements complexes. Les masques de la source restent séparés de la nouvelle carte `mesh_maps`.
 
 ## MCP local {#mcp}

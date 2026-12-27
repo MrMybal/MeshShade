@@ -1,6 +1,6 @@
 # Changelog
 
-## [Non publié]
+## [0.18.0] - 2026-12-27
 
 ### Projets
 
@@ -52,6 +52,7 @@
 
 ### CLI, MCP et SDK
 
+- `material.audit` rejoint les profils MCP `materials` et `production`. Dans le SDK Python, appelez `c.audit_materials()` pour obtenir le rapport sans modifier la scène.
 - `describe` documente les 1351 paramètres, avec unité et valeur par défaut.
 - Une valeur refusée renvoie la valeur reçue, l’intervalle ou la liste acceptée. Un paramètre inconnu propose le nom le plus proche.
 - `meshshade-cli --version` donne la version. Les erreurs `NoMesh` et `SceneLimit` disent quoi corriger.

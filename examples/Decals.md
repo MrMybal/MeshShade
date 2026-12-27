@@ -1,6 +1,6 @@
-# Décalques MeshShade · Proposition d’échange pour Shaderixel
+# Décalques MeshShade et profils Shaderixel
 
-MeshShade 0.17.0 lit directement une image PNG RGBA ou un fichier JSON de matériau par décalque. Ce format est implémenté dans MeshShade. Sa prise en charge par Shaderixel reste à coordonner.
+MeshShade 0.18.0 lit un PNG RGBA, un préréglage `MeshShade.Decal.1` ou un profil Shaderixel `.sxdecal.json` ou `.sxmat.json`. Pour projeter un motif avec son relief, passez le chemin du profil à `decal.project` et gardez les images à côté du JSON.
 
 ## Un matériau par fichier
 
@@ -15,8 +15,10 @@ Exporter par exemple `Badge.decal.json` et les PNG côte à côte. Le seul champ
     "normal": "Badge_N.png",
     "directx_normal": true,
     "orm": "Badge_ORM.png",
-    "emissive": "Badge_E.png"
-  }
+    "emissive": "Badge_E.png",
+    "height": "Badge_H.png"
+  },
+  "parallax": { "depth": 0.02, "min_steps": 8, "max_steps": 32 }
 }
 ```
 
@@ -26,6 +28,8 @@ Exporter par exemple `Badge.decal.json` et les PNG côte à côte. Le seul champ
 | `normal` | Normale tangentielle linéaire. +Y par défaut, −Y avec `directx_normal: true` |
 | `orm` | R occlusion, G rugosité, B métal. Données linéaires |
 | `emissive` | RGB sRGB |
+| `height` | Hauteur linéaire dans le canal rouge, du noir au fond au blanc en surface |
+| `parallax` | Avec `maps.height`, profondeur en unités UV et nombre minimal et maximal de pas. Une profondeur nulle désactive le relief |
 | `opacity` | Nombre de 0 à 1. Par défaut 1 |
 
 Aucun code ne s’exécute à la lecture. Les chemins relatifs partent du dossier du JSON. Omettre les clés inutilisées. Dans un graphe Shaderixel, publier une sortie RGBA aplatie et les cartes PBR optionnelles. Les UV des bords peuvent se répéter dans le rendu MeshShade. Laisser une petite marge transparente pour les motifs isolés.
