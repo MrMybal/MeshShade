@@ -4,7 +4,7 @@
     brush.update(contact_fields);
     brush.update(Json{{"direction",vec_schema()},{"amount_cm",numeric(0,100000)},{"max_move_cm",numeric(.001f,100000)},
         {"falloff",numeric(0,10000)},{"plane_m",numeric(-100000,100000)},{"detail",numeric(0,1)},
-        {"wavelength",numeric(.0001f,10000)},{"iterations",integer(1,40)},{"reduce_on_collision",flag},
+        {"wavelength",numeric(.0001f,10000)},{"chips",numeric(0,2)},{"iterations",integer(1,40)},{"reduce_on_collision",flag},
         {"seed",integer(0,2147483600)},{"apply",flag},{"expected_document_stamp",{{"type","integer"},{"minimum",0}}},
         {"clearance",arguments({{"min",vec_schema()},{"max",vec_schema()}},{"min","max"})}});
     auto edit=brush;
@@ -16,8 +16,10 @@
     // Moving the vertices in place keeps the skin of a rigged mesh. A static copy would lose it.
     const auto static_target=[](const Object& o,bool replace=false){
         if (o.rig && o.morph_edit.empty() && !replace) throw Error("Organic","Set replace=true to edit a rigged mesh in place");
-        if ((o.keys && !o.rig && o.morph_edit.empty()) || o.decal || o.instance_of || o.lod_of || o.design || o.modifiers || o.array_count!=1 ||
-            !o.sculpt_levels.empty() || !o.mesh || o.mesh->indices.empty()) throw Error("Organic","Select an independent baked static mesh");
+        const char* reason=o.keys && !o.rig && o.morph_edit.empty()?"it is animated":o.decal?"it is a decal":o.instance_of?"it is a linked instance, detach it first"
+            :o.lod_of?"it is a level of detail":o.design?"it is a CAD or graph object, bake it first":o.modifiers || o.array_count!=1?"it has modifiers, bake them first"
+            :!o.sculpt_levels.empty()?"it has sculpt levels, bake them first":!o.mesh || o.mesh->indices.empty()?"it has no faces":nullptr;
+        if (reason) throw Error("Organic","Select an independent baked static mesh. \""+o.name+"\" cannot be used: "+reason);
     };
     const auto organics=[this,static_target,clearance,read_surface,contact_options](const Json& p,const cymcp::CallContext& c) {
         auto next=snapshot();

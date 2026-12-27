@@ -85,6 +85,16 @@ instance = link(bpy.data.objects.new("Placed", None))
 instance.instance_type, instance.instance_collection, instance.location = "COLLECTION", collection, (5, 0, 0)
 bpy.ops.wm.save_as_mainfile(filepath=str(folder / "red.blend"))
 
+# Named layers, and an FBX whose vertex colors are encoded, as Blender writes them by default.
+clear()
+obj = cube("Layers")
+obj.data.uv_layers[0].name = "Paint"
+layer = obj.data.color_attributes.new("Dirt", "BYTE_COLOR", "CORNER")
+for item in layer.data:
+    item.color = (.5, .25, .1, 1)
+bpy.ops.wm.save_as_mainfile(filepath=str(folder / "layers.blend"))
+bpy.ops.export_scene.fbx(filepath=str(folder / "encoded.fbx"), colors_type="SRGB")
+
 # A textured material: separate roughness and metallic images, normal map and tint.
 clear()
 obj = cube("Textured")
@@ -777,11 +787,40 @@ def shared_instances(root, work):
             assert all(len(c.invoke("mesh.read", id=o["id"])["indices"]) == size for o in found)
 
 
+def named_layers(root, work):
+    """Names, linear colors and welded vertices survive a file and a round trip."""
+    wanted = (.5, .25, .1)
+
+    def first(c):
+        item = objects(c)[-1]
+        return item.get("layer_names"), c.invoke("mesh.read", id=item["id"])
+    with Client(str(cli)) as c:
+        c.invoke("scene.import_blender", path=str(root / "layers.blend"))
+        names, mesh = first(c)
+        assert names == {"uv": "Paint", "colors": "Dirt"} and near(mesh["colors"][0][:3], wanted, .01), (names, mesh["colors"][0])
+        for suffix in ("fbx", "glb"):
+            c.invoke("scene.export_file", path=str(work / f"layers.{suffix}"))
+        count = len(mesh["positions"])
+    for suffix in ("fbx", "glb"):
+        with Client(str(cli)) as c:
+            c.invoke("scene.import_file", path=str(work / f"layers.{suffix}"))
+            names, mesh = first(c)
+            assert near(mesh["colors"][0][:3], wanted, .01), (suffix, mesh["colors"][0])
+            assert len(mesh["positions"]) == count, (suffix, len(mesh["positions"]), count)
+            assert suffix != "fbx" or names == {"uv": "Paint", "colors": "Dirt"}, names
+    # An FBX does not say how its colors are encoded: warn, and accept the answer.
+    for options, expected in ({}, False), ({"vertex_colors": "srgb"}, True):
+        with Client(str(cli)) as c:
+            result = c.invoke("scene.import_file", path=str(root / "encoded.fbx"), **options)
+            assert any("vertex_colors=srgb" in text for text in result.get("warnings", ())) != expected, result.get("warnings")
+            assert near(first(c)[1]["colors"][0][:3], wanted, .01) == expected
+
+
 CHECKS = [bone_widgets, exported_textures, exported_paint, shading_after_edits, authored_normals, accented_path,
           imported_textures, imported_values, animation_clips, animated_parents, shape_keys, collection_instances,
           hidden_objects, collapsed_triangles, extruded_region, sheet_orientation,
           flat_shading, emissive_factor, tolerant_import, tolerant_ifc, client_timeouts, cancelled_export,
-          obj_with_materials, missing_folder, warm_blender, shared_instances]
+          obj_with_materials, missing_folder, warm_blender, shared_instances, named_layers]
 
 
 def main():

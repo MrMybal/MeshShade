@@ -327,6 +327,32 @@ def preflight(path,install):
     return dict(report,refused=direct,blocked=blocked,notes=notes)
 
 
+def relief_maps(path,out):
+    """Write the height maps that MeshShade stores beside each material, with settings under both naming schemes."""
+    found=[]
+    with Path(path).open("rb") as f:
+        length=struct.unpack("<4sIII",f.read(16))[3]
+        f.seek(20)
+        doc=json.loads(f.read(length))
+        start=20+length+8
+        for i,mat in enumerate(doc.get("materials",[])):
+            extras=mat.get("extras")
+            own=extras.get("MeshShade") if isinstance(extras,dict) else None
+            relief=own.get("relief") if isinstance(own,dict) else None
+            if not isinstance(relief,dict):
+                continue
+            image=doc["images"][doc["textures"][relief["texture"]]["source"]]
+            view=doc["bufferViews"][image["bufferView"]]
+            f.seek(start+view.get("byteOffset",0))
+            name=re.sub(r"[^A-Za-z0-9_-]+","_",str(mat.get("name") or "material"))[:64]
+            file=out/f"{i:02d}_{name}_Height{'.png' if image.get('mimeType')=='image/png' else '.jpg'}"
+            file.write_bytes(f.read(view["byteLength"]))
+            depth,low,high=relief.get("depth",0),relief.get("min_steps",8),relief.get("max_steps",32)
+            found.append(dict(material=i,name=mat.get("name",""),file=str(file),depth=depth,min_steps=low,max_steps=high,
+                              pom=dict(enabled=depth>0,scale=depth,minSteps=low,maxSteps=high)))
+    return found
+
+
 def exchange(args,out):
     audit=validate_glb(args["input"],args.get("channels"),args.get("profile"))
     if not audit["valid"]:
@@ -336,7 +362,11 @@ def exchange(args,out):
                            not all(isinstance(s,str) and s.strip() for s in names.values())):
         raise ValueError("Provide mask meanings keyed by r, g, b or a")
     check=preflight(args["input"],shaderixel_install())
-    rc.write(out/"channels.json",dict(mask=names,profile=audit["profile"],bindings=audit["textures"],
+    relief=relief_maps(args["input"],out)
+    if any(row["pom"]["enabled"] for row in relief):
+        check["notes"].append("The batch recipe has no height channel. After the import, load each image of relief as the POM height "
+                              "of its material in Shaderixel and copy its pom settings")
+    rc.write(out/"channels.json",dict(mask=names,profile=audit["profile"],bindings=audit["textures"],relief=relief,
              normal="OpenGL" if "normalTexture" in audit["matched"] else None,preflight=check))
     if check["route"]=="none":
         raise ValueError("Shaderixel would refuse this GLB, no recipe written. "+
@@ -357,7 +387,7 @@ def exchange(args,out):
         job.update(preserveUvs=False,autoUv=True,timeout=1800,
                    reproject=dict(sourceMesh=str(glb),front=.002,back=.002,minDot=.25,padding=8,**maps))
     rc.write(out/"paint3d.json",[job])
-    return dict(output="paint3d.json",validation=audit,preflight=check)
+    return dict(output="paint3d.json",validation=audit,preflight=check,relief=relief)
 
 
 def crop_suggestions(text):
@@ -676,11 +706,11 @@ def execute(op,p):
         maps={k:Path(v) for k,v in p["material"]["maps"].items() if isinstance(v,str)}
         recipe["textures"]={k:rc.sha(v) for k,v in maps.items()}
     if op=="asset.unpack":
-        recipe["asset_version"]=3
+        recipe["asset_version"]=4
     if component=="qwen":
         recipe["review_version"]=5 if op=="ai.quality.describe" else 2
     if component=="exchange":
-        recipe["exchange_version"]=3
+        recipe["exchange_version"]=4
         recipe["shaderixel"]=shaderixel_install()  # the route depends on it
     if op=="ai.mesh.texture":
         recipe["texture_version"]=2

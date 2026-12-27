@@ -30,7 +30,7 @@ void frame_camera(ViewportState& camera, const WorldBounds& bounds, float aspect
         distance = std::max(distance, glm::dot(corner, back) +
             std::max(std::abs(glm::dot(corner, right)) / horizontal, std::abs(glm::dot(corner, up)) / vertical));
     }
-    camera.distance = std::clamp(distance, .15f, 500.f);
+    camera.distance = std::clamp(distance, closest_view, farthest_view);
 }
 
 // Hidden geometry would only be serialized and parsed again by the render process.

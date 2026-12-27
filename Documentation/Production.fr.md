@@ -22,7 +22,7 @@ La sculpture, les contraintes géométriques et la comparaison multivue s’exé
 | `inflate`, `carve`, `relax` | Déplacer selon la normale ou lisser dans le plan tangent. Une empreinte creusée conserve la connectivité. |
 | `solidify`, `flatten`, `squash` | Rechercher la face opposée par rayon, rapprocher la base d’un plan ou comprimer selon un axe. |
 | `patch` | Lisser le relief dans la région ou adapter la surface à un guide MSF. Régler `search_m` et le fondu pour contrôler le raccord. |
-| `organic`, `asymmetric`, `erode`, `fracture` | Varier le relief avec une graine et une longueur d’onde reproductibles. La fracture simule un sillon. |
+| `organic`, `asymmetric`, `erode`, `fracture` | Varier le relief avec une graine et une longueur d’onde reproductibles. Pour `erode`, `chips` règle la profondeur des éclats, 0 donne une usure régulière. La fracture simule un sillon. |
 
 `mesh.organic.bridge` relie deux boucles ouvertes disjointes du même maillage. Donner deux tableaux `first` et `second` d’indices de sommets en ordre cyclique, de taille égale, avec le même départ géométrique. Examiner l’aperçu avant `apply=true`. Refaire l’atlas et la projection après ce changement de topologie.
 
@@ -40,7 +40,9 @@ La sculpture, les contraintes géométriques et la comparaison multivue s’exé
 
 Sur l’onglet **Surface**, **Prioritize detail inside Regions box** pondère la réduction dans la boîte sélectionnée. Le SDK accepte `focus` avec `min`, `max` et `weight` de 1 à 8. La retopologie produit des triangles et un UV0. Sur une surface brute morcelée, essayer `mesh.reconstruct_volume` sur copie avant la simplification. Vérifier ensuite les ouvertures, les détails et les îlots UV.
 
-**Production → Unreal package → Prepare LOD package** attend un maillage statique texturé avec un seul matériau, UV0, échelle positive et sans UV1 ni couleurs de sommet. Le nom commence par `SM_`. Par défaut, le pivot est à la base. Le SDK accepte aussi `centre` et `origin`. Une hauteur facultative redimensionne uniformément la pièce.
+**Production → Unreal package → Prepare LOD package** attend un maillage statique avec UV0 et une échelle positive. Les emplacements de matériaux, les couleurs de sommet et un UV1 existant sont conservés. Sans UV1, un second canal est créé pour la lightmap. Aucun composant IA ni Blender n’est nécessaire. Le nom commence par `SM_`. Par défaut, le pivot est à la base. Le SDK accepte aussi `centre` et `origin`. Une hauteur facultative redimensionne uniformément la pièce.
+
+Chaque niveau refusé donne sa raison dans `message`. `accept` admet les défauts voulus, par exemple `uv_overlap_pairs` pour des UV répétés ou en miroir et `self_intersections` pour des pièces qui se traversent. `profile` impose les mêmes textures à tous les emplacements. Sans ce réglage, seuls les canaux communs sont contrôlés.
 
 Le dossier contient un GLB par niveau, un second canal UV pour l’éclairage, `collision.obj` en centimètres avec Z vertical et un manifeste `game.json`. Vérifier `valid` et les niveaux produits. Une boîte de passage `clearance` est transformée avec la pièce et contrôlée sur chaque niveau. Les volumes convexes sont découpés autour du passage, ce qui peut augmenter le nombre final de boîtes. Ils restent approximatifs. Dans Unreal, associer les LOD et collisions, vérifier le pivot, l’échelle et les passages, puis choisir le réglage Nanite. Le manifeste enregistre cette préférence. L’opération laisse le projet Unreal intact.
 

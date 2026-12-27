@@ -31,7 +31,8 @@ cymcp::Json shaderixel_files(const std::filesystem::path& directory, const std::
 cymcp::Json bake_high_to_low(const Mesh& low, const Object& source, glm::vec3 offset,
                              const std::filesystem::path& directory, const cymcp::Json& params,
                              const cymcp::Cancellation& cancellation);
-void bake_shaderixel_maps(const Mesh& mesh, const std::filesystem::path& output, int resolution, int rays,
-                          const cymcp::Cancellation& cancellation);
+// Zero distances keep the defaults, fractions of the mesh radius. Returns the distances used, in metres.
+cymcp::Json bake_shaderixel_maps(const Mesh& mesh, const std::filesystem::path& output, int resolution, int rays,
+                                 const cymcp::Cancellation& cancellation, double edge_radius = 0, double ao_distance = 0);
 
 } // namespace meshshade

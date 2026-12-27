@@ -153,6 +153,7 @@ struct Object {
     const Material& material_at(std::size_t slot) const { return slot ? extra_materials.at(slot - 1) : material; }
     Material& material_at(std::size_t slot) { return slot ? extra_materials.at(slot - 1) : material; }
 
+    std::map<std::string, std::string> layer_names; // Names of uv, uv1, uv2, uv3 and colors in the source file.
     std::shared_ptr<const Mesh> mesh;
     std::vector<MorphTarget> morphs;
     std::vector<Zone> zones;
@@ -229,6 +230,7 @@ struct PhotoDisplay {
     bool operator==(const PhotoDisplay&) const = default;
 };
 
+inline constexpr float closest_view = .005f, farthest_view = 500; // Camera distance to its target, in metres.
 struct ViewportState {
     glm::vec3 target{0, 0, 1.0f};
     float yaw = -1.20f, pitch = 0.42f, distance = 6.7f;

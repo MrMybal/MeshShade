@@ -12,6 +12,8 @@
 #include <cymcp/core.hpp>
 #include <glm/common.hpp>
 #include <glm/geometric.hpp>
+#include <glm/gtc/noise.hpp>
+#include <glm/mat3x3.hpp>
 #include <algorithm>
 #include <atomic>
 #include <cmath>
@@ -85,7 +87,11 @@ bool intersect(const T& a, const T& b, bool uv) {
     if (uv) {
         // Test in a frame anchored on the edge. A world-space dot product
         // amplifies rounding and misclassifies adjacent UVs as overlapping.
-        const auto outside = [](const T& first, const T& second) {
+        // Coordinates are stored in single precision, so edges that touch may cross by a few units in the last place.
+        double reach=1;
+        for (const auto* t:{&a,&b}) for (const auto& p:*t) reach=std::max({reach,std::abs(p.x),std::abs(p.y)});
+        const double rounding=5e-7*reach;
+        const auto outside = [&](const T& first, const T& second) {
             for (int i=0; i<3; ++i) {
                 const auto edge=first[(i+1)%3]-first[i];
                 const auto side=[&](P v) {
@@ -93,7 +99,8 @@ bool intersect(const T& a, const T& b, bool uv) {
                     return edge.x*delta.y-edge.y*delta.x;
                 };
                 const auto orientation=side(first[(i+2)%3]);
-                if (!orientation || std::ranges::all_of(second,[&](P v){return side(v)*orientation<=0;}))
+                const auto slack=rounding*std::hypot(edge.x,edge.y);
+                if (!orientation || std::ranges::all_of(second,[&](P v){return (orientation>0?side(v):-side(v))<=slack;}))
                     return true;
             }
             return false;
@@ -264,7 +271,7 @@ Json audit(const Mesh& mesh, const std::vector<I>& alias, const Json& options, b
         const auto a=P(mesh.vertices[mesh.indices[corner]].position), b=P(mesh.vertices[mesh.indices[next(corner)]].position);
         const std::string_view kind(issue);
         auto at=kind=="disconnected_fan"?a:(a+b)*.5;
-        if (kind=="self_intersection" || kind=="uv_overlap" || kind.starts_with("zero")) {
+        if (kind=="self_intersection" || kind=="uv_overlap" || kind.starts_with("zero") || kind.ends_with("_triangle")) {
             const auto p=geometry(t);
             at=(p[0]+p[1]+p[2])/3.;
             if (kind=="self_intersection") at=crossing_point(p,geometry(other/3));
@@ -301,6 +308,57 @@ Json audit(const Mesh& mesh, const std::vector<I>& alias, const Json& options, b
             fans.join(a,b0);
             fans.join(next(a),b1);
             if (uv && coord(a)==coord(b0) && coord(next(a))==coord(b1)) islands.join(a/3,b/3);
+        }
+    }
+    // Triangles lying on another one: a copy of the same side, or the back of a sheet without thickness.
+    // The same place cut along the other diagonal shares an edge and folds back over it.
+    I copies=0, backs=0, folds=0;
+    if (detailed) {
+        struct Seat { std::array<I,3> key; I triangle; bool odd; };
+        std::vector<Seat> seats;
+        seats.reserve(count);
+        for (I t=0; t<count; ++t) {
+            std::array<I,3> k{id(3*t),id(3*t+1),id(3*t+2)};
+            bool odd=false;
+            const auto order=[&](int a,int b) { if (k[a]>k[b]) { std::swap(k[a],k[b]); odd=!odd; } };
+            order(0,1); order(1,2); order(0,1);
+            if (k[0]!=k[1] && k[1]!=k[2]) seats.push_back({k,t,odd});
+        }
+        std::sort(seats.begin(),seats.end(),[](const Seat& a,const Seat& b) {
+            return std::tie(a.key,a.triangle)<std::tie(b.key,b.triangle);
+        });
+        cancellation.check();
+        std::vector<bool> stacked(count);
+        for (std::size_t i=0,end; i<seats.size(); i=end) {
+            end=i+1;
+            std::array<I,2> seen{invalid,invalid};
+            seen[seats[i].odd]=seats[i].triangle;
+            for (; end<seats.size() && seats[end].key==seats[i].key; ++end) {
+                const auto& s=seats[end];
+                stacked[s.triangle]=stacked[seats[i].triangle]=true;
+                auto& same=seen[s.odd];
+                if (same!=invalid) { ++copies; record("duplicate_triangle",3*s.triangle,3*same); }
+                else { ++backs; record("opposite_triangle",3*s.triangle,3*seen[!s.odd]); same=s.triangle; }
+            }
+        }
+        for (std::size_t i=0,end; i<edges.size(); i=end) {
+            end=i+1;
+            while (end<edges.size() && edges[end].lo==edges[i].lo && edges[end].hi==edges[i].hi) ++end;
+            if (end-i<2 || end-i>16) continue;
+            const P a=mesh.vertices[edges[i].lo].position, b=mesh.vertices[edges[i].hi].position;
+            for (auto j=i; j<end; ++j) for (auto k=j+1; k<end; ++k) {
+                const auto t=edges[j].corner/3, u=edges[k].corner/3;
+                if (stacked[t] && stacked[u]) continue;
+                const P p=P(mesh.vertices[id(next(next(edges[j].corner)))].position)-a;
+                const P q=P(mesh.vertices[id(next(next(edges[k].corner)))].position)-a;
+                const auto m=glm::cross(b-a,p), n=glm::cross(b-a,q);
+                const auto area=glm::length(m)*glm::length(n);
+                // Same side of the edge within a thousandth of a radian.
+                if (area>0 && glm::dot(m,n)>0 && glm::length(glm::cross(m,n))<1e-3*area) {
+                    ++folds;
+                    record("folded_triangle",edges[j].corner,edges[k].corner);
+                }
+            }
         }
     }
     edges.clear();
@@ -352,6 +410,9 @@ Json audit(const Mesh& mesh, const std::vector<I>& alias, const Json& options, b
     const bool closed=!boundary && !multiple && !singular && !collapsed && !winding;
     out["closed_oriented_manifold"]=closed;
     if (detailed) {
+        out["duplicate_triangles"]=copies;
+        out["opposite_triangles"]=backs;
+        out["folded_triangles"]=folds;
         const auto test=options.value("intersections",false);
         if (test) {
             std::size_t crossings=0;
@@ -414,6 +475,8 @@ Json audit(const Mesh& mesh, const std::vector<I>& alias, const Json& options, b
         judge("singular_vertices",singular);
         judge("winding",winding);
         judge("degenerate_triangles",collapsed);
+        judge("duplicate_triangles",copies);
+        judge("folded_triangles",folds);
         if (options.value("intersections",false)) judge("self_intersections",out.at("self_intersections"));
         else checks["not_run"].push_back("self_intersections");
         if (!uv) for (const auto* name:{"zero_uv_triangles","uv_overlaps"}) checks["no_data"].push_back(name);

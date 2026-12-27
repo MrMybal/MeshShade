@@ -5,7 +5,7 @@ description: Utiliser les couches PBR, les caches physiques et les modes de rend
 section: Manuel MeshShade
 parent: overview
 order: 5
-sourceRevision: 7
+sourceRevision: 8
 ---
 
 # Peindre, simuler et rendre
@@ -63,6 +63,12 @@ Activer **Enable parallax**, puis régler **UV depth** et les nombres minimal et
 
 Avec le SDK, utiliser `c.parallax(obj, .02, slot=1, height="Grille_Height.png", min_steps=8, max_steps=32)`. La commande `material.parallax` accepte une profondeur de 0 à 0,25 en unités UV et de 1 à 128 pas. Une profondeur nulle désactive le relief en gardant la carte. `paint.export` inclut la hauteur si elle est liée.
 
+`material.shaderixel_import` lit un profil Shaderixel `.sxmat.json` ou `.sxdecal.json` avec ses images, sa hauteur et son parallaxe. `decal.project` accepte aussi `.sxdecal.json`. L’échelle POM de Shaderixel et `depth` ont la même valeur. Le zéro diffère : gris moyen dans Shaderixel, blanc en surface dans MeshShade.
+
+`material.audit`, ou `c.audit_materials()`, contrôle tous les emplacements sans modifier la scène : images absentes ou illisibles, relief présent dans le profil mais pas dans l’emplacement, textures sans UV. Chaque alerte donne, si possible, l’appel qui la corrige dans `fix`. `profiles` cherche les profils dans un dossier par le contenu des images.
+
+Le glTF n’a pas de parallaxe. MeshShade garde la hauteur et ses réglages dans `extras.MeshShade.relief` du GLB et les relit à l’import. FBX, OBJ, STL et PLY ne les transportent pas et l’export le signale.
+
 ## Cyveyl {#cyveyl}
 
 Sur une version compilée avec Cyveyl et un GPU compatible avec les requêtes de rayons Vulkan, choisir **Cyveyl** à côté de **Material** et **Path** dans la vue 3D. Le rendu ReSTIR s’affiche directement dans le viewport. Pendant les déplacements, le rendu raster maintient l’interaction. À cadrage stable, l’aperçu passe d’une à huit images accumulées, avec débruitage et deux rebonds. Le grand côté est limité à 1 536 pixels dans cette vue. La barre d’état indique la progression. Le choix reste enregistré dans le projet avec `view.set` et `cyveyl_preview=true`.
@@ -70,6 +76,8 @@ Sur une version compilée avec Cyveyl et un GPU compatible avec les requêtes de
 Les deux modes Cyveyl évaluent le POM et les masques de calques Shaderixel. Les revêtements SXL Patina sont convertis en tuiles PBR au chargement. La répartition exacte de l’usure par sommet peut différer. Les décalques projetés et les mesh decals utilisent leur masque alpha. Une opacité intermédiaire produit une trame de couverture stable dans la texture.
 
 Pour exporter un PNG, choisir **Render → Renderer → Cyveyl ReSTIR**. Commencer par 8 à 16 images, 2 rebonds et le débruitage SVGF. **Cyveyl offline** accumule des échantillons sans débruitage. Commencer par 32 échantillons et 4 rebonds.
+
+`tone="agx"` relève les tons sombres et retient les blancs. La courbe par défaut, `aces`, est celle des modes `path` et `raster`.
 
 Dans `render.image`, indiquer `mode="cyveyl_rt"` ou `mode="cyveyl_pt"`, `samples` de 1 à 64 et `bounces` de 1 à 8. Le premier appel charge les ressources. Garder la même session pour réutiliser la scène GPU entre deux cadrages. Après 30 secondes sans rendu, le processus se ferme. Vérifier `scene_reused`, `backend`, `decals`, `host_materials` et `timing_ms`.
 
@@ -81,3 +89,5 @@ Dans `render.image`, indiquer `mode="cyveyl_rt"` ou `mode="cyveyl_pt"`, `samples
 4. Contrôler `misses` par rapport à `texels`. Les rayons manqués gardent les informations du low poly. Ajuster les distances et vérifier les normales. Si tous les rayons manquent, aucun fichier n’est publié.
 
 Les six cartes PNG 8 bits comprennent la normale tangente, la courbure (0,5 sur un plan), l’occlusion ambiante, la hauteur relative (0,5 sur la surface), l’épaisseur et `mesh_maps` (R occlusion, G convexité, B concavité, A épaisseur). Activer le POM sur le low poly pour utiliser la hauteur dans le viewport. Le transfert conserve la silhouette et la topologie du low poly.
+
+La première ligne des images est le haut, où `v` vaut 1. `channel="uv1"` cuit dans le second jeu d’UV quand le premier se répète. Ces images ne sont pas liées au matériau. `edge_radius` règle en mètres l’étendue de la convexité autour d’une arête : le réduire autour des vis et des petits congés. `ao_distance` limite la portée de l’occlusion. Le résultat donne les distances utilisées. Ces réglages existent aussi dans `material.shaderixel_bake`.

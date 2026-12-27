@@ -12,14 +12,35 @@
 
 ### Modélisation
 
+- `mesh.boolean` accepte les faces presque confondues, les opérandes qui se recoupent et les longs enchaînements. Un calcul exact prend le relais quand la voie rapide échoue. Une coque de vaisseau en 31 opérations, refusée auparavant, passe sans décaler les pièces. `tolerance` règle la distance de contact.
+- Les découpes en chaîne ne laissent plus de triangles en aiguille que l’arrondi retournait. 41 enchaînements aléatoires sur 60 finissaient avec des croisements. Il en reste 3 sur 180, microscopiques.
+- Un refus de `mesh.boolean` nomme les deux objets et donne la position des bords ouverts.
+- `mesh.bevel` réduit le rayon là où la place manque et l’indique dans `reduced`, ou refuse avec `clamp=false`. `protect_boxes` et `protect_zone` gardent des arêtes vives.
+- `erode` ne crée plus d’éclats qui se croisent. `chips` règle leur profondeur.
+- `mesh.unwrap` réunit les îlots voisins sans étirement. `seam_angle` règle la découpe.
+- `mesh.analyze_topology` compte à part les triangles en double, retournés et repliés.
+- `scene.check_contacts` accepte `moving` pour les pièces qui doivent garder du jeu : roues, trappes, tuyères.
 - `mesh.blender_edit` : l’extrusion ne laisse plus les faces d’origine à l’intérieur du solide. Une nappe ouverte garde son orientation. Les triangles réduits à un point ne bloquent plus Blender.
 - Les décalcomanies projetées prennent l’ombrage de la surface au lieu d’apparaître à facettes. Les coutures des câbles, des graphes et du modificateur de soudure restent lisses.
 - `scene.check_contacts` trouve une pointe fine qui traverse une surface dense.
 - `mesh.reconstruct_volume` n’écrit plus hors de sa grille pour certaines boîtes.
 - Dans la vue, déplacer un sommet d’une couture entraîne ses copies pendant l’aperçu. Régler une cible de morphing ne crée qu’une étape d’annulation.
 
+### Matériaux et cuisson
+
+- Le relief suit le matériau. `material.shaderixel_import` lit `.sxmat.json` et `.sxdecal.json`, les décalcomanies aussi, avec la hauteur et le parallaxe. Un GLB garde le relief dans `extras.MeshShade.relief` et `shaderixel.exchange` le transmet.
+- Nouvel outil `material.audit` : images absentes, relief oublié, textures sans UV, avec l’appel qui corrige.
+- Les cuissons acceptent `channel=uv1`, `edge_radius` et `ao_distance`. Le résultat donne les distances utilisées.
+- Cyveyl affiche les petits triangles et les lampes étendues comme le mode `path`. `tone=agx` relève les tons sombres.
+- La caméra s’approche jusqu’à 5 mm.
+
 ### Import et export
 
+- `unreal.prepare` accepte plusieurs matériaux, un UV1 existant et les couleurs de sommet, sans composant IA. `accept` admet les défauts voulus. Chaque niveau refusé dit pourquoi.
+- Les couleurs de sommet d’un FBX écrit par Blender avec ses réglages par défaut étaient lues trop sombres ou trop claires sans avertissement. L’import le signale et `vertex_colors=srgb` les lit correctement.
+- Les noms des couches UV et couleur suivent l’import, l’enregistrement et l’export BLEND et FBX. Un aller-retour FBX ne multiplie plus les sommets.
+- `mesh.export` écrit les tangentes avec `tangents`.
+- Une erreur de lecture ou d’écriture nomme le fichier et la raison.
 - L’import d’un `.blend` place correctement les objets désactivés ou exclus, avec leurs modificateurs, et les laisse masqués.
 - L’export OBJ ne remplace plus une image déjà présente dans le dossier.
 - Un message de Windows avec accents ne ferme plus le CLI et le serveur MCP.
@@ -28,6 +49,12 @@
 
 - `mesh.face.check` ne répond plus « bon » quand rien n’a été mesuré.
 - `view.photo.solve` accepte les photos prises à plus de 50 m. Changer l’origine demande de recalculer les caméras.
+
+### CLI, MCP et SDK
+
+- `describe` documente les 1351 paramètres, avec unité et valeur par défaut.
+- Une valeur refusée renvoie la valeur reçue, l’intervalle ou la liste acceptée. Un paramètre inconnu propose le nom le plus proche.
+- `meshshade-cli --version` donne la version. Les erreurs `NoMesh` et `SceneLimit` disent quoi corriger.
 
 ### Performances
 

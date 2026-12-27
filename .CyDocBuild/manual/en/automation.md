@@ -5,7 +5,7 @@ description: Automate mesh creation and connect tooling to a document.
 section: MeshShade manual
 parent: overview
 order: 6
-revision: 14
+revision: 15
 ---
 
 # CLI, SDK and MCP
@@ -76,10 +76,11 @@ In the Python SDK, `c.zone_remove(obj, name)` keeps the current mask. `c.photo_r
 - **See the result**. `render.sheet` frames the scene, a group or a list of objects and puts several views in one picture. Without `path`, `render.sheet` and `render.image` return the picture directly to the MCP client. `fit` frames the visible objects in `render.image`.
 - **Measure**. Creation and editing tools return `measure` with size, bounds, area, volume and open edges, in scene metres. Above 200,000 triangles, request area, volume and open edges with `mesh.measure`, which also reports the gap between two objects.
 - **Assemble without partial failures**. `scene.batch` runs a list of tools as one undo step. If a step fails, the scene does not change. `"as": "base"` names a result and `"$base.id"` reuses it. `dry_run` checks the list without applying it.
-- **Cut and join**. `mesh.boolean` computes an exact union, difference or intersection of closed meshes, without Blender or a voxel grid.
+- **Cut and join**. `mesh.boolean` computes an exact union, difference or intersection of closed meshes, without Blender or a voxel grid. Flush and nearly coincident faces are accepted, and an operand may overlap itself. `tolerance` sets the distance in metres below which two surfaces touch. A refusal names both objects and gives the position of the open edges.
+- **Understand a refusal**. `describe` documents each parameter with its unit and default. A value out of range returns the value received and the accepted interval. An unknown parameter suggests the closest name.
 - **Create shapes**. `mesh.revolve` turns a `[radius, height]` profile about Z. `segments` and `rings` set the resolution of primitives. `mesh.select_vertices` and the `where` filter of `mesh.transform_vertices` pick a region by box, sphere or direction.
 - **Organize**. `group.set` puts objects in groups such as `Car/Wheels`. `group.transform`, `group.duplicate`, `group.visibility` and `group.remove` act on the whole group.
-- **Deliver**. `mesh.unwrap` creates UVs without overlaps. `mesh.export` writes GLB, OBJ, STL or PLY. Both work without Blender. The export is static. For skeletons, animation, FBX and BLEND, use `scene.export_file`.
+- **Deliver**. `mesh.unwrap` creates UVs without overlaps and joins neighbouring islands when their common border has the same shape (`join`). A `seam_angle` above 90 also unfolds boxes over their sharp edges: far fewer islands, but a baked normal map shows those edges. `mesh.export` writes GLB, OBJ, STL or PLY. Both work without Blender. The export is static. For skeletons, animation, FBX and BLEND, use `scene.export_file`.
 
 ```python
 from meshshade_sdk import Client
@@ -113,6 +114,12 @@ with Client("meshshade-cli.exe") as c:
 | `doubled_surface` | Two coincident faces with the same orientation, which flicker when rendered. | `allow` |
 
 Without `max_overlap` or `max_opening`, penetrations and openings are measured in `contacts` and raise no issue. `allow` declares pairs that are meant to interlock. Depths and openings are sampled over the contact area, gaps are exact. The inside of an open piece is undefined, `open_pieces` counts them. `issue_counts` gives the totals, `limit` caps the list.
+
+`moving` names the pieces that must keep play, such as a wheel, a hatch or a nozzle. Their play is no longer reported as a gap. `clearance` means less play than `min_clearance`, `blocked` a contact and `floating` a piece farther than `max_clearance`. List the hinge in `allow`.
+
+```python
+report = c.check_contacts(moving=[dict(id=hatch, min_clearance=.003, max_clearance=.006)], allow=[[hatch, hinge]])
+```
 
 `support.set` seats a part on a surface and stores the link in the project. `support.preview` announces the moves and `support.follow` applies them after the support changes shape, position or orientation. A part whose support is gone stays in place and appears in `lost`.
 
@@ -280,7 +287,7 @@ with Client("meshshade-cli.exe") as c:
     c.invoke("scene.save", path="Modules.meshshade")
 ```
 
-`mesh.bevel` also accepts pairs of base mesh vertex indices. For example, use `c.bevel(obj, .005, edges=[(0, 1)], slot=1)` if a second material exists. Choose either `edges` or `angle`. Native bevels target convex edges on closed solids, including three-way corners and regular rims around openings. If a cut would cross another surface, reduce the radius or change the selection. For complex re-entrant edges use `mesh.blender_edit` with `method="bevel"`.
+`mesh.bevel` also accepts pairs of base mesh vertex indices. For example, use `c.bevel(obj, .005, edges=[(0, 1)], slot=1)` if a second material exists. Choose either `edges` or `angle`. Where the shape leaves no room the radius is reduced and `reduced` says where. `clamp=False` refuses instead. `protect`, `protect_boxes` and `protect_zone` keep edges sharp. Native bevels target convex edges on closed solids, including three-way corners and regular rims around openings. If a cut would cross another surface, reduce the radius or change the selection. For complex re-entrant edges use `mesh.blender_edit` with `method="bevel"`.
 
 In **Object → Module sockets**, give the socket a name unique to the object, a type, a local position in metres, an outward normal and a non-parallel up vector. Click **Add socket**. To align the active module, pick a saved socket and a compatible target, then click **Snap module**. Types must match. A `plug` mates with a `socket` and `neutral` accepts either. The normals face each other. Use `turn` for roll around the target normal in degrees and `gap` for separation in metres.
 

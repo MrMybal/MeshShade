@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
     Json decal_maps=arguments({{"base_color",path_schema},{"orm",path_schema},{"emissive",path_schema},
-                          {"normal",path_schema},{"directx_normal",{{"type","boolean"}}}},{"base_color"});
+                          {"normal",path_schema},{"height",path_schema},{"directx_normal",{{"type","boolean"}}}},{"base_color"});
     const Json decal_fields{{"opacity",numeric(0,1)},{"angle",numeric(.1f,90)},{"offset",numeric(0,1)},
         {"order",{{"type","integer"},{"minimum",-100000},{"maximum",100000}}},
         {"path",path_schema},{"maps",decal_maps},{"dimensions",vec_schema(.001f,10000)},
@@ -60,7 +60,8 @@
                     append_face(*m,{{0,1,2,3},4});
                     obj.mesh=m;
                 }
-                if (args.contains("path") || args.contains("maps")) decal_texture(obj.material,decal,args,decal_maps);
+                Json warnings=Json::array();
+                if (args.contains("path") || args.contains("maps")) warnings=decal_texture(obj.material,decal,args,decal_maps);
                 if (!obj.material.textures || !obj.material.texture_files || !obj.material.texture_files->contains("base_color"))
                     throw Error("InvalidDecal","Choose an RGBA PNG or a mapped object");
                 if (!existing) next.selected=obj.id;
@@ -70,7 +71,9 @@
                     obj.mesh=std::make_shared<Mesh>(decal_patch(obj,*receiver));
                     if (obj.mesh->indices.empty()) throw Error("ProjectionMiss","Point +Z outward and intersect the receiver");
                 }
-                return describe(obj);
+                auto result=describe(obj);
+                if (!warnings.empty()) result["warnings"]=warnings;
+                return result;
             });
     }
     add("decal.export_preset","Save a MeshShade.Decal.1 preset referencing the original PNG maps.",
@@ -82,7 +85,10 @@
                 throw Error("InvalidDecal","Select a decal and choose a .json file");
             auto maps=*obj.material.texture_files;
             for (auto& f:maps) if (f.is_string()) f=texture_reference(f,file);
-            write_json(file,{{"format","MeshShade.Decal.1"},{"maps",maps},{"opacity",obj.decal->opacity}},1024*1024);
+            Json preset{{"format","MeshShade.Decal.1"},{"maps",maps},{"opacity",obj.decal->opacity}};
+            const auto& relief=obj.material.parallax;
+            if (relief.depth>0) preset["parallax"]={{"depth",relief.depth},{"min_steps",relief.min_steps},{"max_steps",relief.max_steps}};
+            write_json(file,preset,1024*1024);
             return Json{{"id",obj.id}};
         });
     change("decal.freeze","Keep the current clipped projection as a standalone editable mesh decal.",

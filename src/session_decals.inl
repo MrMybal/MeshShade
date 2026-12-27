@@ -106,7 +106,8 @@ void refresh_projectors(Scene& scene,const Scene* previous=nullptr) {
     }
 }
 
-void decal_texture(Material& mat,Decal& decal,const Json& args,const Json& schema) {
+Json decal_texture(Material& mat,Decal& decal,const Json& args,const Json& schema) {
+    Json warnings=Json::array(),relief;
     auto maps=args.value("maps",Json::object());
     if (args.contains("path") && args.contains("maps"))
         throw Error("InvalidDecal","Use either path or maps");
@@ -114,12 +115,16 @@ void decal_texture(Material& mat,Decal& decal,const Json& args,const Json& schem
         const auto path=std::filesystem::absolute(path_of(args.at("path")));
         if (path.extension()==".json" || path.extension()==".JSON") {
             const auto preset=read_json(path,1024*1024);
-            if (preset.value("format","")!="MeshShade.Decal.1")
-                throw Error("InvalidDecal","Expected a MeshShade.Decal.1 preset");
-            maps=preset.at("maps");
+            const auto profile=read_surface_profile(path,preset);
+            if (!profile) throw Error("InvalidDecal","Expected a MeshShade.Decal.1 preset, or a Shaderixel .sxdecal.json or .sxmat.json file");
+            maps=profile->maps;
+            warnings=profile->warnings;
+            relief=profile->parallax;
+            for (const auto* unsupported:{"mesh_maps"}) if (maps.contains(unsupported)) {
+                maps.erase(unsupported);
+                warnings.push_back("A decal does not use the "+std::string(unsupported)+" map");
+            }
             cymcp::validate(maps,schema);
-            for (auto& f:maps)
-                if (f.is_string()) f=cymcp::path_utf8((path.parent_path()/path_of(f)).lexically_normal());
             if (!args.contains("opacity") && preset.contains("opacity")) decal.opacity=number(preset.at("opacity"),0,1);
         } else maps["base_color"]=args.at("path");
     }
@@ -131,6 +136,8 @@ void decal_texture(Material& mat,Decal& decal,const Json& args,const Json& schem
     mat.color=vec3(1);
     mat.roughness=maps.contains("orm")?1.f:.55f;
     mat.metallic=maps.contains("orm")?1.f:0.f;
-    mat.parallax={}; // It needs a height map, which decals do not have.
+    mat.parallax={};
+    if (!relief.is_null()) set_parallax(mat,relief);
     compose_paint(mat);
+    return warnings;
 }

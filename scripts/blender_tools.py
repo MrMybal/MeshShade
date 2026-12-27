@@ -24,6 +24,7 @@ import numpy as np
 
 GEOMETRY = {"MESH", "CURVE", "SURFACE", "FONT", "META"}
 OBJECT_LIMIT = 512
+LAYER_NAMES = {"uv": "UVMap", "uv1": "UVMap.001", "uv2": "UVMap.002", "uv3": "UVMap.003", "colors": "Color"}
 FRAME_LIMIT, SAMPLE_LIMIT = 2400, 48_000
 warnings = []
 # Shape key weights of the imported objects, while their meshes show the basis.
@@ -214,8 +215,11 @@ def orient_faces(bm):
 
 
 def mesh_object(entry, weld=False, use_polygons=False, glb_slots=None, textures=None, shading=False,
-                keep_winding=False):
-    """Create an object. With shading, hard edges come from the normals so they survive an edit."""
+                keep_winding=False, join=False):
+    """Create an object. With shading, hard edges come from the normals so they survive an edit.
+
+    join: share the vertices split along seams and hard edges. Normals, UVs and colours stay on the corners.
+    """
     name = entry.get("name", "MeshShade Mesh")
     mesh = bpy.data.meshes.new(name)
     entry = drop_collapsed(entry)[0]
@@ -230,6 +234,12 @@ def mesh_object(entry, weld=False, use_polygons=False, glb_slots=None, textures=
         following[end] = group[source[start]]
         if (following != group[source]).all():
             positions, corners, weld = positions[kept], group[source].astype(np.int32), False
+    # Skins, morph targets and wear are stored per vertex, in the order of the document.
+    if join and not weld and not entry.get("morphs") and "rig" not in entry and "vertex_wear" not in entry:
+        kept, group = surface_data.first_unique([positions + np.float32(0)])
+        if len(kept) < len(positions):
+            positions, corners = positions[kept], group[source].astype(np.int32)
+    joined = corners is not source
     mesh.vertices.add(len(positions))
     mesh.vertices.foreach_set("co", positions.ravel())
     mesh.loops.add(len(corners))
@@ -242,18 +252,23 @@ def mesh_object(entry, weld=False, use_polygons=False, glb_slots=None, textures=
         surface_data.record_shading(mesh, np.asarray(entry["normals"], dtype=np.float32)[source])
     elif "normals" in entry and not weld:
         mesh.shade_smooth()
-        mesh.normals_split_custom_set_from_vertices(np.asarray(entry["normals"], dtype=np.float32))
+        normals = np.asarray(entry["normals"], dtype=np.float32)
+        if joined:
+            mesh.normals_split_custom_set(normals[source])
+        else:
+            mesh.normals_split_custom_set_from_vertices(normals)
         mesh.update()
     obj = bpy.data.objects.new(entry.get("name", "Mesh"), mesh)
     bpy.context.collection.objects.link(obj)
     place(obj, entry)
-    for key, title in (("uv", "UVMap"), ("uv1", "UVMap.001"), ("uv2", "UVMap.002"), ("uv3", "UVMap.003")):
+    names = {**LAYER_NAMES, **entry.get("layer_names", {})}
+    for key in ("uv", "uv1", "uv2", "uv3"):
         if key in entry:
-            layer = mesh.uv_layers.new(name=title)
+            layer = mesh.uv_layers.new(name=names[key])
             layer.uv.foreach_set("vector", np.asarray(entry[key], dtype=np.float32)[source].ravel())
             mesh.uv_layers.active_index = 0
     if "colors" in entry:
-        colors = mesh.color_attributes.new(name="Color", type="FLOAT_COLOR", domain="CORNER")
+        colors = mesh.color_attributes.new(name=names["colors"], type="FLOAT_COLOR", domain="CORNER")
         colors.data.foreach_set("color", np.asarray(entry["colors"], dtype=np.float32)[source].ravel())
         mesh.color_attributes.active_color = colors
     elif "vertex_wear" in entry:
@@ -394,14 +409,22 @@ def extract(source, use_uv=True, original=False, transform=None, materials=None,
             last[start] = start
             loops = loops[last]
         vertices = surface_data.read(mesh.loops, "vertex_index", dtype=np.int32)[loops]
-        channels = {}
+        channels, layer_names = {}, {}
         if use_uv:
             for key, layer in zip(("uv", "uv1", "uv2", "uv3"), mesh.uv_layers):
                 channels[key] = surface_data.read(layer.uv, "vector", 2)[loops]
+                layer_names[key] = layer.name
+            if len(mesh.uv_layers) > 4:
+                warn(f"{source.name}: UV layers after the fourth are left out: " +
+                     ", ".join(layer.name for layer in list(mesh.uv_layers)[4:]))
         colors = mesh.color_attributes.active_color
         if colors is not None:
             values = surface_data.read(colors.data, "color", 4)
             channels["colors"] = np.clip(values[loops if colors.domain == "CORNER" else vertices], 0, 1)
+            layer_names["colors"] = colors.name
+        layer_names = {key: name[:128] for key, name in layer_names.items() if name and name != LAYER_NAMES[key]}
+        if layer_names:
+            entry["layer_names"] = layer_names
         authored = edge_limit is None and normals is None and mesh.has_custom_normals
         if normals is not None:
             shading = normals[vertices]
@@ -808,6 +831,23 @@ def read_object(obj, materials, reader=extract, **options):
         return None
 
 
+def adopt_loose_objects(scene):
+    """Objects that no scene uses are invisible in Blender. Import them when the open scene has no geometry."""
+    if any(obj.type in GEOMETRY or obj.is_instancer for obj in scene.objects):
+        return
+    loose = [obj for obj in bpy.data.objects if obj.type in GEOMETRY and not obj.users_scene and not obj.library]
+    if loose:
+        for obj in loose:
+            scene.collection.objects.link(obj)
+        bpy.context.view_layer.update()
+        warn(f"{len(loose)} objects are not linked to any scene of the file. They were imported all the same")
+        return
+    others = [f"{other.name} ({count})" for other in bpy.data.scenes if other != scene and
+              (count := sum(obj.type in GEOMETRY for obj in other.objects))]
+    if others:
+        raise ValueError(f"The open scene {scene.name} has no mesh. Save the file with one of these scenes open: {', '.join(others)}")
+
+
 def reveal(scene):
     """Blender does not evaluate disabled objects: show all of them, and return those that were not visible."""
     layer = bpy.context.view_layer
@@ -837,12 +877,21 @@ def read_scene(request):
                    ".gltf": bpy.ops.import_scene.gltf, ".glb": bpy.ops.import_scene.gltf}
         if kind not in readers:
             raise ValueError("Unsupported format. Choose BLEND, GLB, glTF, OBJ, STL, PLY or FBX")
-        opts = {"colors_type": "LINEAR"} if kind == ".fbx" else {}
+        opts = {"colors_type": request.get("vertex_colors", "linear").upper()} if kind == ".fbx" else {}
         if gltf and "disable_bone_shape" in readers[kind].get_rna_type().properties:
             opts["disable_bone_shape"] = True
         if "FINISHED" not in readers[kind](filepath=path, **opts):
             raise ValueError("Blender could not import the file")
     scene = bpy.context.scene
+    if kind == ".blend":
+        adopt_loose_objects(scene)
+    elif kind == ".fbx" and "vertex_colors" not in request:
+        # Files written by MeshShade carry a mark. The format itself says nothing about the encoding.
+        unknown = [obj.name for obj in scene.objects if obj.type == "MESH" and len(obj.data.color_attributes) and
+                   obj.get("MeshShadeColors") != "linear"]
+        if unknown:
+            warn(f"{unknown[0]}{f' and {len(unknown) - 1} others' if len(unknown) > 1 else ''}: an FBX does not state how its vertex "
+                 "colours are encoded. They were read as linear. Import with vertex_colors=srgb if Blender wrote it with its default settings")
     hidden = reveal(scene) if kind == ".blend" else set()
     widgets = {bone.custom_shape for obj in scene.objects if obj.type == "ARMATURE" and obj.pose
                for bone in obj.pose.bones if bone.custom_shape}
@@ -1021,7 +1070,10 @@ def export_scene(request):
             original, first = request["objects"][entry["linked"]], created[entry["linked"]]
             obj = linked_object(entry, first, original, glb_slots, textures)
         else:
-            obj = mesh_object(entry, use_polygons=True, glb_slots=glb_slots, textures=textures)
+            # glTF splits its vertices again, and expects morph targets in the order of the document.
+            obj = mesh_object(entry, use_polygons=True, glb_slots=glb_slots, textures=textures, join=not gltf)
+        if extension == ".fbx" and "colors" in entry:
+            obj["MeshShadeColors"] = "linear"
         created.append(obj)
         if entry.get("morphs") and gltf:
             if len(obj.data.vertices) > 2**24:

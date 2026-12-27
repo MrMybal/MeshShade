@@ -39,6 +39,8 @@ struct Surface {
     Json material;                                      // glTF material without texture references.
     std::map<std::string, std::filesystem::path> maps;  // base_color, normal, orm, occlusion, emissive.
     Json bindings = Json::object();
+    std::filesystem::path height;                       // With its parallax settings in relief.
+    Json relief;
     vec3 color{1};
     float roughness = 1, metallic = 0;
 };
@@ -50,7 +52,7 @@ class Materials {
     int index_ = 0;
 
 public:
-    std::set<std::string> warnings;
+    std::set<std::string> warnings, reliefs;
     explicit Materials(const cymcp::Cancellation& cancellation) : cancellation_(cancellation) {}
 
     Surface read(const Object& object, std::size_t slot) {
@@ -91,6 +93,11 @@ public:
         }
         for (const auto* key : {"base_color", "normal", "orm", "occlusion", "emissive"})
             if (files.contains(key) && files.at(key).is_string()) out.maps[key] = path_of(files.at(key));
+        if (files.contains("height") && files.at("height").is_string()) {
+            out.height = path_of(files.at("height"));
+            out.relief = {{"depth", mat.parallax.depth}, {"min_steps", mat.parallax.min_steps}, {"max_steps", mat.parallax.max_steps}};
+        }
+        if (mat.parallax.depth > 0) reliefs.insert(out.material.at("name"));
         if (out.maps.contains("orm") && !out.maps.contains("occlusion") && !files.value("mr_only", false))
             out.maps["occlusion"] = out.maps["orm"];
         if (out.maps.contains("emissive") && (baked || !out.material.contains("emissiveFactor")))
@@ -111,7 +118,34 @@ public:
 
 struct Part { const Object* object; vec3 position; std::string name; };
 
-void write_glb(const std::filesystem::path& path, const std::vector<Part>& parts, Materials& materials,
+// Tangents of a glTF primitive, averaged over the triangles around each vertex. A vertex without a usable
+// layout gets any direction in its plane.
+std::vector<glm::vec4> tangent_frame(const std::vector<vec3>& positions, const std::vector<vec3>& normals,
+                                     const std::vector<glm::vec2>& uv, const std::vector<std::uint32_t>& indices) {
+    std::vector<glm::dvec3> along(positions.size(), glm::dvec3(0)), across(positions.size(), glm::dvec3(0));
+    for (std::size_t i = 0; i < indices.size(); i += 3) {
+        const auto a = indices[i], b = indices[i + 1], c = indices[i + 2];
+        const glm::dvec3 u = positions[b] - positions[a], v = positions[c] - positions[a];
+        const glm::dvec2 s = uv[b] - uv[a], t = uv[c] - uv[a];
+        const double area = s.x * t.y - s.y * t.x;
+        if (std::abs(area) < 1e-14) continue;
+        for (const auto k : {a, b, c}) {
+            along[k] += (u * t.y - v * s.y) / area;
+            across[k] += (v * s.x - u * t.x) / area;
+        }
+    }
+    std::vector<glm::vec4> result(positions.size());
+    for (std::size_t i = 0; i < result.size(); ++i) {
+        const glm::dvec3 n = normals[i];
+        auto tangent = along[i] - n * glm::dot(n, along[i]);
+        if (!(glm::dot(tangent, tangent) > 1e-20)) tangent = glm::cross(n, std::abs(n.x) < .9 ? glm::dvec3(1, 0, 0) : glm::dvec3(0, 1, 0));
+        tangent = glm::normalize(tangent);
+        result[i] = glm::vec4(tangent, glm::dot(glm::cross(n, tangent), across[i]) < 0 ? -1.f : 1.f);
+    }
+    return result;
+}
+
+void write_glb(const std::filesystem::path& path, const std::vector<Part>& parts, Materials& materials, bool tangents,
                const cymcp::Cancellation& cancellation, Json& report) {
     Json doc{{"asset", {{"version", "2.0"}, {"generator", "MeshShade"}}}, {"scene", 0},
              {"accessors", Json::array()}, {"bufferViews", Json::array()}, {"meshes", Json::array()},
@@ -173,6 +207,11 @@ void write_glb(const std::filesystem::path& path, const std::vector<Part>& parts
             const bool pbr = std::string_view(channel) == "base_color" || std::string_view(channel) == "orm";
             (pbr ? value["pbrMetallicRoughness"] : value)[field] = std::move(info);
         }
+        // glTF has no parallax. The height map and its settings travel in extras.
+        if (!surface.height.empty() && (!value.contains("extras") || value.at("extras").is_object())) {
+            surface.relief["texture"] = texture(surface.height, nullptr);
+            value["extras"]["MeshShade"]["relief"] = surface.relief;
+        }
         if (value.contains("extensions")) for (const auto& [name, unused] : value.at("extensions").items()) extensions.insert(name);
         const auto [entry, added] = surfaces.try_emplace(value.dump(), surfaces.size());
         if (added) doc["materials"].push_back(value);
@@ -226,6 +265,7 @@ void write_glb(const std::filesystem::path& path, const std::vector<Part>& parts
             for (std::size_t k = 0; k < extra.size(); ++k)
                 if (!extra[k].empty()) attributes["TEXCOORD_" + std::to_string(k + 1)] = accessor(extra[k], "VEC2", 5126, 34962);
             if (!colors.empty()) attributes["COLOR_0"] = accessor(colors, "VEC4", 5126, 34962);
+            if (tangents && uv) attributes["TANGENT"] = accessor(tangent_frame(positions, normals, uv0, indices), "VEC4", 5126, 34962);
             std::size_t faces;
             if (positions.size() < 65535) {
                 const std::vector<std::uint16_t> small(indices.begin(), indices.end());
@@ -531,10 +571,17 @@ Json export_native(const Scene& scene, const std::filesystem::path& path, const 
     }
     if (parts.empty()) throw Error("EmptyScene", "No matching geometry to export");
     Json report{{"path", cymcp::path_utf8(path)}, {"engine", "native"}, {"objects", objects}, {"nodes", parts.size()}};
-    if (extension == ".glb") write_glb(path, parts, materials, cancellation, report);
+    if (extension == ".glb") write_glb(path, parts, materials, options.tangents, cancellation, report);
     else if (extension == ".obj") write_obj(path, parts, materials, options.y_up, cancellation, report);
     else if (extension == ".stl") write_stl(path, parts, options.y_up, cancellation, report);
     else write_ply(path, parts, options.y_up, cancellation, report);
+    if (!materials.reliefs.empty()) {
+        std::string names;
+        for (const auto& name : materials.reliefs) names += (names.empty() ? "" : ", ") + name;
+        materials.warnings.insert(extension == ".glb"
+            ? "glTF has no parallax. The height map and its settings are in extras.MeshShade.relief, read by MeshShade and shaderixel.exchange only: " + names
+            : "This format carries no parallax. Rebuild the relief from the height map of: " + names);
+    }
     report["bytes"] = std::filesystem::file_size(path);
     report["warnings"] = materials.warnings;
     return report;

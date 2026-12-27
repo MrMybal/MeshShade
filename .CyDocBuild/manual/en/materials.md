@@ -5,7 +5,7 @@ description: Work with PBR layers and maps, physics caches and Vulkan rendering.
 section: MeshShade manual
 parent: overview
 order: 5
-revision: 7
+revision: 8
 ---
 
 # Paint, simulate and render
@@ -63,6 +63,12 @@ Check **Enable parallax** and set **UV depth** and the minimum and maximum steps
 
 In Python use `c.parallax(obj, .02, slot=1, height="Grille_Height.png", min_steps=8, max_steps=32)`. The `material.parallax` command accepts a depth of 0 to 0.25 UV units and 1 to 128 steps. Set depth to zero to disable the effect while keeping the map. `paint.export` includes the bound height map.
 
+`material.shaderixel_import` reads a Shaderixel `.sxmat.json` or `.sxdecal.json` profile with its images, height and parallax. `decal.project` accepts `.sxdecal.json` too. The POM scale of Shaderixel and `depth` have the same value. The zero level differs: mid grey in Shaderixel, white at the surface in MeshShade.
+
+`material.audit`, or `c.audit_materials()`, checks every slot without changing the scene: missing or unreadable images, relief that the profile describes and the slot lacks, textures without UVs. When possible an issue gives the call that repairs it in `fix`. `profiles` searches a folder for profiles by image content.
+
+glTF has no parallax. MeshShade keeps the height map and its settings in `extras.MeshShade.relief` of the GLB and reads them back on import. FBX, OBJ, STL and PLY cannot carry them and the export says so.
+
 ## Cyveyl {#cyveyl}
 
 On a build with Cyveyl and a GPU with Vulkan ray queries, select **Cyveyl** beside **Material** and **Path** in the 3D view. ReSTIR renders directly in the viewport. Raster rendering keeps navigation responsive during movement. With a steady camera the preview refines from one to eight accumulated frames with denoising and two bounces. The longest side is capped at 1536 pixels in this view. The status bar shows progress. Projects remember this setting, also available via `view.set` with `cyveyl_preview=true`.
@@ -70,6 +76,8 @@ On a build with Cyveyl and a GPU with Vulkan ray queries, select **Cyveyl** besi
 Both Cyveyl modes evaluate POM and Shaderixel layer masks. SXL Patina coatings become PBR tiles at load time. Vertex wear placement can differ. Projected and mesh decals use alpha masking. Intermediate opacity uses a stable texture-space coverage pattern.
 
 For PNG export, select **Render → Renderer → Cyveyl ReSTIR**. Start with 8 to 16 frames, 2 bounces and SVGF denoising. **Cyveyl offline** accumulates samples without denoising. Start with 32 samples and 4 bounces.
+
+`tone="agx"` lifts dark tones and holds back bright ones. The default curve, `aces`, is the one of the `path` and `raster` modes.
 
 For `render.image`, pass `mode="cyveyl_rt"` or `mode="cyveyl_pt"`, `samples` from 1 to 64 and `bounces` from 1 to 8. The first call loads resources. Keep the session open to reuse the GPU scene between camera changes. The worker exits after 30 seconds idle. Inspect `scene_reused`, `backend`, `decals`, `host_materials` and `timing_ms`.
 
@@ -81,3 +89,5 @@ For `render.image`, pass `mode="cyveyl_rt"` or `mode="cyveyl_pt"`, `samples` fro
 4. Compare `misses` with `texels`. Missed rays keep low-poly information. Adjust distances and check the normals. No files are published if all rays miss.
 
 The six 8-bit PNG maps are tangent normal, curvature (0.5 on a plane), ambient occlusion, relative height (0.5 at the low surface), thickness and `mesh_maps` (R occlusion, G convexity, B concavity, A thickness). Enable POM on the low poly to use the height map in the viewport. Projection keeps the low-poly silhouette and topology.
+
+The first row of the images is the top, where `v` is 1. `channel="uv1"` bakes into the second UV set when the first one repeats. Those images are not bound to the material. `edge_radius` sets in metres how far convexity spreads from an edge: reduce it around screws and small fillets. `ao_distance` limits the reach of occlusion. The result gives the distances used. `material.shaderixel_bake` has the same settings.

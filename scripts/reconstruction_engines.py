@@ -118,7 +118,7 @@ def authored_normals(v,f,normal):
 def unpack_asset(args,out,plan):
     """Keep triangle order and split vertices. Only static, untransformed GLB meshes."""
     import numpy as np
-    from meshshade_exchange import read_gltf
+    from meshshade_exchange import read_gltf,take_relief
     path=Path(args["input"])
     if path.suffix.lower()!=".glb" or path.stat().st_size*6>plan["ram_budget_mb"]*rc.MIB:
         raise ValueError("Expected an embedded GLB within the RAM budget")
@@ -191,6 +191,7 @@ def unpack_asset(args,out,plan):
         rgba=pbr.get("baseColorFactor",[1]*4)
         if material.get("extensions") or "COLOR_0" in attrs or "TEXCOORD_1" in attrs:
             raise ValueError("Use full scene import for material extensions, vertex colour or UV1")
+        relief=take_relief(material)
         meta={k:material[k] for k in ("alphaMode","alphaCutoff","doubleSided","emissiveFactor","extras") if k in material}
         meta.update(alpha=rgba[3],bindings={})
         surface.update(color=rgba[:3],metallic=pbr.get("metallicFactor",1),roughness=pbr.get("roughnessFactor",1),
@@ -216,6 +217,13 @@ def unpack_asset(args,out,plan):
             dest=out/(name+".png")
             dest.write_bytes(chunk(image["bufferView"])[0])
             maps[name]=str(dest)
+        if relief:
+            image=item("images",item("textures",relief["texture"])["source"])
+            if image.get("mimeType")=="image/png":
+                dest=out/"height.png"
+                dest.write_bytes(chunk(image["bufferView"])[0])
+                maps["height"]=str(dest)
+                surface["parallax"]={k:relief[k] for k in ("depth","min_steps","max_steps") if k in relief}
         if "orm" in maps and "occlusionTexture" not in material:
             maps["mr_only"]=True
         if "occlusion" in maps:
@@ -231,7 +239,7 @@ def pack_asset(args,out,plan):
     src=Path(args["input"])
     material=args["material"]
     maps=material["maps"]
-    if any(k not in CHANNELS for k,v in maps.items() if isinstance(v,str)):
+    if any(k not in CHANNELS and k!="height" for k,v in maps.items() if isinstance(v,str)):
         raise ValueError("Use scene export for additional texture channels")
     with src.open("rb") as file:
         magic,version,n,t=struct.unpack("<4sIII",file.read(16))

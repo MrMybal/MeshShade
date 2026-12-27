@@ -5,7 +5,7 @@ description: Automatiser la création de maillages et connecter des outils au do
 section: Manuel MeshShade
 parent: overview
 order: 6
-sourceRevision: 14
+sourceRevision: 15
 ---
 
 # CLI, SDK et MCP
@@ -76,10 +76,11 @@ Dans le SDK Python, `c.zone_remove(obj, name)` conserve le masque courant. `c.ph
 - **Voir le résultat**. `render.sheet` cadre la scène, un groupe ou une liste d’objets et réunit plusieurs vues dans une image. Sans `path`, `render.sheet` et `render.image` renvoient l’image directement au client MCP. `fit` cadre les objets visibles dans `render.image`.
 - **Mesurer**. Les outils de création et d’édition renvoient `measure` avec les dimensions, les limites, l’aire, le volume et les bords ouverts, en mètres dans la scène. Au-delà de 200 000 triangles, l’aire, le volume et les bords ouverts se demandent avec `mesh.measure`, qui donne aussi l’écart entre deux objets.
 - **Assembler sans erreur partielle**. `scene.batch` exécute une liste d’outils en une seule étape d’annulation. Si une étape échoue, la scène ne change pas. `"as": "base"` nomme un résultat et `"$base.id"` le réutilise. `dry_run` vérifie la liste sans l’appliquer.
-- **Couper et réunir**. `mesh.boolean` calcule une union, une différence ou une intersection exacte de maillages fermés, sans Blender ni grille de voxels.
+- **Couper et réunir**. `mesh.boolean` calcule une union, une différence ou une intersection exacte de maillages fermés, sans Blender ni grille de voxels. Les faces affleurantes ou presque confondues sont acceptées, et un opérande peut se recouper lui-même. `tolerance` fixe la distance en mètres sous laquelle deux surfaces se touchent. Un refus nomme les deux objets et donne la position des bords ouverts.
+- **Comprendre un refus**. `describe` décrit chaque paramètre avec son unité et sa valeur par défaut. Une valeur hors limites renvoie la valeur reçue et l’intervalle accepté. Un paramètre inconnu propose le nom le plus proche.
 - **Créer des formes**. `mesh.revolve` tourne un profil `[rayon, hauteur]` autour de Z. `segments` et `rings` règlent la finesse des primitives. `mesh.select_vertices` et le filtre `where` de `mesh.transform_vertices` désignent une zone par boîte, sphère ou direction.
 - **Organiser**. `group.set` range les objets dans des groupes comme `Voiture/Roues`. `group.transform`, `group.duplicate`, `group.visibility` et `group.remove` agissent sur tout le groupe.
-- **Livrer**. `mesh.unwrap` crée des UV sans recouvrement. `mesh.export` écrit GLB, OBJ, STL ou PLY. Ces deux outils fonctionnent sans Blender. L’export est statique. Pour les armatures, l’animation, FBX et BLEND, utiliser `scene.export_file`.
+- **Livrer**. `mesh.unwrap` crée des UV sans recouvrement et réunit les îlots voisins quand leur bord commun a la même forme (`join`). `seam_angle` au-delà de 90 déplie aussi les boîtes par-dessus leurs arêtes vives : beaucoup moins d’îlots, mais une normale cuite marque ces arêtes. `mesh.export` écrit GLB, OBJ, STL ou PLY. Ces deux outils fonctionnent sans Blender. L’export est statique. Pour les armatures, l’animation, FBX et BLEND, utiliser `scene.export_file`.
 
 ```python
 from meshshade_sdk import Client
@@ -113,6 +114,12 @@ with Client("meshshade-cli.exe") as c:
 | `doubled_surface` | Deux faces superposées de même orientation, qui scintillent au rendu. | `allow` |
 
 Sans `max_overlap` ni `max_opening`, les pénétrations et les ouvertures sont mesurées dans `contacts` sans devenir des alertes. `allow` déclare les paires dont l’emboîtement est voulu. Les profondeurs et ouvertures sont échantillonnées sur la zone de contact, les écarts sont exacts. L’intérieur d’une pièce ouverte n’est pas défini, `open_pieces` compte ces pièces. `issue_counts` donne les totaux, `limit` borne la liste.
+
+`moving` désigne les pièces qui doivent garder du jeu, comme une roue, une trappe ou une tuyère. Leur jeu n’est plus signalé comme un écart. `clearance` indique un jeu inférieur à `min_clearance`, `blocked` un contact et `floating` une pièce plus loin que `max_clearance`. Déclarer la charnière dans `allow`.
+
+```python
+report = c.check_contacts(moving=[dict(id=hatch, min_clearance=.003, max_clearance=.006)], allow=[[hatch, hinge]])
+```
 
 `support.set` pose une pièce sur une surface et enregistre le lien dans le projet. `support.preview` annonce les déplacements et `support.follow` les applique après un changement de forme, de position ou d’orientation du support. Une pièce dont le support a disparu reste en place et figure dans `lost`.
 
@@ -280,7 +287,7 @@ with Client("meshshade-cli.exe") as c:
     c.invoke("scene.save", path="Modules.meshshade")
 ```
 
-`mesh.bevel` accepte aussi des paires d’indices de sommets du maillage de base, par exemple `c.bevel(obj, .005, edges=[(0, 1)], slot=1)` si le deuxième matériau existe. Ne pas combiner `edges` et `angle`. Le congé natif vise les arêtes convexes des volumes fermés. Il raccorde les coins à trois arêtes et les bords réguliers d’une ouverture. Si la coupe risque de traverser une autre surface, réduire le rayon ou modifier la sélection. Pour un angle rentrant complexe, utiliser `mesh.blender_edit` avec `method="bevel"`.
+`mesh.bevel` accepte aussi des paires d’indices de sommets du maillage de base, par exemple `c.bevel(obj, .005, edges=[(0, 1)], slot=1)` si le deuxième matériau existe. Ne pas combiner `edges` et `angle`. Là où la forme ne laisse pas la place, le rayon est réduit et `reduced` indique où. `clamp=False` refuse à la place. `protect`, `protect_boxes` et `protect_zone` gardent des arêtes vives. Le congé natif vise les arêtes convexes des volumes fermés. Il raccorde les coins à trois arêtes et les bords réguliers d’une ouverture. Si la coupe risque de traverser une autre surface, réduire le rayon ou modifier la sélection. Pour un angle rentrant complexe, utiliser `mesh.blender_edit` avec `method="bevel"`.
 
 Dans **Object → Module sockets**, saisir un nom unique par objet, le type, la position locale en mètres, la normale sortante et un axe haut non parallèle. Enregistrer avec **Add socket**. Pour aligner le module actif, choisir une prise enregistrée puis une cible compatible et cliquer sur **Snap module**. Le type doit être identique. Un `plug` et une `socket` se complètent. Une prise `neutral` accepte les deux. Les normales se font face. `turn` tourne le haut autour de la normale cible en degrés et `gap` règle l’écart en mètres.
 

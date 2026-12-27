@@ -3,6 +3,11 @@
     const Json pair_schema{{"type", "array"}, {"minItems", 2}, {"maxItems", 2}, {"items", id_schema}};
     const Json attachment_schema = arguments({{"id", id_schema}, {"name", label}, {"socket", socket_name},
         {"position", vec_schema()}, {"target", id_schema}, {"max_gap", numeric(0, 10000)}, {"max_depth", numeric(0, 10000)}}, {"id"});
+    const Json moving_schema = arguments({{"id", id_schema}, {"group", group_schema},
+        {"parts", {{"type", "array"}, {"minItems", 1}, {"maxItems", 50000}, {"items", {{"type", "integer"}, {"minimum", 0}}},
+                   {"description", "Shell numbers of this object, as listed with parts=true. Omit for the whole object."}}},
+        {"min_clearance", {{"type", "number"}, {"minimum", 0}, {"maximum", 1000}, {"description", "Play it needs, in metres. Default tolerance."}}},
+        {"max_clearance", {{"type", "number"}, {"minimum", 0}, {"maximum", 100000}, {"description", "Farthest it may stand from its nearest neighbour. Default search."}}}}, {});
     read("scene.check_contacts", "Check how placed objects meet: gaps, penetration depth, openings along a joint, doubled surfaces, "
          "floating pieces and lost supports, with positions in world metres. A closed mesh says nothing about its neighbours, "
          "so run this after assembling. attachments name the ends that must touch, sockets included.",
@@ -15,11 +20,14 @@
          {"allow", {{"type", "array"}, {"maxItems", 100000}, {"items", pair_schema}, {"description", "Pairs that overlap on purpose."}}},
          {"ground", {{"type", "number"}, {"minimum", -100000}, {"maximum", 100000}, {"description", "Height that also supports pieces."}}},
          {"attachments", {{"type", "array"}, {"maxItems", 4096}, {"items", attachment_schema}}},
+         {"moving", {{"type", "array"}, {"maxItems", 4096}, {"items", moving_schema}, {"description", "Pieces that must keep play, such as wheels, "
+             "hatches and nozzles. Their play is no longer a gap or a floating piece. Too little of it, a contact or a distant piece is an issue. List hinge pairs in allow."}}},
          {"limit", {{"type", "integer"}, {"minimum", 1}, {"maximum", 4096}, {"description", "Entries per list. Default 64."}}}}, {},
         [this](const Json& params, const cymcp::CallContext& context) {
             const auto scene = snapshot();
             const auto check = [&] { context.cancellation.check(); };
-            const double tolerance = params.value("tolerance", 1e-4), search = std::max(tolerance, params.value("search", .01));
+            const double tolerance = params.value("tolerance", 1e-4);
+            double search = std::max(tolerance, params.value("search", .01));
             const std::size_t limit = params.value("limit", 64u);
             std::set<std::uint64_t> chosen;
             for (const auto& id : params.value("ids", Json::array())) chosen.insert(find_object(scene, Json{{"id", id}}).id);
@@ -48,6 +56,31 @@
                     for (std::uint32_t part = 0; part < list.size(); ++part)
                         units.push_back({object, {list[part], glm::dvec3(object->position) + glm::dvec3(object->array_step) * double(copy)}, copy, part});
                 if (units.size() > 50000) throw Error("ContactLimit", "Too many separate pieces. Check fewer objects, or use parts=false");
+            }
+            // Which moving piece a unit belongs to, if any. Units of one piece move together.
+            struct Moving { double low, high; };
+            std::vector<Moving> moving;
+            std::vector<int> mover(units.size(), -1);
+            for (const auto& item : params.value("moving", Json::array())) {
+                if (item.contains("id") == item.contains("group")) throw Error("Moving", "Give either an object id or a group for each moving piece");
+                if (item.contains("parts") && (!parts || !item.contains("id"))) throw Error("Moving", "Shell numbers need an object id and parts=true");
+                const auto low = item.value("min_clearance", tolerance);
+                search = std::max(search, low);
+                const auto high = item.value("max_clearance", std::max(search, low));
+                if (high < low) throw Error("Moving", "max_clearance is below min_clearance");
+                const auto group = item.contains("group") ? read_group(item.at("group")) : std::string();
+                const auto id = item.contains("id") ? find_object(scene, item).id : 0;
+                const auto chosen_parts = item.value("parts", std::set<std::uint32_t>{});
+                std::size_t count = 0;
+                for (std::size_t i = 0; i < units.size(); ++i) {
+                    const auto& unit = units[i];
+                    if (id ? unit.object->id != id || (!chosen_parts.empty() && !chosen_parts.contains(unit.part)) : !in_group(*unit.object, group)) continue;
+                    if (mover[i] >= 0) throw Error("Moving", unit.object->name + " is listed in two moving pieces");
+                    mover[i] = int(moving.size());
+                    ++count;
+                }
+                if (!count) throw Error("Moving", "A moving piece is not among the checked objects");
+                moving.push_back({low, high});
             }
             const auto place = [](glm::dvec3 p) { return Json::array({p.x, p.y, p.z}); };
             const auto name = [&](const Unit& unit) {
@@ -112,7 +145,7 @@
             // Broken links first, then the widest defects. Near misses inside one connected set come last.
             struct Issue { int rank; double size; Json entry; };
             std::vector<Issue> found;
-            std::size_t touching = 0, gaps = 0, overlaps = 0;
+            std::size_t touching = 0, gaps = 0, overlaps = 0, clearances = 0;
             std::vector<std::uint32_t> parent(units.size());
             for (std::uint32_t i = 0; i < parent.size(); ++i) parent[i] = i;
             const auto root = [&](std::uint32_t i) {
@@ -134,7 +167,22 @@
                 Json entry{{"a", name(a)}, {"b", name(b)}, {"state", !c.joined ? "gap" : c.contained ? "inside" : overlap ? "overlap" : "touch"},
                            {"position", place(c.joined && overlap ? c.detail.depth_at : (c.gap.first + c.gap.second) * .5)}};
                 if (declared) entry["declared"] = true;
-                if (!c.joined) {
+                const auto first = mover[pairs[i].a], second = mover[pairs[i].b];
+                const bool free = first != second && !declared;
+                if (free) {
+                    const auto needed = std::max(first < 0 ? 0 : moving[first].low, second < 0 ? 0 : moving[second].low);
+                    entry["min_clearance_m"] = needed;
+                    if (!c.joined && c.gap.distance >= needed) {
+                        ++clearances;
+                        entry["state"] = "clearance";
+                        entry["gap_m"] = c.gap.distance;
+                    } else {
+                        ++(!c.joined ? gaps : overlap ? overlaps : touching);
+                        if (c.joined) entry["depth_m"] = overlap ? c.detail.depth : 0;
+                        else entry["gap_m"] = c.gap.distance;
+                        report(c.joined ? "blocked" : "clearance", 1, c.joined ? needed + (overlap ? c.detail.depth : 0) : needed - c.gap.distance, entry);
+                    }
+                } else if (!c.joined) {
                     ++gaps;
                     entry["gap_m"] = c.gap.distance;
                     entry["from"] = place(c.gap.first);
@@ -171,6 +219,11 @@
             // Pieces are held by the ground when given, otherwise by the largest connected set.
             std::map<std::uint32_t, std::vector<std::uint32_t>> sets;
             for (std::uint32_t i = 0; i < units.size(); ++i) sets[root(i)].push_back(i);
+            std::map<std::uint32_t, double> near; // Closest neighbour met by each set.
+            for (std::size_t i = 0; i < pairs.size(); ++i) if (contacts[i].found && !contacts[i].joined)
+                for (const auto [own, other] : {std::pair{root(pairs[i].a), root(pairs[i].b)}, std::pair{root(pairs[i].b), root(pairs[i].a)}})
+                    if (own != other) near[own] = std::min(near.try_emplace(own, std::numeric_limits<double>::infinity()).first->second, contacts[i].gap.distance);
+            for (const auto& [key, members] : sets) near.try_emplace(key, std::numeric_limits<double>::infinity());
             std::set<std::uint32_t> held;
             double largest = -1;
             std::uint32_t main = 0;
@@ -186,6 +239,11 @@
             std::size_t floating = 0;
             for (const auto& [key, members] : sets) {
                 if (held.contains(key)) continue;
+                const bool mobile = std::ranges::all_of(members, [&](auto i) { return mover[i] >= 0; });
+                double reach = std::numeric_limits<double>::infinity();
+                if (mobile) for (const auto i : members) reach = std::min(reach, moving[mover[i]].high);
+                // A neighbour within reach was met above.
+                if (mobile && near[key] <= reach) continue;
                 ++floating;
                 if (floating > limit) continue; // The nearest neighbour search is the slow part.
                 Json entry{{"pieces", Json::array()}, {"count", members.size()}};
@@ -213,6 +271,8 @@
                     const auto gap = contact_gap(units[pair.a].shape, units[pair.b].shape, nearest ? nearest->distance : 1e9, 0, check);
                     if (gap && (!nearest || gap->distance < nearest->distance)) { nearest = gap; other = pair.b; }
                 }
+                if (mobile && nearest && nearest->distance <= reach) { --floating; continue; }
+                if (mobile) entry["max_clearance_m"] = reach;
                 if (nearest) {
                     entry["nearest"] = name(units[other]);
                     entry["gap_m"] = nearest->distance;
@@ -292,6 +352,7 @@
                 {"supports", supports}, {"lost_attachments", lost}, {"ok", found.empty()}, {"issue_counts", std::move(counts)}, {"issues", std::move(issues)}, {"contacts", std::move(list)},
                 {"document_stamp", scene.document_stamp}};
             if (!attachments.empty()) result["attachments"] = std::move(attachments);
+            if (!moving.empty()) { result["moving"] = moving.size(); result["clearances"] = clearances; }
             const auto open = std::ranges::count_if(units, [](const Unit& u) { return !u.shape.shape->closed; });
             if (open) result["open_pieces"] = open; // Penetration needs an inside.
             return result;

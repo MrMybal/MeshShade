@@ -67,6 +67,7 @@ Object geometry_copy(const Object& source, std::uint64_t id) {
     result.material=source.material;
     result.extra_materials=source.extra_materials;
     result.sockets=source.sockets;
+    result.layer_names=source.layer_names;
     for (std::size_t i=0;i<result.material_count();++i) result.material_at(i).link.reset();
     return result;
 }

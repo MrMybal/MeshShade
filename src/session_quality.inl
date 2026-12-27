@@ -36,7 +36,7 @@
             auto material=describe_material(mat,false);
             material["maps"]=material.at("textures");
             // These bake diagnostics stay with the document, outside the glTF material.
-            material["maps"].erase("height");
+            if (mat.parallax.depth<=0) material["maps"].erase("height");
             material["maps"].erase("mesh_maps");
             material.erase("textures");
             cymcp::PrivateFile temp("export.tmp","");

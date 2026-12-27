@@ -44,7 +44,7 @@ def verify_levels(app,package):
             view=doc["bufferViews"][accessor["bufferView"]]
             return np.frombuffer(blob,dtype=kind,count=n*accessor["count"],offset=view.get("byteOffset",0)).reshape(-1,n)
         v=get(attrs["POSITION"],3)
-        f=get(prim["indices"],1,"<u4").reshape(-1,3)
+        f=get(prim["indices"],1,{5123:"<u2",5125:"<u4"}[doc["accessors"][prim["indices"]]["componentType"]]).reshape(-1,3)
         uv=get(attrs["TEXCOORD_1"],2)
         assert np.isfinite(uv).all() and uv.min()>=0 and uv.max()<=1
         assert np.isclose(v[:,1].min(),0,atol=.001) and len(f)==level["triangles"]

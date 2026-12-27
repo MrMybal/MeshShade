@@ -29,12 +29,19 @@ BakeFrame reference_frame(const Mesh& mesh) {
     if (mesh.vertices.empty() || mesh.indices.empty())
         throw cymcp::Error("MeshBake", "Select a mesh with UV coordinates");
     auto low = mesh.vertices.front().position, high = low;
+    std::size_t outside = 0;
+    glm::vec2 first(0);
     for (const auto& vertex : mesh.vertices) {
         low = glm::min(low, vertex.position);
         high = glm::max(high, vertex.position);
-        if (glm::any(glm::lessThan(vertex.uv, glm::vec2(0))) || glm::any(glm::greaterThan(vertex.uv, glm::vec2(1))))
-            throw cymcp::Error("MeshBake", "Use a non-overlapping UV layout inside the 0–1 tile");
+        if (glm::any(glm::lessThan(vertex.uv, glm::vec2(0))) || glm::any(glm::greaterThan(vertex.uv, glm::vec2(1)))) {
+            if (!outside++) first = vertex.uv;
+        }
     }
+    if (outside)
+        throw cymcp::Error("MeshBake", std::to_string(outside) + " vertices have UVs outside the 0–1 tile, the first at (" + std::to_string(first.x) +
+            ", " + std::to_string(first.y) + "). A bake needs a layout that never repeats. Add one with mesh.unwrap, on uv1 to keep these UVs, "
+            "then bake with channel=uv1");
     const auto center = (low + high) * 0.5f;
     float radius = 0;
     for (const auto& vertex : mesh.vertices) radius = std::max(radius, glm::length(vertex.position - center));
@@ -204,14 +211,17 @@ struct Transfer {
 
 } // namespace
 
-void bake_shaderixel_maps(const Mesh& mesh, const std::filesystem::path& output, int resolution, int rays,
-                          const cymcp::Cancellation& cancellation) {
+cymcp::Json bake_shaderixel_maps(const Mesh& mesh, const std::filesystem::path& output, int resolution, int rays,
+                                 const cymcp::Cancellation& cancellation, double edge_radius, double ao_distance) {
     if (output.extension() != ".png") throw cymcp::Error("ImageFormat", "Choose a .png mesh-map output");
     cancellation.check();
-    const auto source = convert_mesh(mesh, reference_frame(mesh), {});
+    const auto frame = reference_frame(mesh);
+    const auto source = convert_mesh(mesh, frame, {});
     sx::MeshMapsOptions options;
     options.size = resolution;
     options.aoRays = rays;
+    if (edge_radius > 0) options.edgeWidth = static_cast<float>(edge_radius / frame.radius);
+    if (ao_distance > 0) options.aoDistance = static_cast<float>(ao_distance / frame.radius);
     std::atomic_bool cancelled{};
     auto watch = watch_bake(cancellation, cancelled);
     const auto maps = sx::BakeMeshMaps(source, options, nullptr, &cancelled);
@@ -219,6 +229,7 @@ void bake_shaderixel_maps(const Mesh& mesh, const std::filesystem::path& output,
     cancellation.check();
     if (!maps.ok) throw cymcp::Error("MeshBake", maps.error);
     write_map(output, maps.rgba, maps.size, 4, cancellation);
+    return {{"edge_radius", options.edgeWidth * frame.radius}, {"ao_distance", options.aoDistance * frame.radius}};
 }
 
 // Both inputs are evaluated meshes. Use one low-poly reference frame so
@@ -241,6 +252,8 @@ cymcp::Json bake_high_to_low(const Mesh& low, const Object& source, glm::vec3 of
     options.aoRays = params.value("rays", 16);
     options.front = params.value("front", .05f * frame.radius) / frame.radius;
     options.back = params.value("back", .05f * frame.radius) / frame.radius;
+    if (params.contains("edge_radius")) options.edgeWidth = params.at("edge_radius").get<float>() / frame.radius;
+    if (params.contains("ao_distance")) options.aoDistance = params.at("ao_distance").get<float>() / frame.radius;
     options.padding = params.value("padding", 16);
     options.strictUV = true;
     options.stabilizeNormals=params.value("stabilize_normals",false);
@@ -362,6 +375,7 @@ cymcp::Json bake_high_to_low(const Mesh& low, const Object& source, glm::vec3 of
     return {{"maps", files}, {"miss_mask",mask}, {"resolution", maps.size}, {"texels", maps.texels}, {"misses", maps.misses},
             {"miss_ratio",double(maps.misses)/maps.texels},{"nearest_texels",std::count(recovered.begin(),recovered.end(),1.f)},
             {"front", options.front * frame.radius}, {"back", options.back * frame.radius},
+            {"channel", params.value("channel", "uv")}, {"edge_radius", options.edgeWidth * frame.radius}, {"ao_distance", options.aoDistance * frame.radius},
             {"directx_normal", directx}, {"attached", false}, {"low_triangles", low.indices.size() / 3},
             {"high_triangles", high.indices.size() / 3}};
 }

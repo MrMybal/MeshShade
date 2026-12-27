@@ -44,7 +44,7 @@ set(CYMCP_BUILD_EXAMPLES OFF)
 set(CYMCP_BUILD_TESTS OFF)
 add_subdirectory("${cymcpsdk_SOURCE_DIR}" "${CMAKE_BINARY_DIR}/deps/cymcpsdk" EXCLUDE_FROM_ALL)
 
-add_library(meshshade_sdk STATIC src/animation.cpp src/bim.cpp src/bevel.cpp src/automation.cpp src/boolean.cpp src/contacts.cpp src/native_exchange.cpp src/uv_unwrap.cpp src/revolve.cpp
+add_library(meshshade_sdk STATIC src/animation.cpp src/bim.cpp src/bevel.cpp src/automation.cpp src/boolean.cpp src/exact_cut.cpp src/contacts.cpp src/native_exchange.cpp src/parameter_docs.cpp src/uv_unwrap.cpp src/revolve.cpp
     src/geometry.cpp src/graph.cpp src/graph_operators.cpp src/modifiers.cpp
     src/character_fit.cpp src/cydna_export.cpp src/image.cpp src/morph.cpp src/face.cpp src/face_seat.cpp src/photo.cpp src/photo_fit.cpp src/preview.cpp src/raster.cpp src/smooth_field.cpp src/mesh_file.cpp src/paint.cpp src/physics.cpp src/plugins.cpp src/retopology.cpp src/rig.cpp src/session.cpp src/shaderixel_bake.cpp src/surface.cpp src/surface_report.cpp
     src/textures.cpp src/production.cpp src/topology.cpp src/workflow.cpp src/sweep.cpp src/edge_wear.cpp src/workers.cpp)
@@ -85,6 +85,7 @@ endif()
 
 add_executable(meshshade-cli src/cli.cpp)
 target_link_libraries(meshshade-cli PRIVATE MeshShade::SDK CyMCP::MCP)
+target_compile_definitions(meshshade-cli PRIVATE "MESHSHADE_VERSION=\"${MESHSHADE_VERSION}\"")
 set_target_properties(meshshade-cli PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
 
 if(MESHSHADE_DESKTOP)
@@ -245,6 +246,9 @@ if(BUILD_TESTING)
         add_test(NAME meshshade_assembly_checks
             COMMAND "${Python3_EXECUTABLE}" -B "${PROJECT_SOURCE_DIR}/tests/assembly_checks.py"
                 $<TARGET_FILE:meshshade-cli>)
+        add_test(NAME meshshade_modeling_checks
+            COMMAND "${Python3_EXECUTABLE}" -B "${PROJECT_SOURCE_DIR}/tests/modeling_checks.py"
+                "$<TARGET_FILE:meshshade-cli>")
         add_test(NAME meshshade_ai_images
             COMMAND "${Python3_EXECUTABLE}" -B "${PROJECT_SOURCE_DIR}/tests/ai_images.py"
                 "$<TARGET_FILE:meshshade-cli>")

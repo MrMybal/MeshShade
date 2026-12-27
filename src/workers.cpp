@@ -45,15 +45,21 @@ std::string to_utf8(std::string text) {
 
 Json read_json(const std::filesystem::path& path, std::size_t limit) {
     std::error_code error;
+    const auto name = cymcp::path_utf8(path);
     const auto bytes = std::filesystem::file_size(path, error);
-    if (error || bytes > limit)
-        throw Error("ReadError", "Cannot read file or file exceeds the size limit");
+    if (error) throw Error("ReadError", (std::filesystem::exists(path, error) ? "Cannot read " : "File not found: ") + name);
+    if (bytes > limit)
+        throw Error("FileTooLarge", name + " has " + std::to_string(bytes) + " bytes and the limit is " + std::to_string(limit) + " bytes");
     std::ifstream file(path, std::ios::binary);
     std::string data(static_cast<std::size_t>(bytes), '\0');
     if (!file.read(data.data(), static_cast<std::streamsize>(data.size()))
         || file.peek() != std::char_traits<char>::eof())
-        throw Error("ReadError", "File changed or could not be read");
-    return cymcp::parse_json(data, limit);
+        throw Error("ReadError", "The file changed during the read, or could not be read: " + name);
+    try {
+        return cymcp::parse_json(data, limit);
+    } catch (const Error& problem) {
+        throw Error(problem.code, std::string(problem.what()) + ": " + name);
+    }
 }
 
 void write_json(const std::filesystem::path& path, const Json& value, std::size_t limit) {
@@ -63,7 +69,9 @@ void write_json(const std::filesystem::path& path, const Json& value, std::size_
 void write_bytes(const std::filesystem::path& path, std::string_view data, std::size_t limit) {
     auto temporary = path;
     temporary += "." + cymcp::random_token(16) + ".tmp";
-    if (data.size() > limit) throw Error("WriteError", "File exceeds the size limit");
+    if (data.size() > limit)
+        throw Error("FileTooLarge", "Nothing was written: " + cymcp::path_utf8(path) + " would have " + std::to_string(data.size()) +
+            " bytes, which could not be read back. The limit is " + std::to_string(limit) + " bytes");
     try {
         std::ofstream file(temporary, std::ios::binary | std::ios::trunc);
         file.write(data.data(), static_cast<std::streamsize>(data.size()));

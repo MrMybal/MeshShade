@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "meshshade/session.hpp"
+#include "parameter_docs.hpp"
 #include "organic.hpp"
 #include "meshshade/surface.hpp"
 #include "meshshade/bim.hpp"
@@ -177,7 +178,7 @@ ViewportState apply_view(ViewportState view, const Json& params) {
     if (params.contains("target")) view.target = vector(params.at("target"), -4000000, 4000000);
     if (params.contains("yaw")) view.yaw = number(params.at("yaw"), -100000, 100000);
     if (params.contains("pitch")) view.pitch = number(params.at("pitch"), -1.53f, 1.53f);
-    if (params.contains("distance")) view.distance = number(params.at("distance"), 0.15f, 500);
+    if (params.contains("distance")) view.distance = number(params.at("distance"), closest_view, farthest_view);
     if (params.contains("path_preview")) {
         view.path_preview=params.at("path_preview").get<bool>();
         if (view.path_preview) view.cyveyl_preview=false;
@@ -292,6 +293,17 @@ Mesh material_surface(const Mesh& mesh, std::size_t slot) {
     return result;
 }
 
+// Faces of one material, laid out by the chosen UV channel.
+Mesh bake_surface(const Object& object, std::shared_ptr<const Mesh> mesh, const Json& params) {
+    if (params.value("channel", "uv") == "uv1") {
+        if (mesh->uv1.empty()) throw Error("MeshBake", "This mesh has no UV1. Create it with mesh.unwrap and channel=uv1");
+        auto second = std::make_shared<Mesh>(*mesh);
+        for (std::size_t i = 0; i < second->vertices.size(); ++i) second->vertices[i].uv = second->uv1[i];
+        mesh = second;
+    }
+    return object.material_count() == 1 ? *mesh : material_surface(*mesh, params.value("slot", std::size_t{}));
+}
+
 // Smooth UV seams and baked shapes keep normals that a plain recalculation would not give back.
 bool needs_normals(const Mesh& mesh) {
     Mesh plain;
@@ -389,9 +401,14 @@ std::shared_ptr<const Mesh> read_mesh(const Json& data, BinaryReader* file = nul
     if (data.contains("face_materials")) read_face_materials(*mesh, data.at("face_materials"));
     if (saved) split_cut_quads(*mesh);
     const auto normals = data.find("normals"), corners = data.find("corner_normals");
-    const auto unit_normal = [](const Json& value) {
+    const auto unit_normal = [&](const Json& value, const char* list, std::size_t at, std::size_t vertex) {
         const auto n = vector(value);
-        if (glm::dot(n, n) < 1e-16f) throw Error("InvalidMesh", "Normals must be nonzero");
+        if (glm::dot(n, n) < 1e-16f) {
+            const auto p = mesh->vertices.at(vertex).position;
+            throw Error("InvalidMesh", "Normals must be nonzero: " + std::string(list) + "[" + std::to_string(at) + "] is zero, at vertex " +
+                std::to_string(vertex) + " (" + std::to_string(p.x) + ", " + std::to_string(p.y) + ", " + std::to_string(p.z) +
+                "). Leave the normals out to have them computed");
+        }
         return glm::normalize(n);
     };
     if (normals != data.end()) {
@@ -400,7 +417,7 @@ std::shared_ptr<const Mesh> read_mesh(const Json& data, BinaryReader* file = nul
             throw Error("InvalidMesh", "Expected one normal per position");
         mesh->custom_normals = !data.value("computed_normals", false);
         for (std::size_t i = 0; i < positions.size(); ++i) {
-            const auto normal = unit_normal(normals->at(i));
+            const auto normal = unit_normal(normals->at(i), "normals", i, i);
             mesh->vertices[i].normal = mesh->custom_normals ? normal : vector(normals->at(i));
         }
     } else calculate_normals(*mesh);
@@ -422,7 +439,7 @@ std::shared_ptr<const Mesh> read_mesh(const Json& data, BinaryReader* file = nul
             const bool quad = mesh->face_width(face) == 6;
             for (int c = 0; c < (quad ? 4 : 3); ++c) {
                 auto& v = mesh->indices[index + (c == 3 ? 5 : c)];
-                const auto n = corners != data.end() ? unit_normal(corners->at(cursor)) : mesh->vertices[v].normal;
+                const auto n = corners != data.end() ? unit_normal(corners->at(cursor), "corner_normals", cursor, v) : mesh->vertices[v].normal;
                 const auto color = corner_colors != data.end() ? rgba(corner_colors->at(cursor)) : glm::vec4(0);
                 ++cursor;
                 auto [it, inserted] = splits.try_emplace({v, {n.x,n.y,n.z,color.r,color.g,color.b,color.a}}, v);
@@ -509,6 +526,7 @@ Json export_meshes(const Scene& scene, std::uint64_t selected, const std::filesy
         const auto original = sharable ? written.find(geometry) : written.end();
         auto entry = original != written.end() ? Json{{"linked", original->second}} : mesh_json(*mesh, true);
         if (sharable) written.try_emplace(geometry, objects.size());
+        if (!object.layer_names.empty() && !entry.contains("linked")) entry["layer_names"] = object.layer_names;
         if (targets) entry["morphs"] = describe_morphs(object, true);
         if (fbx) for (const auto& socket : object.sockets) {
             const auto pose = socket_info(object, socket, true);
@@ -542,6 +560,8 @@ Json export_meshes(const Scene& scene, std::uint64_t selected, const std::filesy
             Json value{{"color", array(mat.color)}, {"roughness", mat.roughness}, {"metallic", mat.metallic}};
             if (!mat.name.empty()) value["name"] = mat.name;
             if (object.decal) value["decal_opacity"]=object.decal->opacity;
+            if (mat.textures && mat.texture_files && mat.texture_files->contains("height"))
+                value["parallax"] = {{"depth", mat.parallax.depth}, {"min_steps", mat.parallax.min_steps}, {"max_steps", mat.parallax.max_steps}};
             if (mat.textures) value["maps"] = mat.textures->files;
             else if (mat.texture_files && !glb) value["missing_textures"] = true;
             if (glb && mat.gltf && mat.gltf->contains("extras") && mat.gltf->at("extras").is_object() &&
@@ -612,7 +632,7 @@ Json export_meshes(const Scene& scene, std::uint64_t selected, const std::filesy
                 objects.push_back(entry);
                 if (sharable && !copy && !entry.contains("linked")) {
                     for (const auto* key : {"positions", "normals", "indices", "uv", "uv1", "uv2", "uv3", "colors", "mask",
-                                            "vertex_wear", "face_materials", "face_sizes"}) entry.erase(key);
+                                            "vertex_wear", "face_materials", "face_sizes", "layer_names"}) entry.erase(key);
                     entry["linked"] = objects.size() - 1;
                 }
             }
@@ -624,6 +644,27 @@ Json export_meshes(const Scene& scene, std::uint64_t selected, const std::filesy
 
 Material read_material(const Json& material);
 
+// UV and colour layers have fixed keys here. Their names come from the source file and go back to the exported one.
+const Json layer_names_schema{{"type", "object"}, {"additionalProperties", false}, {"properties", [] {
+    Json fields = Json::object();
+    for (const auto* key : {"uv", "uv1", "uv2", "uv3", "colors"}) fields[key] = {{"type", "string"}, {"minLength", 1}, {"maxLength", 128}};
+    return fields;
+}()}};
+void read_layer_names(Object& object, const Json& entry) {
+    if (!entry.contains("layer_names")) return;
+    cymcp::validate(entry.at("layer_names"), layer_names_schema);
+    object.layer_names = entry.at("layer_names").get<std::map<std::string, std::string>>();
+}
+
+// Say which of the two causes applies, and what to do about it.
+void check_import_count(const Json& entries, std::size_t present) {
+    if (!entries.is_array() || entries.empty())
+        throw Error("NoMesh", "The file has no mesh to import. Check that its objects hold faces and are linked to a scene");
+    if (entries.size() + present > max_objects)
+        throw Error("SceneLimit", "The file has " + std::to_string(entries.size()) + " objects and the scene " + std::to_string(present) +
+            ". The limit is " + std::to_string(max_objects) + " objects. Join parts before the import, or split the file");
+}
+
 Object imported_mesh(const Json& entry, std::string source) {
     Object object;
     object.name = entry.at("name").get<std::string>();
@@ -632,6 +673,7 @@ Object imported_mesh(const Json& entry, std::string source) {
     if (entry.contains("position")) object.position = vector(entry.at("position"));
     if (entry.contains("dimensions")) object.dimensions = vector(entry.at("dimensions"), 0.001f, 10000);
     if (entry.contains("bim")) object.design = std::make_shared<Json>(entry.at("bim"));
+    read_layer_names(object, entry);
     if (entry.contains("material")) object.material = read_material(entry.at("material"));
     if (entry.contains("extra_materials"))
         for (const auto& value : entry.at("extra_materials")) object.extra_materials.push_back(read_material(value));
@@ -656,6 +698,7 @@ Json arguments(Json props, std::vector<std::string> required) {
 #include "session_sockets.inl"
 #include "session_instances.inl"
 #include "session_coating.inl"
+#include "session_relief.inl"
 #include "session_decals.inl"
 #include "session_faces.inl"
 #include "session_measure.inl"
@@ -715,18 +758,6 @@ void apply_sculpt_edit(Object& object, std::shared_ptr<const Mesh> edited, bool 
 }
 
 #include "session_morph_io.inl"
-
-const Json pom_steps{{"type","integer"},{"minimum",1},{"maximum",128}};
-const Json pom_fields{{"depth",numeric(0,.25f)},{"min_steps",pom_steps},{"max_steps",pom_steps}};
-void set_parallax(Material& mat,const Json& data) {
-    auto& p=mat.parallax;
-    p.depth=data.value("depth",p.depth);
-    p.min_steps=data.value("min_steps",p.min_steps);
-    p.max_steps=data.value("max_steps",p.max_steps);
-    if (p.min_steps>p.max_steps) throw Error("Parallax","Minimum steps exceed maximum steps");
-    if (p.depth>0 && (!mat.texture_files || !mat.texture_files->contains("height")))
-        throw Error("Parallax","Load a linear height PNG for this material slot");
-}
 
 Material read_material(const Json& material) {
     Material mat;
@@ -812,6 +843,7 @@ Json describe(const Object& object, bool include_mesh = false, BinaryWriter* fil
              {"array_count", object.array_count}, {"array_step", array(object.array_step)},
              {"material", describe_material(object.material, include_mesh)}};
     if (!object.group.empty()) out["group"] = object.group;
+    if (!object.layer_names.empty()) out["layer_names"] = object.layer_names;
     if (is_primitive(object.source)) {
         if (object.segments) out["segments"] = object.segments;
         if (object.rings) out["rings"] = object.rings;
@@ -1094,6 +1126,7 @@ Scene load_scene(const Json& data, std::uint64_t& next_id, BinaryReader* file = 
         }
         if (entry.contains("support")) object.support = read_support(entry.at("support"));
         if (entry.contains("group")) object.group = read_group(entry.at("group"));
+        read_layer_names(object, entry);
         cymcp::validate(entry.at("id"), id_schema);
         object.id = entry.at("id").get<std::uint64_t>();
         object.visible = entry.value("visible", true);
@@ -1248,7 +1281,7 @@ bool same_document(const Scene& first, const Scene& second) {
     return first.connections==second.connections && first.physics == second.physics && first.retopology == second.retopology &&
         first.animation == second.animation && first.sky == second.sky && first.lights == second.lights &&
         std::ranges::equal(first.objects, second.objects, [](const Object& a, const Object& b) {
-            return a.group==b.group && a.support==b.support && a.segments==b.segments && a.rings==b.rings && a.seamless==b.seamless && a.material.gltf==b.material.gltf && a.lod_of==b.lod_of && a.lod_distance==b.lod_distance && a.instance_of==b.instance_of && a.sockets == b.sockets && a.id == b.id && a.name == b.name && a.source == b.source && a.design == b.design &&
+            return a.group==b.group && a.layer_names==b.layer_names && a.support==b.support && a.segments==b.segments && a.rings==b.rings && a.seamless==b.seamless && a.material.gltf==b.material.gltf && a.lod_of==b.lod_of && a.lod_distance==b.lod_distance && a.instance_of==b.instance_of && a.sockets == b.sockets && a.id == b.id && a.name == b.name && a.source == b.source && a.design == b.design &&
                 a.dimensions == b.dimensions && a.sculpt_levels == b.sculpt_levels &&
                 a.sculpt_level == b.sculpt_level && a.material.name == b.material.name && a.material.texture_files == b.material.texture_files &&
                 a.material.paint == b.material.paint && a.body == b.body && a.keys == b.keys && a.rig == b.rig &&
@@ -1272,8 +1305,7 @@ std::vector<Object> import_blender(const std::filesystem::path& resources, const
         {{"action", "import"}, {"path", cymcp::path_utf8(source)}, {"animation", false},
          {"image_directory", cymcp::path_utf8(images)}}, context, executable);
     const auto& entries = data.at("objects");
-    if (!entries.is_array() || entries.empty() || entries.size() > max_objects)
-        throw Error("InvalidMesh", "No compatible Blender meshes, or scene object limit exceeded");
+    check_import_count(entries, 0);
     warnings = data.value("warnings", Json::array());
     std::vector<Object> objects;
     for (const auto& entry : entries) objects.push_back(imported_mesh(entry, "mesh"));
@@ -1478,6 +1510,19 @@ std::uint64_t Session::write_document(const Scene& scene, const ViewportState& v
 }
 
 void ToolRegistry::add(cymcp::Operation operation) {
+    describe_parameters(operation.name, operation.input_schema);
+    if (!operation.schema_validation) {
+        static const auto checks = std::make_shared<const cymcp::SchemaValidation>(cymcp::SchemaValidation{cymcp::check_schema,
+            [](const Json& value, const Json& schema) {
+                try {
+                    cymcp::validate(value, schema);
+                } catch (const Error& error) {
+                    if (error.code != "InvalidParameters") throw;
+                    throw Error(error.code, explain_rejection(error.what(), value, schema), error.provider_code);
+                }
+            }});
+        operation.schema_validation = checks;
+    }
     operation.handler = [handler = std::move(operation.handler)](const Json& params, const cymcp::CallContext& context) {
         try {
             return handler(params, context);
@@ -1780,7 +1825,7 @@ void Session::register_tools() {
         [this](const Json&, const auto&) { return describe_view(viewport()); });
     add("view.set", "Set camera orbit in radians and metres, or switch Vulkan preview mode.", false,
         {{"target", vec_schema(-4000000, 4000000)}, {"yaw", numeric(-100000, 100000)},
-         {"pitch", numeric(-1.53f, 1.53f)}, {"distance", numeric(0.15f, 500)},
+         {"pitch", numeric(-1.53f, 1.53f)}, {"distance", numeric(closest_view, farthest_view)},
          {"path_preview", {{"type", "boolean"}}}, {"cyveyl_preview", {{"type", "boolean"}}},
          {"photo", {{"type", {"object", "null"}}, {"required", {"id", "view"}}, {"additionalProperties", false}, {"properties",
              {{"id", id_schema}, {"view", photo_name_schema}, {"mode", photo_modes}, {"opacity", numeric(0, 1)}, {"zoom", numeric(1, 64)},
@@ -1823,8 +1868,12 @@ void Session::register_tools() {
                 "Only path and cyveyl_rt support denoising." : "Only path supports denoising."}}},
              {"animation_frame", animation_frame_schema}, {"view", {{"type", "object"}}}};
         if (render_cyveyl)
+        {
             render_fields["bounces"] = {{"type", "integer"}, {"minimum", 1}, {"maximum", 8},
                                          {"description", "Cyveyl only. Maximum light path depth."}};
+            render_fields["tone"] = {{"enum", {"aces", "agx"}}, {"description", "Cyveyl only. Display curve. Default aces, the one of path and "
+                                      "raster. agx lifts dark tones and holds back bright ones."}};
+        }
         render_fields["isolate"]=id_schema;
         render_fields["frame_isolated"]={{"type","boolean"}};
         render_fields["fit"]={{"type","boolean"},{"description","Aim at the visible objects and choose the distance, keeping yaw and pitch."}};
@@ -1839,8 +1888,8 @@ void Session::register_tools() {
                 const bool external = mode == "cyveyl_rt" || mode == "cyveyl_pt";
                 if (external && (!render_cyveyl || params.value("ray_backend", "auto") == "software"))
                     throw Error("RenderMode", "Cyveyl needs the optional renderer and a hardware ray-query device");
-                if (!external && params.contains("bounces"))
-                    throw Error("RenderMode", "Only Cyveyl exposes a configurable bounce count");
+                if (!external && (params.contains("bounces") || params.contains("tone")))
+                    throw Error("RenderMode", "Only Cyveyl exposes a bounce count and a display curve");
                 if (params.value("denoise", false) && (mode == "raster" || mode == "cyveyl_pt"))
                     throw Error("RenderMode", "Denoising is available with path and cyveyl_rt");
                 Scene document;
@@ -1868,7 +1917,7 @@ void Session::register_tools() {
                         hi+=glm::max(last,vec3(0));
                         lo+=glm::min(last,vec3(0));
                         camera.target=subject.position+(lo+hi)*.5f;
-                        camera.distance=std::clamp(glm::length(hi-lo)*1.75f,.25f,500.f);
+                        camera.distance=std::clamp(glm::length(hi-lo)*1.75f,closest_view,farthest_view);
                     }
                     for (auto& obj:document.objects) obj.visible=obj.id==id;
                     document.selected=0;
@@ -2128,7 +2177,7 @@ void Session::register_tools() {
          {"corner_normals", {{"type", "array"}, {"minItems", 3}, {"maxItems", mesh_index_limit}, {"items", vec_schema()}}},
          {"uv", {{"type", "array"}, {"minItems", 3}, {"maxItems", mesh_vertex_limit}, {"items",
             {{"type", "array"}, {"items", numeric(-100000, 100000)}, {"minItems", 2}, {"maxItems", 2}}}}},
-         {"position", vec_schema()},
+         {"position", vec_schema()}, {"layer_names", layer_names_schema},
          {"materials", {{"type", "array"}, {"minItems", 1}, {"items", material_fields}}},
          {"face_materials", {{"type", "array"}, {"minItems", 1}, {"maxItems", mesh_index_limit / 3},
                              {"items", slot_schema}}},
@@ -2142,6 +2191,7 @@ void Session::register_tools() {
         object.name = params.at("name").get<std::string>();
         object.source = "mesh";
         object.mesh = read_mesh(params);
+        read_layer_names(object, params);
         if (params.contains("materials")) {
             const auto& materials = params.at("materials");
             object.material = make_material(materials.at(0));
@@ -2397,7 +2447,8 @@ void Session::register_tools() {
         });
     const auto coating_inputs = arguments({{"Patina", path_schema}, {"Deposit", path_schema},
         {"DetailNormal", path_schema}}, {"Patina", "Deposit", "DetailNormal"});
-    add("material.shaderixel_import", "Load a Shaderixel layer JSON, SXL coating or a MeshShade coating preset.", false,
+    add("material.shaderixel_import", "Load a Shaderixel material (.sxmat.json or .sxdecal.json, with its images, height map and parallax), "
+        "layer JSON, SXL coating or a MeshShade coating preset. The result lists what could not be taken over in warnings.", false,
         {{"id", id_schema}, {"slot", slot_schema}, {"path", path_schema}, {"parent", path_schema},
          {"textures", coating_inputs}, {"live", {{"type", "boolean"}}}}, {"id"},
         [this](const Json& params, const auto&) {
@@ -2406,6 +2457,35 @@ void Session::register_tools() {
             const bool sxl = path.extension() == ".sxl" || path.extension() == ".SXL";
             auto spec = sxl ? Json{{"parameters", sxl_parameters(path)}} : read_json(path, 1024 * 1024);
             Material material;
+            if (const auto profile = sxl ? std::nullopt : read_surface_profile(path, spec)) {
+                if (params.value("live", false)) throw Error("InvalidMaterial", "Select an SXL coating for a live link");
+                if (!profile->maps.contains("base_color") && !profile->maps.contains("normal") && !profile->maps.contains("orm"))
+                    throw Error("TextureRead", "The profile lists no PBR image: " + cymcp::path_utf8(path));
+                const auto textures = load_textures(profile->maps);
+                std::lock_guard lock(mutex_);
+                Scene next = scene_;
+                auto& object = find_object(next, params);
+                auto& mat = target_material(object, params);
+                mat.link.reset();
+                mat.coating.reset();
+                mat.shaderixel.reset();
+                mat.unpainted_textures = textures;
+                mat.texture_files = std::make_shared<Json>(profile->maps);
+                if (mat.gltf && mat.gltf->contains("bindings")) {
+                    auto meta = *mat.gltf;
+                    meta.erase("bindings");
+                    mat.gltf = std::make_shared<Json>(std::move(meta));
+                }
+                if (profile->maps.contains("base_color")) mat.color = vec3{1};
+                if (profile->maps.contains("orm")) mat.roughness = mat.metallic = 1;
+                mat.parallax = {};
+                if (!profile->parallax.is_null()) set_parallax(mat, profile->parallax);
+                compose_paint(mat);
+                auto result = describe(object);
+                result["warnings"] = profile->warnings;
+                commit(std::move(next));
+                return result;
+            }
             if (sxl || spec.contains("parameters")) {
                 if (params.contains("textures")) spec["textures"] = params.at("textures");
                 if (params.contains("parent")) spec["parent"] = params.at("parent");
@@ -2549,6 +2629,7 @@ void Session::register_tools() {
             commit(std::move(next));
             return result;
         });
+#include "session_material_audit.inl"
     auto controls=pom_fields;
     controls["id"]=id_schema;
     controls["slot"]=slot_schema;
@@ -2584,10 +2665,17 @@ void Session::register_tools() {
             compose_paint(mat);
             return describe(object);
         });
+    const Json bake_channel{{"enum", {"uv", "uv1"}}, {"description", "UV channel that lays out the baked images. Default uv. "
+        "Use uv1 for a lightmap layout when the first channel repeats. Its images are not attached."}};
+    const Json edge_radius{{"type", "number"}, {"minimum", 1e-6}, {"maximum", 100000}, {"description", "How far convexity and concavity spread "
+        "from an edge, in metres. Reduce it around screws and small fillets. Default a fraction of the object radius, given in the result."}};
+    const Json ao_distance{{"type", "number"}, {"minimum", 1e-6}, {"maximum", 100000}, {"description", "Longest distance at which a surface "
+        "shades another one, in metres. Default a fraction of the object radius, given in the result."}};
     add("material.bake_high_to_low",
         "Project a detailed mesh onto the low object's UVs. Front and back are cage distances in metres. "
         "Writes normal, curvature, AO, thickness, height and packed Shaderixel PNGs into a new or empty directory.",
         false, {{"high", id_schema}, {"low", id_schema}, {"slot", slot_schema}, {"directory", path_schema},
+                {"channel", bake_channel}, {"edge_radius", edge_radius}, {"ao_distance", ao_distance},
                 {"resolution", {{"type", "integer"}, {"minimum", 64}, {"maximum", 8192}}},
                 {"rays", {{"type", "integer"}, {"minimum", 4}, {"maximum", 96}}},
                 {"padding", {{"type", "integer"}, {"minimum", 2}, {"maximum", 128}}},
@@ -2611,14 +2699,15 @@ void Session::register_tools() {
             if (params.value("transfer_material",false) && params.value("attach",false) &&
                 (original.coating || original.link || original.paint))
                 throw Error("MeshBake","Choose an unpainted, unlinked target or bake with attach=false");
-            const auto& surface = *effective_mesh(low);
+            const auto surface = effective_mesh(low);
             const auto directory = std::filesystem::absolute(path_of(params.at("directory")));
             const auto bake = [&](const Mesh& mesh) {
                 return bake_high_to_low(mesh, high, high.position - low.position,
                                         directory, params, context.cancellation);
             };
-            auto result = low.material_count() == 1 ? bake(surface)
-                : bake(material_surface(surface, params.value("slot", std::size_t{})));
+            if (params.value("attach", false) && params.value("channel", "uv") == "uv1")
+                throw Error("MeshBake", "Materials read their textures through the first UV channel. Bake UV1 with attach=false");
+            auto result = bake(bake_surface(low, surface, params));
             if (!params.value("attach", false)) return result;
             if (result.at("miss_ratio").get<double>()>params.value("max_miss_ratio",1.)) {
                 result["reason"]="coverage";
@@ -2658,8 +2747,9 @@ void Session::register_tools() {
             result["attached"] = true;
             return result;
         });
-    add("material.shaderixel_bake", "Bake Shaderixel AO, convexity, concavity and thickness to a packed PNG.",
-        false, {{"id", id_schema}, {"slot", slot_schema}, {"path", path_schema}, {"attach", {{"type", "boolean"}}},
+    add("material.shaderixel_bake", "Bake Shaderixel AO, convexity, concavity and thickness to a packed PNG. The first row of the image is the top, "
+        "where v is 1. One is an open surface in red, a sharp edge in green, a groove in blue and a thin wall in alpha.",
+        false, {{"id", id_schema}, {"channel", bake_channel}, {"edge_radius", edge_radius}, {"ao_distance", ao_distance}, {"slot", slot_schema}, {"path", path_schema}, {"attach", {{"type", "boolean"}}},
                 {"resolution", {{"type", "integer"}, {"minimum", 64}, {"maximum", 8192}}},
                 {"rays", {{"type", "integer"}, {"minimum", 4}, {"maximum", 96}}}}, {"id", "path"},
         [this](const Json& params, const cymcp::CallContext& context) {
@@ -2670,12 +2760,14 @@ void Session::register_tools() {
             const auto output = cymcp::path_utf8(file);
             const auto resolution = params.value("resolution", 512);
             const auto rays = params.value("rays", 24);
-            if (source.material_count() == 1) bake_shaderixel_maps(*source.mesh, file, resolution, rays, context.cancellation);
-            else bake_shaderixel_maps(material_surface(*source.mesh, params.value("slot", std::size_t{})),
-                                      file, resolution, rays, context.cancellation);
-            auto result = Json{{"path", output}, {"resolution", resolution}, {"attached", false},
-                {"rgba", {"occlusion", "convexity", "concavity", "thickness"}}};
-            if (!params.value("attach", true)) return result;
+            const bool second = params.value("channel", "uv") == "uv1";
+            if (second && params.value("attach", false))
+                throw Error("MeshBake", "Materials read their textures through the first UV channel. Bake UV1 with attach=false");
+            auto result = bake_shaderixel_maps(bake_surface(source, source.mesh, params), file, resolution, rays, context.cancellation,
+                params.value("edge_radius", 0.), params.value("ao_distance", 0.));
+            result.update(Json{{"path", output}, {"resolution", resolution}, {"attached", false},
+                {"rgba", {"occlusion", "convexity", "concavity", "thickness"}}, {"first_row", "top"}});
+            if (!params.value("attach", !second)) return result;
             auto files = original.texture_files ? *original.texture_files : Json::object();
             files["mesh_maps"] = output;
             auto textures = load_textures(files);
@@ -3021,6 +3113,8 @@ void Session::register_engineering() {
             import_fields["animation"] = {{"type", "boolean"}};
             import_fields["clip"] = {{"type", "string"}, {"minLength", 1}, {"maxLength", 256},
                 {"description", "Animation to import. The first one by default. The others are listed in warnings."}};
+            import_fields["vertex_colors"] = {{"enum", {"linear", "srgb"}}, {"description", "Encoding of the vertex colours of an FBX, which "
+                "the file does not state. Default linear, for masks and MeshShade files. Use srgb for a file written with Blender's default settings."}};
         }
         add(ifc ? "architecture.import_ifc" : "scene.import_file",
             ifc ? "Import IFC model geometry and entity identities." : "Import mesh and skeletal animation from BLEND, glTF or FBX, or static mesh from OBJ, STL and PLY.",
@@ -3033,6 +3127,7 @@ void Session::register_engineering() {
                 if (!ifc) {
                     request["animation"] = params.value("animation", true);
                     if (params.contains("clip")) request["clip"] = params.at("clip");
+                    if (params.contains("vertex_colors")) request["vertex_colors"] = params.at("vertex_colors");
                     std::lock_guard lock(mutex_);
                     if (!exchange_assets_) exchange_assets_ = std::make_shared<cymcp::PrivateFile>("images", "");
                     request["image_directory"] = cymcp::path_utf8(exchange_assets_->path().parent_path());
@@ -3040,15 +3135,13 @@ void Session::register_engineering() {
                 const auto result = run_worker(resources_, ifc ? "engineering_worker.py" : "blender_tools.py",
                     request, context, blender);
                 const auto& entries = result.at("objects");
-                if (!entries.is_array() || entries.empty() || entries.size() > max_objects)
-                    throw Error("InvalidMesh", "No compatible mesh objects or object limit exceeded");
+                check_import_count(entries, 0);
                 std::vector<Object> imported;
                 for (const auto& entry : entries) imported.push_back(imported_mesh(entry, ifc ? "bim" : "mesh"));
                 context.cancellation.check();
                 std::lock_guard lock(mutex_);
                 auto next = scene_;
-                if (next.objects.size() + imported.size() > max_objects)
-                    throw Error("SceneLimit", "Object limit reached");
+                check_import_count(entries, next.objects.size());
                 if (result.contains("timeline")) {
                     const auto& incoming = result.at("timeline");
                     const auto first = animation_integer(incoming.at("first"), 1, animation_limit);
@@ -3153,6 +3246,21 @@ void Session::register_engineering() {
                 }
                 auto result = run_worker(resources_, ifc ? "engineering_worker.py" : "blender_tools.py", request, context, blender);
                 if (!ifc) result["blender"] = cymcp::path_utf8(blender);
+                if (!ifc && !gltf) {
+                    std::set<std::string> lost;
+                    for (const auto& object : scene.objects) {
+                        if (selected ? object.id != selected : !object.visible && !params.value("include_hidden", false)) continue;
+                        for (std::size_t slot = 0; slot < object.material_count(); ++slot)
+                            if (const auto& mat = object.material_at(slot); mat.parallax.depth > 0)
+                                lost.insert(mat.name.empty() ? object.name + " / slot " + std::to_string(slot) : mat.name);
+                    }
+                    if (!lost.empty()) {
+                        std::string names;
+                        for (const auto& name : lost) names += (names.empty() ? "" : ", ") + name;
+                        if (!result.contains("warnings") || !result.at("warnings").is_array()) result["warnings"] = Json::array();
+                        result["warnings"].push_back("This format carries no parallax. Rebuild the relief from the height map of: " + names);
+                    }
+                }
                 return result;
             });
     }
@@ -3434,9 +3542,14 @@ void Session::register_modeling() {
             object.design = std::make_shared<Json>(std::move(graph));
             return describe(object);
          });
-    edit("mesh.bevel","Round selected vertex-pair edges or convex edges at an angle threshold. Radius in metres.",
+    edit("mesh.bevel","Round selected vertex-pair edges or convex edges at an angle threshold. Radius in metres. "
+         "Edges can stay sharp by pair, box or zone. Reports the radius obtained and where it had to shrink.",
         {{"id",id_schema},{"edges",edge_list},{"radius",numeric(1e-6f,10000)},{"angle",numeric(0,180)},
          {"segments",{{"type","integer"},{"minimum",1},{"maximum",32}}},{"slot",slot_schema},
+         {"protect",edge_list},
+         {"protect_boxes",{{"type","array"},{"minItems",1},{"maxItems",4096},
+             {"items",arguments({{"min",vec_schema()},{"max",vec_schema()}},{"min","max"})}}},
+         {"protect_zone",{{"type","string"},{"minLength",1},{"maxLength",64}}},
          {"adaptive",{{"type","boolean"}}},{"clamp",{{"type","boolean"}}},{"smooth",{{"type","boolean"}}}},{"id","radius"},
         [](Scene& scene,const Json& p) {
             auto& obj=find_object(scene,p);
@@ -3450,6 +3563,20 @@ void Session::register_modeling() {
             }
             auto edges=p.value("edges",std::vector<std::array<std::uint32_t,2>>{});
             const double radius=p.at("radius").get<double>();
+            const auto protect=p.value("protect",std::vector<std::array<std::uint32_t,2>>{});
+            std::vector<unsigned char> held;
+            if (p.contains("protect_boxes") || p.contains("protect_zone")) held.resize(obj.mesh->vertices.size());
+            for (const auto& box:p.value("protect_boxes",Json::array())) {
+                const auto low=vector(box.at("min")),high=vector(box.at("max"));
+                for (std::size_t i=0;i<held.size();++i) {
+                    const auto at=obj.mesh->vertices[i].position;
+                    if (glm::all(glm::greaterThanEqual(at,low)) && glm::all(glm::lessThanEqual(at,high))) held[i]=1;
+                }
+            }
+            if (p.contains("protect_zone")) {
+                const auto weights=zone_weights(find_zone(obj,p.at("protect_zone")),held.size());
+                for (std::size_t i=0;i<held.size();++i) if (weights[i]>=.5f) held[i]=1;
+            }
             BevelResult bevel;
             int attempts=0;
             try {
@@ -3457,7 +3584,7 @@ void Session::register_modeling() {
                 for (;;) {
                     ++attempts;
                     bevel=bevel_mesh(*obj.mesh,obj.scale,trial,p.value("segments",4u),p.value("angle",30.),
-                                     edges,p.value("clamp",true),p.value("smooth",true),slot);
+                                     edges,p.value("clamp",true),p.value("smooth",true),slot,{protect,held});
                     if (!p.value("adaptive",false)) break;
                     const auto check=analyze_topology(bevel.mesh,Json{{"limit",4},{"intersections",true}},{}).at("welded");
                     if (check.at("self_intersections")==0 && check.at("degenerate_triangles")==0 &&
@@ -3476,7 +3603,20 @@ void Session::register_modeling() {
             if (!obj.mesh->colors.empty() || !obj.mesh->uv1.empty())
                 result["attribute_transfer"]="nearest_surface";
             result["radius"]=bevel.radius;
+            result["radius_max"]=bevel.largest;
             result["clamped"]=bevel.radius<radius;
+            result["protected_edges"]=bevel.kept;
+            if (!bevel.limits.empty()) {
+                auto list=Json::array();
+                for (const auto& limit:bevel.limits) {
+                    if (list.size()==64) break;
+                    list.push_back({{"edge",limit.edge},{"position",array(limit.position)},
+                                    {"allowed",limit.allowed},{"radius",limit.radius}});
+                }
+                result["reduced_edges"]=bevel.limits.size();
+                locate_samples(obj,list);
+                result["reduced"]=std::move(list);
+            }
             return result;
         });
     edit("mesh.bake", "Convert a parametric, CAD, BIM or graph object to an editable triangle mesh.",

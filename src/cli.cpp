@@ -17,9 +17,11 @@ int run(const std::vector<std::string>& args, const std::filesystem::path& execu
     try {
         meshshade::Session session(executable.parent_path() / "resources");
         const auto& tools = session.tools();
-        if (args.empty() || args[0] == "--help") {
-            std::cout << "MeshShade CLI\n"
-                         "  describe [--tools PROFILE]\n  invoke TOOL [JSON]\n  jsonl\n  mcp [--tools PROFILE]\n"
+        if (args.size() == 1 && (args[0] == "--version" || args[0] == "version")) {
+            std::cout << "MeshShade " MESHSHADE_VERSION "\n";
+        } else if (args.empty() || args[0] == "--help") {
+            std::cout << "MeshShade " MESHSHADE_VERSION " CLI\n"
+                         "  --version\n  describe [--tools PROFILE]\n  invoke TOOL [JSON]\n  jsonl\n  mcp [--tools PROFILE]\n"
                          "Tool profiles:";
             for (const auto profile : meshshade::tool_profile_names()) std::cout << ' ' << profile;
             std::cout << '\n';

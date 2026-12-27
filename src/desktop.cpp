@@ -228,7 +228,7 @@ struct Camera : ViewportState {
         const vec3 eye = target + distance * vec3{
             std::cos(yaw) * std::cos(pitch), std::sin(yaw) * std::cos(pitch), std::sin(pitch)};
         // Reversed depth: one at the near plane, zero at the far plane.
-        auto projection = glm::perspectiveRH_ZO(glm::radians(37.0f), aspect, 1500.0f, 0.02f);
+        auto projection = glm::perspectiveRH_ZO(glm::radians(37.0f), aspect, 1500.0f, std::min(.02f, distance * .1f));
         projection[1][1] *= -1;
         return {eye, projection * glm::lookAtRH(eye, target, vec3(0, 0, 1))};
     }
@@ -253,7 +253,7 @@ struct Camera : ViewportState {
         low += glm::min(last, vec3(0));
         high += glm::max(last, vec3(0));
         target = object->position + (low + high) * 0.5f;
-        distance = std::clamp(glm::length(high - low) * 1.33f, 0.25f, 500.0f);
+        distance = std::clamp(glm::length(high - low) * 1.33f, closest_view, farthest_view);
     }
 };
 
@@ -1489,7 +1489,7 @@ struct Editor {
             const auto up = glm::cross(side, forward);
             orbit.target += (up * io.MouseDelta.y - side * io.MouseDelta.x) * (orbit.distance * 0.0018f);
         }
-        if (over && !moving && !photo) orbit.distance = std::clamp(orbit.distance * std::exp(-io.MouseWheel * 0.14f), 0.15f, 500.f);
+        if (over && !moving && !photo) orbit.distance = std::clamp(orbit.distance * std::exp(-io.MouseWheel * 0.14f), closest_view, farthest_view);
         if (!moving && !io.KeyCtrl && !io.WantTextInput && !ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopupId) &&
             ImGui::IsKeyPressed(ImGuiKey_F)) orbit.frame(selection);
         save_camera(before);

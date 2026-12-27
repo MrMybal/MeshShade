@@ -242,6 +242,7 @@ def prepare_import(source, folder, assets, clip=None, convert=None):
     for i, mat in enumerate(doc.get("materials", [])):
         label = f"{source.name} / slot {i} ({mat.get('name', 'unnamed')})"
         key = f"MSlot_{i:08d}"
+        relief = take_relief(mat)
         pbr = mat.get("pbrMetallicRoughness", {})
         rgba = pbr.get("baseColorFactor", [1] * 4)
         meta = {k: mat[k] for k in ("alphaMode", "alphaCutoff", "doubleSided", "emissiveFactor", "extras") if k in mat}
@@ -287,6 +288,13 @@ def prepare_import(source, folder, assets, clip=None, convert=None):
             if "sampler" in texture:
                 info["sampler"] = doc["samplers"][texture["sampler"]]
             meta["bindings"][channel] = info
+        parallax = None
+        if relief is not None:
+            try:
+                maps["height"] = store_image(doc["textures"][relief["texture"]]["source"])
+                parallax = {k: relief[k] for k in ("depth", "min_steps", "max_steps") if k in relief}
+            except (OSError, ValueError, RuntimeError, KeyError, IndexError, TypeError) as error:
+                warnings.add(f"{label}: its height map cannot be read ({error})")
         if "occlusion" in maps:
             maps["occlusion_strength"] = mat["occlusionTexture"].get("strength", 1)
         elif "orm" in maps:
@@ -298,6 +306,8 @@ def prepare_import(source, folder, assets, clip=None, convert=None):
                  "gltf": meta}
         if maps:
             entry["textures"] = maps
+        if parallax:
+            entry["parallax"] = parallax
         entries[key] = entry
         doc["materials"][i] = {"name": key}
     for key in ("images", "textures", "samplers"):
@@ -315,6 +325,24 @@ def prepare_import(source, folder, assets, clip=None, convert=None):
                              "bindings": sum(len(e["gltf"]["bindings"]) for e in entries.values())}
 
 
+def take_relief(material):
+    """Remove and return the MeshShade parallax record of a glTF material. Its texture index is only valid in that file."""
+    extras = material.get("extras")
+    own = extras.get("MeshShade") if isinstance(extras, dict) else None
+    relief = own.get("relief") if isinstance(own, dict) else None
+    if not isinstance(relief, dict):
+        return None
+    own = {k: v for k, v in own.items() if k != "relief"}
+    extras = {k: v for k, v in extras.items() if k != "MeshShade"}
+    if own:
+        extras["MeshShade"] = own
+    if extras:
+        material["extras"] = extras
+    else:
+        material.pop("extras")
+    return relief
+
+
 def finish_glb(path, materials, morphs=None):
     """Rebuild bindings for the actual exported slot order, after mesh edits."""
     doc, raw = read_gltf(path)
@@ -326,6 +354,7 @@ def finish_glb(path, materials, morphs=None):
     images, files, samplers, textures = {}, {}, {}, {}
     used = set(doc.get("extensionsUsed", []))
     conversions = bindings = 0
+    reliefs = set()
 
     def texture(file, sampler):
         if file not in files:
@@ -391,12 +420,23 @@ def finish_glb(path, materials, morphs=None):
             used.update(info.get("extensions", {}))
             (pbr if channel in ("base_color", "orm") else mat)[field] = info
             bindings += 1
+        relief = source.get("parallax")
+        if relief and "height" in maps and isinstance(mat.get("extras", {}), dict):
+            # glTF has no parallax. The height map and its settings travel in extras.
+            extras = dict(mat.get("extras", {}))
+            extras["MeshShade"] = {**extras.get("MeshShade", {}), "relief": {**relief, "texture": texture(maps["height"], None)}}
+            mat["extras"] = extras
+            if relief.get("depth", 0) > 0:
+                reliefs.add(mat["name"])
         doc["materials"][index] = mat
     if used:
         doc["extensionsUsed"] = sorted(used)
     buf["byteLength"] = len(binary)
     primitives = [p for mesh in doc["meshes"] for p in mesh["primitives"]]
     warnings = set()
+    if reliefs:
+        warnings.add("glTF has no parallax. The height map and its settings are in extras.MeshShade.relief, "
+                     "read by MeshShade and shaderixel.exchange only: " + ", ".join(sorted(reliefs)))
     for prim in primitives:
         if "material" not in prim:
             continue

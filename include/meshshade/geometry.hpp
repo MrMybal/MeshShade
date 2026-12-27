@@ -94,14 +94,26 @@ Mesh make_revolve(std::vector<glm::vec2> profile, bool closed, bool caps, float 
                   float smooth_angle);
 Mesh make_frame(glm::vec3 dimensions, float thickness, float chamfer);
 Mesh make_cable(float length, float sag, float radius, unsigned segments, unsigned sides);
+// An edge whose neighbourhood leaves no room for the requested radius.
+struct BevelLimit {
+    std::array<std::uint32_t,2> edge{};
+    glm::vec3 position{};           // Middle of the edge, in mesh coordinates.
+    double allowed{}, radius{};     // What the edge accepts, and what its piece received.
+};
 struct BevelResult {
     Mesh mesh;
-    std::size_t edges{};
-    double radius{};
+    std::size_t edges{}, kept{};    // Rounded edges, and edges left sharp on request.
+    double radius{}, largest{};     // Smallest and largest radius among separate pieces.
+    std::vector<BevelLimit> limits; // Tightest first.
+};
+// Edges left sharp, as vertex pairs or as marked vertices at both ends.
+struct BevelProtection {
+    std::span<const std::array<std::uint32_t,2>> edges;
+    std::span<const unsigned char> vertices;
 };
 BevelResult bevel_mesh(const Mesh& mesh, glm::vec3 scale, double radius, unsigned segments, double angle,
                         std::span<const std::array<std::uint32_t,2>> selection, bool clamp, bool smooth,
-                        std::optional<std::uint32_t> slot);
+                        std::optional<std::uint32_t> slot, const BevelProtection& protection = {});
 void calculate_normals(Mesh& mesh);
 // Rebuild normals after an edit, still smoothing across UV seams that were smooth in the reference.
 void update_normals(Mesh& mesh, const Mesh& reference);

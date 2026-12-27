@@ -68,7 +68,7 @@ struct Bridge {
     std::size_t triangles{}, batches{}, baked_coatings{};
 
     std::vector<HostBinding>& bindings;
-    std::size_t decals{};
+    std::size_t decals{}, skipped{};
 
     float linear_image(const TextureImage& image) {
         const auto h=take(textures.createTextureRgba8(image.width,image.height,image.rgba,false,true,false));
@@ -217,9 +217,13 @@ struct Bridge {
                 raw.submeshes.push_back({0,0,static_cast<u32>(raw.indices.size())});
             }
             cyprisme::CookSettings cook{};
+            // The default drops triangles below half a square millimetre and leaves holes in small fillets.
+            cook.clean.degenerateAreaEpsilon = 0;
             cook.buildRtMetadata = true;
             cook.workerThreadCount = group.size() < 30000 ? 1u : 0u;
-            auto asset = take(cyprisme::cookMesh(raw, cook)).asset;
+            auto cooked = take(cyprisme::cookMesh(raw, cook));
+            skipped += std::size_t(cooked.cleanStats.removedDegenerateTriangles) + cooked.cleanStats.removedInvalidTriangles;
+            auto asset = std::move(cooked.asset);
             const auto handle = take(scene.uploadAsset(asset, object.name));
             ++batches;
             triangles += group.size() / 3 * object.array_count;
@@ -289,7 +293,7 @@ struct Engine {
     std::unique_ptr<scene::TextureManager> textures;
     scene::GpuScene scene;
     std::vector<HostBinding> bindings;
-    std::size_t triangles{}, batches{}, map_count{}, baked_coatings{}, decals{};
+    std::size_t triangles{}, batches{}, map_count{}, baked_coatings{}, decals{}, skipped{};
 
     static auto open_device() {
         rhi::DeviceDesc desc{};
@@ -348,6 +352,7 @@ Json render(std::unique_ptr<Engine>& engine, const fs::path& resources, const Js
         if (!bridge.triangles) throw std::invalid_argument("Cyveyl needs a visible mesh");
         bridge.lights(source);
         engine->triangles = bridge.triangles;
+        engine->skipped = bridge.skipped;
         engine->batches = bridge.batches;
         engine->decals = bridge.decals;
         engine->baked_coatings = bridge.baked_coatings;
@@ -363,7 +368,7 @@ Json render(std::unique_ptr<Engine>& engine, const fs::path& resources, const Js
         scene.updateMaterial(binding.material,mat);
     }
     scene::Camera cam;
-    cam.setPerspective(37.f*3.14159265f/180.f, w, h, 2.f);
+    cam.setPerspective(37.f*3.14159265f/180.f, w, h, std::min(2.f, view.distance * 10));
     cam.lookAt(world(eye), world(view.target));
 
     rhi::TextureDesc color{};
@@ -391,6 +396,8 @@ Json render(std::unique_ptr<Engine>& engine, const fs::path& resources, const Js
     settings.enableSvgf = realtime && options.value("denoise", true);
     settings.enableTaa = realtime;
     settings.enableAutoExposure = false;
+    // The same display curve as the raster and path renderers. AgX lifts dark tones and holds back bright ones.
+    settings.toneMapper = options.value("tone", "aces") == "agx" ? renderer::ToneMapOperator::AgX : renderer::ToneMapOperator::ACES;
     settings.enableBloom = false;
     settings.enableGtao = false;
     settings.enableShadows = false;
@@ -431,7 +438,7 @@ Json render(std::unique_ptr<Engine>& engine, const fs::path& resources, const Js
     const auto& stats = renderer.lastFrameGraphStats();
     return {{"path", cymcp::path_utf8(path)}, {"gpu", device->capabilities().deviceName},
         {"width", w}, {"height", h}, {"samples", samples}, {"frames", frames}, {"bounces", bounces},
-        {"triangles", engine->triangles}, {"batches", engine->batches}, {"texture_sets", engine->map_count},
+        {"triangles", engine->triangles}, {"skipped_triangles", engine->skipped}, {"batches", engine->batches}, {"texture_sets", engine->map_count},
         {"decals", engine->decals}, {"host_materials", engine->bindings.size()}, {"scene_reused", reuse}, {"baked_coatings", engine->baked_coatings},
         {"denoised", settings.enableSvgf}, {"warm", warm},
         {"backend", realtime ? (stats.usedRestirPt ? "cyveyl-restir-pt" : "cyveyl-restir-di-gi") :

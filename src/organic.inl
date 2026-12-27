@@ -15,7 +15,7 @@ Json organic_edit(const DeformationIndex& index,Mesh& out,const Json& p,std::sha
     const auto cap=p.value("max_move_cm",5.f)*.01f,amount=p.value("amount_cm",2.f)*.01f;
     const float fade=p.value("falloff",.05f),detail=p.value("detail",.8f);
     const auto seed=p.value("seed",0);
-    const auto scale=p.value("wavelength",.3f);
+    const auto scale=p.value("wavelength",.3f),chips=p.value("chips",.5f);
     const auto n=src->vertices.size();
     if (n>generation_bytes/120) throw Error("Budget","Reduce the active mesh before multiscale editing");
     auto aliases=weld_positions(*src,0);
@@ -76,13 +76,44 @@ Json organic_edit(const DeformationIndex& index,Mesh& out,const Json& p,std::sha
         }
         surface=std::make_unique<MeshSurface>(guide);
     }
-    // A deterministic, band-limited displacement field in local metres.
-    const auto noise=[&](V s) {
-        const auto phase=float(seed%65521)*.739f;
-        s=s*(6.2831853f/scale);
-        return .55f*std::sin(s.x+.66f*s.y+phase)*std::cos(s.z-.47f*phase)+
-               .3f*std::sin(s.y*1.63f-.6f*s.z+phase*.31f)+.15f*std::cos(s.z*2.7f+s.x-.93f*phase);
+    double spacing=0;
+    std::size_t spans=0;
+    for (I j=0;j<indices.size();++j) {
+        const auto a=indices[j],b=indices[next(j)];
+        if (weight[id[a]]<=0 && weight[id[b]]<=0) continue;
+        spacing+=glm::distance(src->vertices[a].position,src->vertices[b].position);
+        ++spans;
+    }
+    if (spans) spacing/=double(spans);
+    // A deterministic displacement field in local metres. Each octave turns, so no direction or period stands out,
+    // and stops above the vertex spacing, which could not carry it.
+    const auto turn=glm::mat3(0,.8f,.6f,-.8f,.36f,-.48f,-.6f,-.48f,.64f);
+    const auto noise=[&](V s,float size,int layer) {
+        const auto shift=V(.137f,.311f,.523f)*float(seed%65521)+V(17.3f,-9.1f,31.7f)*float(layer);
+        // Noise repeats every 289 cells. The remainder keeps its precision far from the origin.
+        s=s/size+glm::mod(shift,289.f);
+        float total=0,share=1,sum=0;
+        for (int octave=0;octave<6;++octave) {
+            if (octave && size*std::pow(.49f,float(octave))<2*spacing) break;
+            total+=share*glm::perlin(glm::mod(s,289.f));
+            sum+=share;
+            share*=.55f;
+            s=turn*s*2.03f+V(11.7f,5.3f,7.9f);
+        }
+        return std::clamp(1.7f*total/sum,-1.f,1.f);
     };
+    // Edges and corners wear first. The smoothed surface cuts them off without folding, whatever the mesh density,
+    // and its width follows the depth to remove.
+    std::vector<V> worn;
+    float width=0;
+    if (mode=="erode" && chips>0 && amount>0 && spacing>0) {
+        const auto reach=std::max(3.*chips*amount,1.2*spacing);
+        const auto count=std::clamp(int(std::lround(2*reach*reach/(spacing*spacing))),2,300);
+        width=float(spacing*std::sqrt(count*.5));
+        worn.resize(n);
+        for (I i=0;i<n;++i) worn[id[i]]=src->vertices[i].position;
+        smooth(worn,count);
+    }
     for (I i=0;i<n;++i) if (id[i]==i && weight[i]>0 && !fixed[i]) {
         if (!(i%1024)) cancel.check();
         const auto x=src->vertices[i].position;
@@ -109,11 +140,19 @@ Json organic_edit(const DeformationIndex& index,Mesh& out,const Json& p,std::sha
                 if (!hit) {fixed[i]=1;++missed;continue;}
                 move=hit->vertex.position-coarse;
             } else move=coarse-x;
-        } else if (mode=="erode") move=-amount*dir*(.55f+.45f*noise(coarse));
-        else if (mode=="fracture") move=-amount*dir*std::exp(-18.f*std::abs(noise(coarse)));
+        } else if (mode=="erode") {
+            move=-amount*dir*(.45f+.45f*noise(coarse,scale,0));
+            if (!worn.empty()) {
+                const V off=worn[i]-x;
+                const auto exposed=std::clamp(-glm::dot(off,dir)/(.15f*width),0.f,1.f);
+                // Broken pieces leave gaps between them, so only part of an edge is gone.
+                if (exposed>0) move+=off*exposed*(.2f+.8f*glm::smoothstep(-.1f,.35f,noise(coarse,scale*.45f,1)));
+            }
+        }
+        else if (mode=="fracture") move=-amount*dir*std::exp(-18.f*std::abs(noise(coarse,scale,0)));
         else if (mode=="squash") move=-axis*amount*std::tanh(glm::dot(x-centre,axis)/scale);
-        else if (mode=="asymmetric") move=amount*axis*noise(coarse);
-        else if (mode=="organic") move=amount*dir*noise(coarse);
+        else if (mode=="asymmetric") move=amount*axis*noise(coarse,scale,0);
+        else if (mode=="organic") move=amount*dir*noise(coarse,scale,0);
         else throw Error("Organic","Unknown deformation");
         // Preserve the residual of the high frequency surface over the displaced base.
         if (!(patch && !surface)) move+=(1-detail)*(coarse-x);

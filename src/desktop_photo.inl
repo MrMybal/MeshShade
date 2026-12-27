@@ -124,7 +124,7 @@ struct PhotoPictures {
         const float away = static_cast<float>(frame.photo->camera.distance * .01);
         const float half = std::acos(std::clamp(glm::dot(ray, top), -1.f, 1.f));
         orbit.target = frame.eye + ray * away;
-        orbit.distance = std::clamp(away * std::tan(half) / std::tan(glm::radians(18.5f)), .15f, 500.f);
+        orbit.distance = std::clamp(away * std::tan(half) / std::tan(glm::radians(18.5f)), closest_view, farthest_view);
         orbit.pitch = std::clamp(std::asin(std::clamp(-ray.z, -1.f, 1.f)), -1.53f, 1.53f);
         orbit.yaw = std::atan2(-ray.y, -ray.x);
         orbit.photo.object = 0;

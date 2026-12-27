@@ -1,7 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Surface booleans. Every crossing is one shared point, every cut one shared segment, and each input
 // triangle is retriangulated around them. The result is checked for openings and for volume balance.
+// Distances below the tolerance count as zero, which keeps flush faces clean but can contradict itself on
+// nearly coincident shapes. The exact arrangement of exact_cut.cpp then takes over.
 #include "meshshade/boolean.hpp"
+#include "box_tree.hpp"
+#include "exact_cut.hpp"
 #include "weld.hpp"
 
 #include <glm/common.hpp>
@@ -365,75 +369,13 @@ public:
                         if (squared <= distance) { distance = squared; best = id; }
                     }
                 }
-        if (best != none) return best;
+        return best != none ? best : insert(point);
+    }
+    Id insert(dvec3 point) {
         const auto id = Id(points.size());
         points.push_back(point);
         bins_[hash(key(point.x), key(point.y), key(point.z))].push_back(id);
         return id;
-    }
-};
-
-struct Box {
-    dvec3 low{1e300}, high{-1e300};
-    void add(dvec3 p) { low = glm::min(low, p); high = glm::max(high, p); }
-    bool touches(const Box& o) const {
-        return low.x <= o.high.x && low.y <= o.high.y && low.z <= o.high.z &&
-               high.x >= o.low.x && high.y >= o.low.y && high.z >= o.low.z;
-    }
-};
-
-class BoxTree {
-    struct Node { Box box; Id first, count, right; };
-    std::vector<Node> nodes_;
-    std::vector<Id> order_;
-    const std::vector<Box>& boxes_;
-
-    Id build(Id first, Id count) {
-        const auto index = Id(nodes_.size());
-        Box box, centers;
-        for (Id i = first; i < first + count; ++i) {
-            const auto& b = boxes_[order_[i]];
-            box.add(b.low); box.add(b.high);
-            centers.add(b.low + b.high);
-        }
-        nodes_.push_back({box, first, count, 0});
-        if (count <= 6) return index;
-        const auto size = centers.high - centers.low;
-        const int axis = size.x >= size.y && size.x >= size.z ? 0 : size.y >= size.z ? 1 : 2;
-        const auto begin = order_.begin() + first;
-        std::nth_element(begin, begin + count / 2, begin + count, [&](Id a, Id b) {
-            const auto x = boxes_[a].low[axis] + boxes_[a].high[axis], y = boxes_[b].low[axis] + boxes_[b].high[axis];
-            return x < y || (x == y && a < b);
-        });
-        build(first, count / 2);
-        const auto right = build(first + count / 2, count - count / 2);
-        nodes_[index].count = 0;
-        nodes_[index].right = right;
-        return index;
-    }
-
-public:
-    explicit BoxTree(const std::vector<Box>& boxes) : order_(boxes.size()), boxes_(boxes) {
-        std::iota(order_.begin(), order_.end(), 0u);
-        if (!order_.empty()) build(0, Id(order_.size()));
-    }
-    template<class Visit>
-    void query(const Box& box, Visit visit) const {
-        if (nodes_.empty()) return;
-        std::vector<Id> stack{0};
-        while (!stack.empty()) {
-            const auto at = stack.back();
-            stack.pop_back();
-            const auto& node = nodes_[at];
-            if (!node.box.touches(box)) continue;
-            if (node.count) {
-                for (Id i = node.first; i < node.first + node.count; ++i)
-                    if (boxes_[order_[i]].touches(box)) visit(order_[i]);
-            } else {
-                stack.push_back(node.right);
-                stack.push_back(at + 1);
-            }
-        }
     }
 };
 
@@ -915,7 +857,79 @@ public:
         // Inclusion and exclusion must agree, which catches a misclassified region.
         if (std::abs(united + shared - total[0] - total[1]) > 1e-5 * (std::abs(total[0]) + std::abs(total[1])))
             throw std::runtime_error("The volumes do not balance");
+        return finish(kept, mode, second_slots, total);
+    }
+
+    BooleanResult run_exact(BooleanMode mode, std::span<const std::uint32_t> second_slots, bool overlapping) {
+        load();
+        if (faces_.empty()) throw std::runtime_error("No usable triangles");
+        std::vector<std::array<Id, 3>> faces;
+        std::vector<std::uint8_t> sides;
+        std::array<double, 2> total{};
+        for (const auto& face : faces_) {
+            faces.push_back(face.points);
+            sides.push_back(face.side);
+            total[face.side] += signed_volume({face.points, 0});
+        }
+        // Flush faces would leave films as thin as their rounding. The operand is moved clear of them, outward
+        // to merge or cut through, inward to intersect. The weld below brings the cut back within the tolerance.
+        const auto count = Id(pool_.points.size());
+        auto points = pool_.points;
+        std::vector<Id> origin;
+        {
+            const auto push = clearance(mode == BooleanMode::intersection ? -1 : 1);
+            std::unordered_map<Id, Id> moved;
+            for (std::size_t i = 0; i < faces.size(); ++i) if (sides[i]) for (auto& id : faces[i]) {
+                const auto shift = push.find(id);
+                if (shift == push.end()) continue;
+                const auto [entry, added] = moved.try_emplace(id, Id(points.size()));
+                if (added) {
+                    points.push_back(points[id] + shift->second);
+                    origin.push_back(id);
+                }
+                id = entry->second;
+            }
+        }
+        auto cut = exact_cut(points, faces, sides, mode, overlapping, check_);
+        cut_edges = cut.cut_edges;
+        pool_.points = std::move(cut.points);
+        std::vector<Id> place(pool_.points.size(), none);
+        PointPool weld(4 * tolerance_);
+        std::vector<Id> owner;
+        const auto each = [&](auto visit) { for (auto& piece : cut.pieces) for (auto& id : piece.points) visit(id); };
+        each([&](Id& id) {
+            if (id >= count && id < count + origin.size()) id = origin[id - count];
+            if (id < count && place[id] == none) { place[id] = id; weld.insert(at(id)); owner.push_back(id); }
+        });
+        each([&](Id& id) {
+            if (place[id] == none) {
+                const auto found = weld.add(at(id));
+                if (found == owner.size()) owner.push_back(id);
+                place[id] = owner[found];
+            }
+            id = place[id];
+        });
+        std::vector<Piece> kept;
+        for (const auto& piece : cut.pieces) {
+            const auto& p = piece.points;
+            if (p[0] == p[1] || p[1] == p[2] || p[0] == p[2]) continue;
+            kept.push_back({p, piece.face});
+            if (mode == BooleanMode::difference && sides[piece.face]) std::swap(kept.back().points[1], kept.back().points[2]);
+        }
+        settle(kept);
+        drop_films(kept);
+        auto result = finish(kept, mode, second_slots, total);
+        result.exact = true;
+        result.overlaps = cut.overlaps;
+        return result;
+    }
+
+private:
+    BooleanResult finish(std::vector<Piece>& kept, BooleanMode mode, std::span<const std::uint32_t> second_slots,
+                         const std::array<double, 2>& total) {
+        settle(kept);
         simplify(kept, mode);
+        settle(kept);
         std::unordered_map<std::uint64_t, int> open;
         double volume = 0;
         for (const auto& piece : kept) {
@@ -938,7 +952,158 @@ public:
         return result;
     }
 
-private:
+    // Moves along the normals for the points of operand faces lying flush with the first mesh.
+    std::unordered_map<Id, dvec3> clearance(double way) const {
+        std::vector<Box> boxes;
+        const auto bounds = [&](const Face& face) {
+            Box box;
+            for (const auto id : face.points) box.add(at(id));
+            box.low -= dvec3(tolerance_ * 2);
+            box.high += dvec3(tolerance_ * 2);
+            return box;
+        };
+        Id first = 0;
+        for (; first < faces_.size() && faces_[first].side == 0; ++first) boxes.push_back(bounds(faces_[first]));
+        const BoxTree tree(boxes);
+        std::unordered_map<Id, std::vector<dvec3>> normals;
+        for (Id i = first; i < faces_.size(); ++i) {
+            const auto& face = faces_[i];
+            if (face.normal == dvec3(0)) continue;
+            bool flush = false;
+            tree.query(bounds(face), [&](Id n) {
+                const auto& other = faces_[n];
+                if (flush || std::abs(glm::dot(face.normal, other.normal)) < .999) return;
+                const auto within = [&](const Face& plane, const Face& points) {
+                    return std::ranges::all_of(points.points, [&](Id id) {
+                        return std::abs(glm::dot(plane.normal, at(id) - at(plane.points[0]))) <= 2 * tolerance_;
+                    });
+                };
+                flush = within(face, other) || within(other, face);
+            });
+            if (!flush) continue;
+            for (const auto id : face.points) {
+                auto& list = normals[id];
+                if (std::ranges::none_of(list, [&](dvec3 n) { return glm::dot(n, face.normal) > .9999; })) list.push_back(face.normal);
+            }
+        }
+        std::unordered_map<Id, dvec3> result;
+        const double distance = 1.5 * tolerance_;
+        for (const auto& [id, list] : normals) {
+            dvec3 move(0);
+            for (int pass = 0; pass < 8; ++pass) for (const auto& n : list)
+                move += n * std::max(0., distance - glm::dot(n, move));
+            const auto length = glm::length(move);
+            result.emplace(id, move * way * (length > 2 * distance ? 2 * distance / length : 1));
+        }
+        return result;
+    }
+
+    // Cancel folded sheets, then turn triangles flatter than the tolerance into a split of their neighbour.
+    void settle(std::vector<Piece>& pieces) const {
+        const auto limit = 4 * tolerance_;
+        const auto cancel = [&] {
+            std::map<std::array<Id, 3>, std::vector<Id>> same;
+            for (Id i = 0; i < pieces.size(); ++i) {
+                auto key = pieces[i].points;
+                if (std::ranges::none_of(key, [&](Id id) { return id >= source_points_[1]; }) && !faces_cut(pieces[i])) continue;
+                std::ranges::sort(key);
+                same[key].push_back(i);
+            }
+            std::vector<bool> dead(pieces.size());
+            const auto turn = [&](const Piece& p) {
+                const auto low = std::ranges::min_element(p.points) - p.points.begin();
+                return p.points[(low + 1) % 3] < p.points[(low + 2) % 3];
+            };
+            for (const auto& [key, list] : same) for (std::size_t i = 0; i < list.size(); ++i) for (auto j = i + 1; j < list.size(); ++j)
+                if (!dead[list[i]] && !dead[list[j]] && turn(pieces[list[i]]) != turn(pieces[list[j]])) dead[list[i]] = dead[list[j]] = true;
+            std::size_t out = 0;
+            for (std::size_t i = 0; i < pieces.size(); ++i) if (!dead[i]) pieces[out++] = pieces[i];
+            pieces.resize(out);
+        };
+        cancel();
+        const auto thickness = [&](Id x, Id y, Id z) {
+            const auto size = std::max({glm::distance(at(x), at(y)), glm::distance(at(y), at(z)), glm::distance(at(z), at(x))});
+            return size > 0 ? glm::length(glm::cross(at(y) - at(x), at(z) - at(x))) / size : 0;
+        };
+        double reach = 0;
+        for (const auto& p : pieces) for (const auto id : p.points) reach = std::max({reach, std::abs(at(id).x), std::abs(at(id).y), std::abs(at(id).z)});
+        const auto resolution = reach * 2.4e-7;
+        std::vector<Id> pending;
+        const auto needle = [&](Id i) {
+            const auto& p = pieces[i].points;
+            const auto height = thickness(p[0], p[1], p[2]);
+            // Single precision can reverse a thinner triangle, even one that comes from an earlier cut.
+            return height <= limit && (faces_cut(pieces[i]) || height <= resolution);
+        };
+        for (Id i = 0; i < pieces.size(); ++i) if (needle(i)) pending.push_back(i);
+        if (pending.empty()) return;
+        std::unordered_multimap<std::uint64_t, Id> edges;
+        edges.reserve(pieces.size() * 3);
+        for (Id i = 0; i < pieces.size(); ++i) for (int k = 0; k < 3; ++k)
+            edges.emplace(directed(pieces[i].points[k], pieces[i].points[(k + 1) % 3]), i);
+        const auto drop = [&](Id a, Id b, Id piece) {
+            for (auto [i, end] = edges.equal_range(directed(a, b)); i != end; ++i) if (i->second == piece) { edges.erase(i); return; }
+        };
+        for (std::size_t budget = pending.size() * 32; !pending.empty() && budget; --budget) {
+            const auto i = pending.back();
+            pending.pop_back();
+            const auto p = pieces[i].points;
+            int longest = 0;
+            for (int k = 1; k < 3; ++k)
+                if (glm::distance(at(p[k]), at(p[(k + 1) % 3])) > glm::distance(at(p[longest]), at(p[(longest + 1) % 3]))) longest = k;
+            const auto a = p[longest], b = p[(longest + 1) % 3], c = p[(longest + 2) % 3];
+            const auto along = at(b) - at(a);
+            const auto length = glm::length(along);
+            if (length <= 0 || glm::length(glm::cross(along, at(c) - at(a))) > limit * length) continue;
+            if (edges.count(directed(b, a)) != 1 || edges.count(directed(a, b)) != 1) continue;
+            const auto j = edges.find(directed(b, a))->second;
+            const auto& q = pieces[j].points;
+            const auto d = q[0] != a && q[0] != b ? q[0] : q[1] != a && q[1] != b ? q[1] : q[2];
+            if (d == c || edges.contains(directed(c, d)) || edges.contains(directed(d, c))) continue;
+            // A thick neighbour absorbs the needle. Among needles, comparing heights would only follow rounding noise:
+            // wait for the neighbour, except back to back, where a shorter common edge gives each its own thick side.
+            if (thickness(a, d, b) > limit) {
+                if (std::min(thickness(a, d, c), thickness(d, b, c)) <= thickness(a, b, c)) continue;
+            } else if (const auto place = glm::dot(at(d) - at(a), along) / (length * length);
+                       place <= 1e-9 || place >= 1 - 1e-9 || glm::distance(at(c), at(d)) >= length * (1 - 1e-9)) continue;
+            for (int k = 0; k < 3; ++k) {
+                drop(p[k], p[(k + 1) % 3], i);
+                drop(pieces[j].points[k], pieces[j].points[(k + 1) % 3], j);
+            }
+            pieces[i] = {{a, d, c}, pieces[j].face};
+            pieces[j] = {{d, b, c}, pieces[j].face};
+            for (const auto n : {i, j}) {
+                for (int k = 0; k < 3; ++k) edges.emplace(directed(pieces[n].points[k], pieces[n].points[(k + 1) % 3]), n);
+                pending.push_back(n);
+            }
+            // Points along one line give a row of needles. The next one can now reach a thick neighbour.
+            for (const auto n : {i, j}) for (int k = 0; k < 3; ++k)
+                if (const auto next = edges.find(directed(pieces[n].points[(k + 1) % 3], pieces[n].points[k])); next != edges.end() && needle(next->second))
+                    pending.push_back(next->second);
+        }
+        cancel();
+    }
+    // Separate parts thinner than the tolerance are what is left of two surfaces that only touched.
+    void drop_films(std::vector<Piece>& pieces) const {
+        std::vector<Id> parent(pool_.points.size());
+        std::iota(parent.begin(), parent.end(), 0u);
+        const auto root = [&](Id i) {
+            while (parent[i] != i) i = parent[i] = parent[parent[i]];
+            return i;
+        };
+        for (const auto& p : pieces) for (int k = 1; k < 3; ++k) parent[root(p.points[0])] = root(p.points[k]);
+        std::unordered_map<Id, dvec2> parts; // Volume and area.
+        for (const auto& p : pieces) parts[root(p.points[0])] += dvec2(signed_volume(p), area(p));
+        std::erase_if(pieces, [&](const Piece& p) {
+            const auto part = parts.at(root(p.points[0]));
+            return std::abs(part.x) <= part.y * 2 * tolerance_;
+        });
+    }
+    bool faces_cut(const Piece& piece) const {
+        const auto& own = faces_[piece.face].points;
+        return std::ranges::any_of(piece.points, [&](Id id) { return std::ranges::find(own, id) == own.end(); });
+    }
+
     // UVs may bend along a quad's diagonal. Only flat, affine polygons can be remeshed as one region.
     std::vector<Id> regions() const {
         std::vector<Id> result(faces_.size());
@@ -1142,9 +1307,12 @@ private:
                 for (int k = 0; k < 3; ++k) if (face.points[k] == id) known = k;
                 if (known >= 0) corner = read(mesh, face.corners[known]);
                 else {
+                    double nearest = 16 * tolerance_ * tolerance_;
                     for (int k = 0; k < 3; ++k) {
-                        const auto& inner = segments_[segment_ids_.at(pair_key(face.points[k], face.points[(k + 1) % 3]))].inner;
-                        if (std::ranges::find(inner, id) != inner.end()) edge = k;
+                        const auto from = at(face.points[k]), along = at(face.points[(k + 1) % 3]) - from, offset = at(id) - from;
+                        const auto t = std::clamp(glm::dot(offset, along) / glm::dot(along, along), 0., 1.);
+                        const auto gap = offset - along * t;
+                        if (glm::dot(gap, gap) <= nearest) { nearest = glm::dot(gap, gap); edge = k; }
                     }
                     if (edge >= 0) { // Same rounding from both triangles along a shared edge.
                         auto a = edge, b = (edge + 1) % 3;
@@ -1226,6 +1394,8 @@ ClosedReport measure_closed(const Mesh& mesh) {
         const auto key = edges[i] >> 1;
         int balance = 0;
         for (; i < edges.size() && edges[i] >> 1 == key; ++i) balance += edges[i] & 1 ? 1 : -1;
+        if (balance && report.samples.size() < 8)
+            report.samples.push_back((mesh.vertices[key >> 32].position + mesh.vertices[Id(key)].position) * .5f);
         report.open_edges += std::size_t(std::abs(balance));
     }
     std::vector<bool> used(ids.size());
@@ -1237,28 +1407,35 @@ ClosedReport measure_closed(const Mesh& mesh) {
 }
 
 BooleanResult mesh_boolean(const Mesh& first, const Mesh& second, BooleanMode mode,
-                           std::span<const std::uint32_t> second_slots, const std::function<void()>& check) {
+                           std::span<const std::uint32_t> second_slots, const std::function<void()>& check,
+                           double tolerance) {
     if (first.indices.empty() || second.indices.empty()) throw std::invalid_argument("Both meshes need triangles");
     for (const auto* mesh : {&first, &second}) {
-        const auto report = measure_closed(*mesh);
+        auto report = measure_closed(*mesh);
+        const std::string name = mesh == &first ? "The base" : "The operand";
         if (report.open_edges)
-            throw std::invalid_argument(std::string(mesh == &first ? "The base" : "The operand") + " mesh has " +
-                                        std::to_string(report.open_edges) + " open edges. Close it first");
+            throw BooleanInputError(name + " mesh has " + std::to_string(report.open_edges) + " open edges. Close it first",
+                                    mesh == &second, std::move(report.samples));
         if (report.volume <= 0)
-            throw std::invalid_argument(std::string(mesh == &first ? "The base" : "The operand") +
-                                        " mesh is inside out. Reverse its polygons first");
+            throw BooleanInputError(name + " mesh is inside out. Reverse its polygons first", mesh == &second, {});
     }
     Box box;
     for (const auto* mesh : {&first, &second}) for (const auto& v : mesh->vertices) box.add(dvec3(v.position));
     // Float inputs carry about 1e-7 of relative error once transformed.
     const double size = glm::length(box.high - box.low);
-    std::string reason;
-    for (const double factor : {1e-6, 3e-7, 4e-6, 1.7e-5}) {
-        try {
-            return Solver(first, second, size * factor, check).run(mode, second_slots);
-        } catch (const std::runtime_error& failure) { reason = failure.what(); }
+    const double distance = tolerance > 0 ? std::clamp(tolerance, size * 1e-7, size * .01) : size * 1e-6;
+    const bool overlapping = [&] {
+        std::vector<dvec3> points;
+        std::vector<std::array<Id, 3>> faces;
+        for (const auto& v : second.vertices) points.emplace_back(v.position);
+        for (std::size_t i = 0; i < second.indices.size(); i += 3) faces.push_back({second.indices[i], second.indices[i + 1], second.indices[i + 2]});
+        return overlaps_itself(points, faces, check);
+    }();
+    if (!overlapping) try {
+        return Solver(first, second, distance, check).run(mode, second_slots);
+    } catch (const std::runtime_error&) {
     }
-    throw std::runtime_error(reason);
+    return Solver(first, second, distance, check).run_exact(mode, second_slots, overlapping);
 }
 
 } // namespace meshshade

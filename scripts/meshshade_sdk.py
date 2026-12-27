@@ -706,6 +706,10 @@ class Client:
             options["angle"] = angle
         return self.invoke("mesh.bevel", id=obj, radius=radius, segments=segments, **options)
 
+    def audit_materials(self, **options):
+        """Missing images, relief left in a Shaderixel profile and textures without UVs. Issues give the call that fixes them."""
+        return self.invoke("material.audit", **options)
+
     def parallax(self, obj, depth, *, slot=0, min_steps=8, max_steps=32, height=None):
         """Set per-slot POM in UV units. Zero depth immediately disables it."""
         maps = {} if height is None else {"height": str(Path(height).absolute())}

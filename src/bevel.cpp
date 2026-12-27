@@ -10,6 +10,7 @@
 #include <map>
 #include <set>
 #include <stdexcept>
+#include <string>
 
 namespace meshshade {
 namespace {
@@ -289,7 +290,7 @@ void emit(Mesh& out, const Component& part, bool smooth) {
 
 BevelResult bevel_mesh(const Mesh& mesh, glm::vec3 scale, double radius, unsigned segments, double angle,
                         std::span<const std::array<Index,2>> selection, bool clamp, bool smooth,
-                        std::optional<Index> slot) {
+                        std::optional<Index> slot, const BevelProtection& protection) {
     std::map<Key,Index> weld;
     std::vector<Index> ids, parent;
     std::vector<Point> points;
@@ -310,6 +311,14 @@ BevelResult bevel_mesh(const Mesh& mesh, glm::vec3 scale, double radius, unsigne
         if (a>=ids.size() || b>=ids.size() || ids[a]==ids[b]) throw std::invalid_argument("Invalid bevel edge indices");
         selected.insert(edge(ids[a],ids[b]));
     }
+    std::set<Edge> sharp;
+    for (auto [a,b]:protection.edges) {
+        if (a>=ids.size() || b>=ids.size() || ids[a]==ids[b]) throw std::invalid_argument("Invalid protected edge indices");
+        sharp.insert(edge(ids[a],ids[b]));
+    }
+    std::vector<bool> held(points.size());
+    for (std::size_t i=0;i<std::min(protection.vertices.size(),ids.size());++i)
+        if (protection.vertices[i]) held[ids[i]]=true;
     const auto faces=mesh_faces(mesh);
     std::map<Edge,std::vector<Index>> adjacency;
     std::vector<Point> normals;
@@ -340,12 +349,14 @@ BevelResult bevel_mesh(const Mesh& mesh, glm::vec3 scale, double radius, unsigne
         }
         parts[root(ids[face.vertices[0]])].faces.push_back(std::move(poly));
     }
-    double safe=radius;
+    // Separate pieces do not limit each other, so a thin part keeps its own smaller radius.
+    std::map<Index,double> room;
     BevelResult result{};
     for (auto& [e,uses]:adjacency) {
         auto& part=parts.at(root(e.first));
         if (uses.size()!=2) {part.closed=false;continue;}
         if (!selection.empty() && !selected.erase(e)) continue;
+        const bool kept=sharp.contains(e) || (held[e.first] && held[e.second]);
         auto n=normals[uses[0]],other=normals[uses[1]];
         const double theta=std::acos(std::clamp(glm::dot(n,other),-1.,1.));
         if (theta<1e-5 || (selection.empty() && glm::degrees(theta)+1e-5<angle)) continue;
@@ -363,21 +374,45 @@ BevelResult bevel_mesh(const Mesh& mesh, glm::vec3 scale, double radius, unsigne
             if (!selection.empty()) throw std::invalid_argument("Select convex edges, not re-entrant corners");
             continue;
         }
+        if (kept) {++result.kept;continue;}
+        double allowed=radius;
         const auto tangent=glm::normalize(other-n*glm::dot(n,other));
         for (auto fi:uses) {
             const auto& face=faces[fi];
             double width=0;
             for (unsigned j=0;j<face.size;++j)
                 width=std::max(width,glm::length(glm::cross(points[ids[face.vertices[j]]]-a,axis)));
-            safe=std::min(safe,.49*width/std::tan(.5*theta));
+            allowed=std::min(allowed,.49*width/std::tan(.5*theta));
         }
+        auto& safe=room.try_emplace(root(e.first),radius).first->second;
+        safe=std::min(safe,allowed);
+        if (allowed<radius) result.limits.push_back({{e.first,e.second},glm::vec3((a+b)*.5/Point(scale)),allowed,0});
         part.rounds.push_back({a,axis,n,tangent,theta,slot.value_or(faces[uses[0]].material),e,uses[0],uses[1]});
         ++result.edges;
     }
+    if (!result.edges && result.kept) throw std::invalid_argument("Every selected edge is protected");
     if (!selected.empty() || !result.edges) throw std::invalid_argument("Choose manifold edges between distinct face planes");
-    if (!clamp && safe<radius) throw std::invalid_argument("Radius would overlap a neighbouring edge. Reduce it or enable clamp");
-    result.radius=safe;
+    std::ranges::sort(result.limits,{},&BevelLimit::allowed);
+    if (!clamp && !result.limits.empty()) {
+        const auto& tight=result.limits.front();
+        throw std::invalid_argument("The radius does not fit " + std::to_string(result.limits.size()) + " edges. The tightest accepts " +
+            std::to_string(tight.allowed) + " m near local (" + std::to_string(tight.position.x) + ", " + std::to_string(tight.position.y) +
+            ", " + std::to_string(tight.position.z) + "). Reduce the radius or enable clamp");
+    }
+    std::vector<Index> original(points.size());
+    for (Index i=Index(ids.size());i--;) original[ids[i]]=i;
+    result.radius=radius;
+    for (const auto& [id,value]:room) {
+        result.radius=std::min(result.radius,value);
+        result.largest=std::max(result.largest,value);
+    }
+    for (auto& limit:result.limits) {
+        limit.radius=room.at(root(limit.edge[0]));
+        for (auto& v:limit.edge) v=original[v];
+    }
     for (auto& [id,part]:parts) {
+        const auto found=room.find(id);
+        const double safe=found==room.end()?radius:found->second;
         if (!part.rounds.empty() && !part.closed) throw std::invalid_argument("Bevel needs a closed manifold component");
         if (rounded_junctions(part,normals,safe,segments,smooth)) {
             emit(result.mesh,part,false);

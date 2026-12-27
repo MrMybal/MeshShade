@@ -41,12 +41,15 @@ void Session::register_shapes() {
         });
 
     change("mesh.boolean", "Native union, difference or intersection of closed meshes, without Blender. "
-           "The result replaces the first object at its own pose. Operands stay hidden by default and arrays are expanded.",
+           "Flush, nearly coincident and overlapping parts are accepted. The result replaces the first object at its own pose. "
+           "Operands stay hidden by default and arrays are expanded.",
         {{"id", id_schema}, {"operands", id_list}, {"mode", {{"enum", {"union", "difference", "intersection"}}}},
          {"operand_action", {{"enum", {"hide", "keep", "remove"}}}},
          {"keep_materials", {{"type", "boolean"}, {"description", "Append operand materials. Default true for union only."}}},
          {"slot", {{"type", "integer"}, {"minimum", 0}, {"maximum", UINT32_MAX},
-                   {"description", "Existing slot given to faces coming from the operands."}}}},
+                   {"description", "Existing slot given to faces coming from the operands."}}},
+         {"tolerance", {{"type", "number"}, {"minimum", 0}, {"maximum", .1},
+                        {"description", "Distance in metres below which points and faces count as touching. Default 0: a millionth of the size."}}}},
         {"id", "operands", "mode"},
         [](Scene& next, const Json& params, const cymcp::CallContext& context) {
             const auto name = params.at("mode").get<std::string>();
@@ -62,14 +65,29 @@ void Session::register_shapes() {
             if (slot >= object.material_count()) throw Error("InvalidMaterial", "Material slot does not exist");
             std::set<std::uint64_t> unique;
             const auto check = [&] { context.cancellation.check(); };
-            const auto combine = [&](const Mesh& a, const Mesh& b, BooleanMode how, std::span<const std::uint32_t> slots) {
+            // Meshes are cut in the space of the first object.
+            const auto smallest = std::min({object.scale.x, object.scale.y, object.scale.z});
+            const double tolerance = params.value("tolerance", 0.) / smallest;
+            bool exact = false, overlaps = false;
+            const auto combine = [&](const Mesh& a, const Mesh& b, BooleanMode how, std::span<const std::uint32_t> slots, std::uint64_t operand) {
+                const auto who = " (object " + std::to_string(object.id) + " with operand " + std::to_string(operand) + ")";
                 try {
-                    return mesh_boolean(a, b, how, slots, check);
-                } catch (const std::invalid_argument& e) {
-                    throw Error("Boolean", std::string(e.what()) + ". mesh.measure reports the openings. "
-                        "mesh.reconstruct_volume or mesh.blender_edit accept open surfaces");
+                    auto result = mesh_boolean(a, b, how, slots, check, tolerance);
+                    exact |= result.exact;
+                    overlaps |= result.overlaps;
+                    return result;
+                } catch (const BooleanInputError& e) {
+                    std::string places;
+                    for (const auto point : e.samples) {
+                        const auto world = object.position + object_orientation(object.rotation) * (object.scale * point);
+                        char text[96];
+                        std::snprintf(text, sizeof text, "%s[%.4f, %.4f, %.4f]", places.empty() ? "" : ", ", world.x, world.y, world.z);
+                        places += text;
+                    }
+                    throw Error("Boolean", std::string(e.what()) + who + (places.empty() ? "" : ". Open edges near " + places + " in world metres") +
+                        ". mesh.measure counts them, mesh.blender_edit fill_holes or mesh.reconstruct_volume can close a surface");
                 } catch (const std::runtime_error& e) {
-                    throw Error("Boolean", std::string(e.what()) + ". Move the operand slightly, or use mesh.blender_edit");
+                    throw Error("Boolean", std::string(e.what()) + who + ". Try a larger tolerance, or mesh.blender_edit");
                 }
             };
             BooleanResult last;
@@ -101,19 +119,19 @@ void Session::register_shapes() {
                         if (glm::dot(normal, normal) > 1e-16f) vertex.normal = glm::normalize(normal);
                     }
                     if (mode != BooleanMode::intersection) {
-                        last = combine(current, placed, mode, slots);
+                        last = combine(current, placed, mode, slots, id);
                         current = std::move(last.mesh);
                         if (current.indices.empty()) throw Error("Boolean", "Nothing is left after this cut");
                     } else {
                         // Bake the slots first, since several operands may use different tables.
                         placed.face_materials.resize(placed.face_count());
                         for (auto& value : placed.face_materials) value = slots.at(value);
-                        tool = tool ? combine(*tool, placed, BooleanMode::unite, {}).mesh : std::move(placed);
+                        tool = tool ? combine(*tool, placed, BooleanMode::unite, {}, id).mesh : std::move(placed);
                     }
                 }
             }
             if (tool) {
-                last = combine(current, *tool, mode, {});
+                last = combine(current, *tool, mode, {}, ids.front());
                 current = std::move(last.mesh);
                 if (current.indices.empty()) throw Error("Boolean", "These objects do not overlap");
             }
@@ -132,7 +150,9 @@ void Session::register_shapes() {
             next.selected = id;
             auto result = describe(find_object(next, params));
             result["boolean"] = {{"mode", name}, {"volume", report.volume * scale}, {"volume_change", (report.volume - volume) * scale},
-                {"parts", report.components}, {"cut_edges", last.cut_edges}, {"changed", last.cut_edges > 0 ||
+                {"parts", report.components}, {"cut_edges", last.cut_edges}, {"tolerance", last.tolerance * smallest},
+                // Exact: nearly coincident surfaces. Overlaps merged: a mesh whose own parts crossed each other.
+                {"solver", exact ? "exact" : "fast"}, {"overlaps_merged", overlaps}, {"changed", last.cut_edges > 0 ||
                     std::abs(report.volume - volume) > volume * 1e-6}};
             return result;
         });
@@ -167,8 +187,11 @@ void Session::register_shapes() {
         {{"id", id_schema}, {"channel", {{"enum", {"uv", "uv1"}}}},
          {"resolution", {{"type", "integer"}, {"minimum", 64}, {"maximum", 8192}, {"description", "Texture size used for spacing."}}},
          {"padding", {{"type", "integer"}, {"minimum", 0}, {"maximum", 64}, {"description", "Texels between islands."}}},
-         {"seam_angle", {{"type", "number"}, {"minimum", 1}, {"maximum", 89},
-                         {"description", "Cut islands above this deviation. Omit for automatic islands."}}}}, {"id"},
+         {"seam_angle", {{"type", "number"}, {"minimum", 1}, {"maximum", 180},
+                         {"description", "Cut islands above this deviation. Omit for automatic islands. Above 90, boxes also unfold over their "
+                                         "sharp edges: far fewer islands, but a baked normal map shows a line on those edges."}}},
+         {"join", {{"type", "boolean"}, {"description", "Lay islands side by side when their common border has the same shape, which removes seams "
+                                                        "without stretch. Hard edges and slots stay cut. Default true."}}}}, {"id"},
         [](Scene& next, const Json& params, const cymcp::CallContext& context) {
             auto& object = find_object(next, params);
             if (object.design || object.decal || object.instance_of || !object.sculpt_levels.empty())
@@ -178,6 +201,7 @@ void Session::register_shapes() {
             options.resolution = params.value("resolution", options.resolution);
             options.padding = params.value("padding", options.padding);
             options.seam_angle = params.value("seam_angle", 0.f);
+            options.join = params.value("join", options.join);
             options.scale = object.scale;
             if (!options.second_channel) for (std::size_t i = 0; i < object.material_count(); ++i) {
                 const auto& material = object.material_at(i);
@@ -196,6 +220,7 @@ void Session::register_shapes() {
     read("mesh.export", "Write GLB, OBJ with MTL, STL or PLY natively in one step, with materials, embedded GLB textures, "
          "shared instances and groups. Static rest pose. Use scene.export_file for skins, animation, FBX or BLEND.",
         {{"path", path_schema}, {"ids", id_list}, {"group", group_schema}, {"include_hidden", flag},
+         {"tangents", {{"type", "boolean"}, {"description", "Write tangents in a GLB, for programs that do not compute them. Default false."}}},
          {"up", {{"enum", {"y", "z"}}, {"description", "OBJ, STL and PLY only. Default z for STL, y otherwise."}}}}, {"path"},
         [this](const Json& params, const cymcp::CallContext& context) {
             const auto scene = snapshot();
@@ -203,6 +228,7 @@ void Session::register_shapes() {
             NativeExport options;
             options.ids = params.value("ids", std::vector<std::uint64_t>{});
             options.include_hidden = params.value("include_hidden", false);
+            options.tangents = params.value("tangents", false);
             for (const auto id : options.ids) find_object(scene, Json{{"id", id}});
             if (params.contains("group")) {
                 const auto group = read_group(params.at("group"));

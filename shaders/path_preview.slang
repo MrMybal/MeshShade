@@ -229,12 +229,17 @@ float3 radiance(Ray ray, inout uint state) {
         result += throughput * hit.emission;
         for (uint i = 0; i < uint(lighting[0].x); ++i) {
             Light light = readLight(i);
-            if (light.kind == 3) {
-                const float3 facing = normalize(point - light.location);
-                light.location += hemisphere(facing, state) * light.radius;
+            float3 facing = float3(0.0), side = float3(0.0);
+            const bool sphere = light.kind == 3 && distance(point, light.location) > light.radius;
+            if (sphere) {
+                facing = normalize(point - light.location);
+                side = hemisphere(facing, state);
+                light.location += side * light.radius;
             }
             float range, falloff;
             float3 direction = incident(light, point, range, falloff);
+            // A sphere of the same power whatever its radius: each spot shines by its own cosine, and the nearer ones do not add light.
+            if (sphere) falloff = max(0.0, -dot(side, direction)) / (max(dot(side, facing), 0.01) * max(range * range, 0.0001));
             float cosine = dot(hit.normal, direction);
             if (cosine > 0.0 && dot(hit.surfaceNormal, direction) > 0.0) {
                 Hit shadow;

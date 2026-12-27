@@ -1,13 +1,20 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-    add("unreal.prepare","Build a new static game package in local space. One GLB per validated LOD, collision boxes, UV1 and import settings.",
+    const Json defects{"self_intersections","zero_uv_triangles","winding_conflicts","non_manifold_edges","degenerate_triangles","uv_overlap_pairs"};
+    add("unreal.prepare","Build a new static game package in local space. One GLB per validated LOD, collision boxes, lightmap UV1 and import settings. "
+        "Every material slot, vertex colors and an existing UV1 are kept. Needs neither Blender nor an AI component.",
         false,{{"id",id_schema},{"workspace",path_schema},{"name",profile_name},{"profile",contract},
             {"lightmap",integer(128,4096)},{"nanite",flag},{"height_cm",numeric(.01f,10000000)},{"clearance",brush.at("clearance")},
             {"pivot",{{"type","string"},{"enum",{"base","centre","origin"}}}},{"sharp_angle",numeric(0,180)},
             {"minimum_iou",numeric(0,1)},{"collision_parts",integer(1,16)},
-            {"ratios",{{"type","array"},{"minItems",0},{"maxItems",5},{"items",numeric(.01f,.999f)}}}},
-        {"id","workspace","name"},[this,static_target,clearance](const Json& p,const cymcp::CallContext& c){
+            {"accept",{{"type","array"},{"items",{{"enum",defects}}},{"uniqueItems",true},{"description",
+                "Defects that do not reject a level. Accept uv_overlap_pairs for tiling or mirrored UVs, self_intersections for parts that are meant to cross. "
+                "Default none."}}},
+            {"ratios",{{"type","array"},{"minItems",0},{"maxItems",5},{"items",numeric(.01f,.999f)},{"description",
+                "Triangles kept by each further level, as shares of the first one, in decreasing order. An empty list writes the first level only. Default [0.65, 0.35]."}}}},
+        {"id","workspace","name"},[this,static_target,clearance,defects](const Json& p,const cymcp::CallContext& c){
             const auto scene=snapshot();
             const auto& src=find_object(scene,p);
+            if (src.rig) throw Error("Game","\""+src.name+"\" is skinned. A static package keeps no armature. Export it with scene.export_file, or prepare a copy without it");
             static_target(src);
             const auto name=p.at("name").get<std::string>();
             if (!name.starts_with("SM_") || name.size()<4 || name.size()>55 ||
@@ -16,10 +23,12 @@
             const auto levels=p.value("ratios",std::vector<double>{.65,.35});
             if (std::adjacent_find(levels.begin(),levels.end(),std::less_equal<>())!=levels.end())
                 throw Error("Game","LOD ratios must decrease");
-            if (src.material_count()!=1 || !src.mesh->uv_present || !src.material.unpainted_textures ||
-                !src.mesh->colors.empty() || !src.mesh->uv1.empty() || glm::any(glm::lessThanEqual(src.scale,vec3(0))))
-                throw Error("Game","Use a textured static UV0 mesh with positive scale, without UV1 or vertex colours");
+            if (glm::any(glm::lessThanEqual(src.scale,vec3(0))))
+                throw Error("Game","\""+src.name+"\" has a zero or negative scale ("+std::to_string(src.scale.x)+", "+std::to_string(src.scale.y)+", "+
+                    std::to_string(src.scale.z)+"). Use a mirror modifier and bake it, or a positive scale");
+            if (!has_uv(*src.mesh)) throw Error("Game","\""+src.name+"\" has no UV0. Create it with mesh.unwrap, then prepare the package again");
             auto high=std::make_shared<Mesh>(*src.mesh);
+            high->uv_present=true;
             vec3 lower(1.e20f),upper(-1.e20f);
             for (auto& v:high->vertices) {
                 v.position*=src.scale;
@@ -37,12 +46,47 @@
                 v.normal=glm::normalize(v.normal/src.scale);
             }
             if (!high->custom_normals) update_normals(*high,*src.mesh);
+            // The given profile applies to every slot. Without one, audit the channels that all slots have.
+            static constexpr std::pair<const char*,const char*> channels[]={{"base_color","baseColorTexture"},{"orm","metallicRoughnessTexture"},
+                {"normal","normalTexture"},{"occlusion","occlusionTexture"},{"emissive","emissiveTexture"}};
+            std::vector<bool> used_slots(src.material_count());
+            for (std::size_t f=0;f<src.mesh->face_count();++f) if (src.mesh->slot(f)<used_slots.size()) used_slots[src.mesh->slot(f)]=true;
+            Json shared=Json::array(),surfaces=Json::array(),notes=Json::array();
+            for (const auto& [key,field]:channels) shared.push_back(field);
+            for (std::size_t i=0;i<src.material_count();++i) {
+                const auto& mat=src.material_at(i);
+                Json present=Json::array(),kept=Json::array();
+                // Paint and coatings are baked to a full set when the file is written.
+                const bool full=mat.textures && (mat.coating || (mat.paint && !mat.paint->empty_pixels()));
+                const auto files=mat.textures?mat.textures->files:Json::object();
+                for (const auto& [key,field]:channels)
+                    if ((full && std::string_view(key)!="emissive") || files.contains(key) ||
+                        (std::string_view(key)=="occlusion" && files.contains("orm") && !files.value("mr_only",false))) present.push_back(field);
+                for (const auto& field:shared) if (!used_slots[i] || std::ranges::find(present,field)!=present.end()) kept.push_back(field);
+                shared=kept;
+                surfaces.push_back({{"slot",i},{"name",mat.name},{"textures",present},{"used",bool(used_slots[i])}});
+                if (mat.parallax.depth>0) notes.push_back("Slot "+std::to_string(i)+": glTF carries no height map. Rebuild the parallax in the Unreal material");
+            }
+            const bool complete=std::ranges::all_of(std::span(channels).first(4),[&](const auto& c){return std::ranges::find(shared,c.second)!=shared.end();});
+            const auto accepted=p.value("accept",std::vector<std::string>{});
             const auto folder=std::filesystem::absolute(path_of(p.at("workspace")))/(name+"-"+cymcp::random_token(16));
             std::filesystem::create_directories(folder);
             Json info{{"asset",name},{"pivot_offset_m",array(pivot)},{"scale_factor",scale},{"dimensions_cm",array(dims*100.f)},
                       {"nanite_requested",p.value("nanite",true)},{"lightmap_coordinate_index",1},
                       {"lightmap_resolution",p.value("lightmap",512)},{"levels",Json::array()},{"valid",true},
-                      {"collision",Json::array()},{"requires_engine_import",true},{"source_stamp",scene.document_stamp}};
+                      {"collision",Json::array()},{"requires_engine_import",true},{"source_stamp",scene.document_stamp},
+                      {"materials",surfaces},{"vertex_colors",!src.mesh->colors.empty()},{"lightmap_source",src.mesh->uv1.empty()?"generated":"authored"}};
+            if (!src.mesh->uv1.empty()) {
+                Mesh second=*src.mesh;
+                std::size_t outside=0;
+                for (std::size_t i=0;i<second.vertices.size();++i) {
+                    second.vertices[i].uv=second.uv1[i];
+                    outside+=glm::any(glm::lessThan(second.uv1[i],glm::vec2(-1e-5f))) || glm::any(glm::greaterThan(second.uv1[i],glm::vec2(1.00001f)));
+                }
+                const auto pairs=analyze_topology(second,{{"uv_overlaps",true},{"limit",1}},c.cancellation).at("welded").at("uv_overlap_pairs");
+                if (outside || pairs!=0) notes.push_back("The existing UV1 has "+pairs.dump()+" overlapping pairs and "+std::to_string(outside)+
+                    " vertices outside the tile. Unsuitable for a lightmap, rebuild it with mesh.unwrap and channel=uv1");
+            }
             vec3 keepLo{},keepHi{};
             if (p.contains("clearance")) {
                 const auto transform=[&](const Json& v){return (vector(v)*src.scale-pivot)*scale;};
@@ -107,6 +151,7 @@
             auto part=geometry_copy(src,1);
             part.position=part.rotation=vec3(0);part.scale=vec3(1);
             part.mesh=high;
+            part.group.clear();
             isolated.scene_.objects={part};
             auto current=high;
             for (std::size_t i=0;i<=levels.size();++i) {
@@ -133,20 +178,65 @@
                 }
                 row["welded"]=w;
                 row["triangles"]=current->indices.size()/3;
-                if (w.at("self_intersections")!=0 || w.at("zero_uv_triangles")!=0 || w.at("winding_conflicts")!=0 ||
-                    w.at("non_manifold_edges")!=0 || w.at("degenerate_triangles")!=0 || w.at("uv_overlap_pairs")!=0 ||
-                    (i && row["comparison"]["min_iou"].get<double>()<p.value("minimum_iou",.94))) {
-                    row["reason"]="geometry_or_silhouette";info["valid"]=false;info["levels"].push_back(row);break;
+                Json found=Json::object(),tolerated=Json::object();
+                for (const auto& check:defects) {
+                    const auto check_name=check.get<std::string>();
+                    if (!w.contains(check_name) || w.at(check_name)==0) continue;
+                    (std::ranges::find(accepted,check_name)!=accepted.end()?tolerated:found)[check_name]=w.at(check_name);
                 }
-                isolated.scene_.objects[0].mesh=current;
-                auto result=isolated.tools().invoke("asset.export",{{"workspace",cymcp::path_utf8(folder)},{"id",1},
-                    {"lightmap",info.at("lightmap_resolution")},{"game_name",title},{"profile",p.value("profile","full")}},c);
-                if (!result.value("lightmap_uv",false)) throw Error("Game","Missing secondary UVs");
-                std::filesystem::copy_file(path_of(result.at("output")),folder/(title+".glb"));
+                if (!tolerated.empty()) row["accepted_defects"]=tolerated;
+                const bool changed=i && row["comparison"]["min_iou"].get<double>()<p.value("minimum_iou",.94);
+                if (!found.empty() || changed) {
+                    row["reason"]="geometry_or_silhouette";
+                    row["defects"]=found;
+                    std::string text;
+                    for (const auto& [key,value]:found.items()) text+=(text.empty()?"":", ")+key+" "+value.dump();
+                    if (changed) text+=(text.empty()?"":", ")+std::string("silhouette below minimum_iou");
+                    row["message"]=title+" was not written: "+text+(found.empty()?"":". Repair the mesh, or list the intended ones in accept");
+                    info["valid"]=false;info["levels"].push_back(row);break;
+                }
+                auto shipped=std::make_shared<Mesh>(*current);
+                if (shipped->uv1.empty()) {
+                    UnwrapOptions unwrap;
+                    unwrap.second_channel=true;
+                    unwrap.resolution=info.at("lightmap_resolution").get<int>();
+                    const auto layout=unwrap_mesh(*shipped,unwrap,c.cancellation);
+                    row["lightmap"]={{"charts",layout.at("charts")},{"coverage",layout.at("coverage")}};
+                }
+                auto& single=isolated.scene_.objects[0];
+                single.mesh=shipped;
+                single.name=title;
+                NativeExport target;
+                target.selected=single.id;
+                target.tangents=true;
+                const auto file=folder/(title+".glb");
+                const auto written=export_native(isolated.scene_,file,target,c.cancellation);
+                if (!i) for (const auto& warning:written.at("warnings")) notes.push_back(warning);
+                Json check{{"path",cymcp::path_utf8(file)}};
+                if (p.contains("profile")) check["profile"]=p.at("profile");
+                else if (complete) check["profile"]="full";
+                else if (!shared.empty()) check["channels"]=shared;
+                if (check.size()>1) {
+                    row["pbr"]=isolated.tools().invoke("export.validate",check,c);
+                    if (!row["pbr"].at("valid").get<bool>()) {
+                        std::string text;
+                        for (std::size_t k=0;k<surfaces.size();++k) {
+                            std::string missing;
+                            for (const auto& error:row["pbr"].at("errors"))
+                                if (error.contains("channel") && error.value("primitive",-1)==int(std::ranges::count(used_slots.begin(),used_slots.begin()+k,true)) && used_slots[k]) {
+                                    const auto channel=error.at("channel").get<std::string>(),why=error.at("reason").get<std::string>();
+                                    missing+=(missing.empty()?"":", ")+channel+(why=="'"+channel+"'"?" missing":" ("+why+")");
+                                }
+                            if (!missing.empty()) text+="\n- slot "+std::to_string(k)+" \""+surfaces[k].at("name").get<std::string>()+"\": "+missing;
+                        }
+                        std::filesystem::remove(file);
+                        throw Error("Game","The materials do not meet the "+p.value("profile","full")+" profile. Leave profile out to accept the channels that exist"+text);
+                    }
+                } else row["pbr"]={{"valid",true},{"profile","none"},{"textures",Json::array()}};
                 row["file"]=title+".glb";
-                row["pbr"]=result.at("validation");
                 info["levels"].push_back(std::move(row));
             }
+            info["warnings"]=notes;
             info["output"]=cymcp::path_utf8(folder/"game.json");
             write_json(folder/"game.json",info,max_scene_bytes);
             return info;
