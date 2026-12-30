@@ -206,6 +206,9 @@ struct Light {
     bool operator==(const Light&) const = default;
 };
 
+struct Plan;
+struct WalkLayout;
+
 struct Scene {
     std::vector<Object> objects;
     std::vector<cymcp::Json> connections;
@@ -218,6 +221,8 @@ struct Scene {
     float sky = 1;
     std::shared_ptr<const PhysicsCache> physics;
     std::shared_ptr<const Retopology> retopology;
+    std::shared_ptr<const Plan> plan;
+    std::shared_ptr<const WalkLayout> layout;
     AnimationRange animation;
 };
 
@@ -230,7 +235,7 @@ struct PhotoDisplay {
     bool operator==(const PhotoDisplay&) const = default;
 };
 
-inline constexpr float closest_view = .005f, farthest_view = 500; // Camera distance to its target, in metres.
+inline constexpr float closest_view = .005f, farthest_view = 2500; // Camera distance to its target, in metres.
 struct ViewportState {
     glm::vec3 target{0, 0, 1.0f};
     float yaw = -1.20f, pitch = 0.42f, distance = 6.7f;

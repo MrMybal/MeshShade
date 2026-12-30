@@ -51,7 +51,7 @@ const std::vector<Profile>& profiles() {
              "mesh.repair_orientation", "mesh.analyze_topology", "mesh.clearance.validate", "mesh.thickness", "mesh.unwrap", "mesh.preview_image", "group.*",
              "scene.assemble", "scene.budget", "scene.check_connections", "scene.check_contacts", "support.*", "material.audit", "material.clean_borders", "scene.import_file", "scene.export*", "material.bake_high_to_low"}},
         {"cad", "Sketches, solids, buildings and geometry graphs.",
-            {"cad.*", "architecture.*", "graph.*", "mesh.boolean", "mesh.revolve", "mesh.extrude_profile", "mesh.bake", "group.*"}}};
+            {"cad.*", "architecture.*", "plan.*", "walk.*", "graph.*", "mesh.boolean", "mesh.revolve", "mesh.extrude_profile", "mesh.bake", "group.*"}}};
     return values;
 }
 

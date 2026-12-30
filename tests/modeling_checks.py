@@ -287,7 +287,7 @@ def messages(call):
                     if not value.get("description")]
     assert not undocumented, undocumented
     crate = box(call, [1, 1, 1])
-    refused(call, "0.001", "0.005", "500", tool="view.set", distance=.001)
+    refused(call, "0.001", "0.005", "2500", tool="view.set", distance=.001)
     refused(call, "sphere", "torus", tool="mesh.add", type="cubes")
     refused(call, "position", tool="mesh.add", type="box", postion=[0, 0, 0])
     refused(call, "radius", "segments", tool="mesh.bevel", id=crate, radius=.01, xyz=1)

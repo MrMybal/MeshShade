@@ -1,5 +1,18 @@
 # Changelog
 
+## [0.19.0] - 2026-12-30
+
+### Plans et visites
+
+- Création de plans paramétriques et validation des trajets de livraison. Les modifications locales limitent le recalcul aux éléments et aux parcours concernés.
+- Visite à hauteur humaine avec collisions et guidage entre niveaux. Les changements apportés aux planchers, aux ascenseurs et au mobilier actualisent la visite.
+- Édition de la coque par profils, sommets, arêtes et faces. Le contrôle des raccords et des fentes distingue les ouvertures protégées des défauts à corriger.
+- Commandes `plan.*` et `walk.*` dans le profil MCP `cad`. Exemples de plans pour une station, un atelier et une soute.
+
+### Compatibilité
+
+- Lecture des formats 1 à 51. La 0.18.0 lit les formats 1 à 12. Sauvegarder les projets avec leurs ressources `.assets` et leur éventuel fichier `.walk` avant migration.
+
 ## [0.18.0] - 2026-12-27
 
 ### Projets

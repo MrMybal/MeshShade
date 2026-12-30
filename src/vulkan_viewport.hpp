@@ -21,6 +21,7 @@ struct ViewCamera {
     glm::vec3 eye;
     glm::mat4 clip;
     bool grid = true;
+    std::span<const glm::vec4> walk_lighting{};
 };
 
 struct RenderRequest {

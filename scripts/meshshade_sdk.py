@@ -5,7 +5,9 @@ import json
 import math
 import subprocess
 import tempfile
+from copy import deepcopy
 from pathlib import Path
+from threading import Lock
 import urllib.error
 import urllib.request
 
@@ -23,6 +25,43 @@ def request_timeout(name):
     return 330  # Blender, Python and render workers: 4 minutes, plus the transfer of a large mesh.
 
 
+class PlanPreviews:
+    """Keep only the most recently requested preview for one document/view.
+
+    Issue request() in gesture order, then dispatch client.invoke("plan.preview",
+    **args) on workers. Supply the live document revision on delivery and draw.
+    No sequencing state is shared between views or sent to other clients.
+    """
+    def __init__(self):
+        self._lock = Lock()
+        self._sequence = 0
+        self._revision = self._result = None
+
+    def request(self, revision, changes):
+        with self._lock:
+            self._sequence += 1
+            self._revision, self._result = revision, None
+            return dict(expected_revision=revision, request_id=self._sequence, changes=deepcopy(changes))
+
+    def accept(self, result, revision):
+        with self._lock:
+            if (self._revision != revision or result.get("revision") != revision
+                    or result.get("request_id") != self._sequence or not result.get("preview")
+                    or result.get("stale", True) or self._result is not None):
+                return False
+            self._result = result
+            return True
+
+    def current(self, revision):
+        with self._lock:
+            return self._result if self._revision == revision else None
+
+    def cancel(self):
+        with self._lock:
+            self._sequence += 1
+            self._revision = self._result = None
+
+
 class Client:
     def __init__(self, executable=None, *, port=None, token=None):
         if (executable is None) == (port is None):
@@ -31,6 +70,7 @@ class Client:
             raise ValueError("Provide a valid desktop port and token")
         self.port, self.token = port, token
         self.process = None
+        self._jsonl_lock = Lock()
         if executable is not None:
             self.process = subprocess.Popen(
                 [executable, "jsonl"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
@@ -68,9 +108,12 @@ class Client:
         body = json.dumps(request, ensure_ascii=True, allow_nan=False)
         if self.process is not None:
             try:
-                self.process.stdin.write(body + "\n")
-                self.process.stdin.flush()
-                payload = self.process.stdout.readline()
+                # The CLI has no response IDs. Keep each request paired with its
+                # own line even when several preview workers share one client.
+                with self._jsonl_lock:
+                    self.process.stdin.write(body + "\n")
+                    self.process.stdin.flush()
+                    payload = self.process.stdout.readline()
             except BrokenPipeError as error:
                 raise MeshShadeError("ConnectionClosed", "MeshShade CLI stopped") from error
             if not payload:

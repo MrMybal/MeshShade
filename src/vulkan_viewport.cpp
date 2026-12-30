@@ -1282,7 +1282,7 @@ struct VulkanViewport::Impl {
         smart_revision = revision;
     }
 
-    void upload_lights(Frame& frame, const Scene& scene) {
+    void upload_lights(Frame& frame, const Scene& scene, std::span<const glm::vec4> walk = {}) {
         const auto revision = scene.display_revision ? scene.display_revision : scene.content_revision;
         if (frame.lights_revision == scene.revision && frame.material_revision == revision) return;
         prepare_smart_layers(scene);
@@ -1301,6 +1301,7 @@ struct VulkanViewport::Impl {
         data.insert(data.end(), smart_layers.begin(), smart_layers.end());
         data[0].z = static_cast<float>(data.size());
         data.insert(data.end(), atlas_regions.begin(), atlas_regions.end());
+        if (!walk.empty()) data.assign(walk.begin(), walk.end());
         const auto bytes = data.size() * sizeof(glm::vec4);
         if (bytes > max_storage_range) throw std::length_error("Material metadata exceeds the Vulkan storage range");
         reserve(frame.lights, bytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
@@ -1414,7 +1415,7 @@ struct VulkanViewport::Impl {
             }
             push.extra.z=object.decal?1.f+object.decal->opacity:0.f;
             push.extra.w=static_cast<float>(object.mask_color); // Exact for 24 bits.
-            push.offset_and_mode.w=object.show_skin_weights?3.f:object.id==scene.selected?1.f:0.f;
+            push.offset_and_mode.w=!camera.walk_lighting.empty()?4.f:object.show_skin_weights?3.f:object.id==scene.selected?1.f:0.f;
             for (std::size_t slot=0;slot<mesh->ranges.size();++slot) {
                 const auto& range=mesh->ranges[slot];
                 if (!range.count) continue;
@@ -1579,7 +1580,7 @@ struct VulkanViewport::Impl {
         begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
         check(vkBeginCommandBuffer(cmd, &begin));
         prepare_atlas(scene, cmd, frame);
-        upload_lights(frame, scene);
+        upload_lights(frame, scene, camera.walk_lighting);
         if (use_path) upload_path(cmd, frame, scene, ray_query);
         else prepare_geometry(cmd, frame, scene, camera.eye);
         const bool hardware = use_path && ray_query && !path.triangles.empty();

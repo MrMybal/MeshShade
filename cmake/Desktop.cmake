@@ -89,7 +89,7 @@ list(APPEND shader_products "${denoise_shader}")
 add_custom_target(meshshade-shaders DEPENDS ${shader_products})
 
 add_library(meshshade-desktop STATIC src/desktop.cpp src/cyinstaller_update.cpp src/vulkan_viewport.cpp src/path_scene.cpp src/workspaces.cpp
-    src/sketch_editor.cpp)
+    src/sketch_editor.cpp src/walk.cpp src/walk_sync.cpp src/walk_ui.cpp)
 target_link_libraries(meshshade-desktop PUBLIC MeshShade::SDK PRIVATE CyMCP::MCP CyUI::Core CyUI::Nodes glfw volk::volk)
 target_include_directories(meshshade-desktop SYSTEM PRIVATE "${stb_SOURCE_DIR}")
 target_compile_definitions(meshshade-desktop PRIVATE GLFW_INCLUDE_NONE MESHSHADE_RELEASE_VERSION="${PROJECT_VERSION}")

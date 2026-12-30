@@ -1,6 +1,6 @@
 # Décalques MeshShade et profils Shaderixel
 
-MeshShade 0.18.0 lit un PNG RGBA, un préréglage `MeshShade.Decal.1` ou un profil Shaderixel `.sxdecal.json` ou `.sxmat.json`. Pour projeter un motif avec son relief, passez le chemin du profil à `decal.project` et gardez les images à côté du JSON.
+MeshShade lit un PNG RGBA, un préréglage `MeshShade.Decal.1` ou un profil Shaderixel `.sxdecal.json` ou `.sxmat.json`. Pour projeter un motif avec son relief, passez le chemin du profil à `decal.project` et gardez les images à côté du JSON.
 
 ## Un matériau par fichier
 

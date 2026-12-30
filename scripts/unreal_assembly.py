@@ -37,7 +37,7 @@ def transform(p):
                        scale=u.Vector(*p["scale"]))
 
 
-def build(package, destination):
+def build(package, destination, *, separate=False):
     root = Path(package).resolve()
     data = json.loads((root / "assembly.json").read_bytes())
     if data["format"] != "MeshShade.Assembly.1" or data["unit"] != "m":
@@ -241,6 +241,12 @@ def build(package, destination):
         library.save_loaded_asset(mi, False)
         instances[key] = mi
         return mi
+
+    # A test level or mechanical assembly may need individually movable actors.
+    # Keep the same import and PBR path as the instanced blueprint in this case.
+    if separate:
+        return [(models[g["source"]], [material(m) for m in g["materials"]], g["placements"])
+                for g in data["groups"]]
 
     factory = u.BlueprintFactory()
     factory.set_editor_property("parent_class", u.Actor)

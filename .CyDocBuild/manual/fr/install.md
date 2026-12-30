@@ -5,7 +5,7 @@ description: Installer MeshShade sous Windows ou Linux, le mettre à jour et con
 section: Manuel MeshShade
 parent: overview
 order: 2
-sourceRevision: 9
+sourceRevision: 10
 ---
 
 # Installer et mettre à jour
@@ -18,7 +18,7 @@ Les outils liés à Blender démarrent un processus Blender séparé. Installer 
 
 ## Linux x64 {#linux}
 
-Utiliser le `.run` pour une installation personnelle ou installer le `.deb` téléchargé avec `sudo apt install ./MeshShade-0.18.0-linux-x64.deb`. Le paquet cible les distributions compatibles avec Ubuntu 24.04, Vulkan 1.1, les bibliothèques d’exécution X11 ou Wayland et Python 3.12 pour les bibliothèques STEP et IFC fournies. Garder le format installé lors des mises à jour.
+Utiliser le `.run` pour une installation personnelle ou installer le `.deb` téléchargé avec `sudo apt install ./MeshShade-0.19.0-linux-x64.deb`. Le paquet cible les distributions compatibles avec Ubuntu 24.04, Vulkan 1.1, les bibliothèques d’exécution X11 ou Wayland et Python 3.12 pour les bibliothèques STEP et IFC fournies. Garder le format installé lors des mises à jour.
 
 ## Copies portables {#portable}
 
@@ -26,9 +26,11 @@ CyInstaller réserve `*-portable-payload.zip` à la mise à jour des copies exis
 
 ## Mise à jour et récupération {#update}
 
-**Compatibilité des projets** — MeshShade 0.18.0 lit les formats 1 à 12. Les projets qui contiennent des zones nommées, des photos ou des données binaires utilisent le format 12, illisible par la 0.16.0. Gardez une copie avant d’enregistrer. À partir de 16 Mio de géométrie, de cibles et de poids, `scene.save` écrit par défaut un fichier binaire. Déplacez le dossier `Nom.assets` avec `Nom.meshshade`.
+**Compatibilité des projets** — MeshShade 0.19.0 lit les formats 1 à 51. La 0.18.0 lit les formats 1 à 12. Gardez une copie avant d’enregistrer un plan dans un format plus récent. Lorsque vous déplacez `Nom.meshshade`, emportez aussi le dossier `Nom.assets` et le fichier de visite `Nom.walk` s’ils existent.
 
-Si la 0.17.0 refusait d’ouvrir un projet où une couture UV coupait un quad, ouvrez le fichier d’origine dans la 0.18.0 et enregistrez une copie. Conservez le dossier `.assets` correspondant à côté du projet, en particulier si la géométrie est stockée en binaire.
+Pour démarrer la visite d’un projet équipé d’un fichier `.walk`, lancez `MeshShade --open Nom.meshshade --visit` depuis le dossier de l’application avec le chemin du projet. Les calculs fins portent sur la géométrie numérique du doublage. Ils ne certifient pas la tenue en pression.
+
+Si la 0.17.0 refusait d’ouvrir un projet où une couture UV coupait un quad, ouvrez le fichier d’origine dans la 0.19.0 et enregistrez une copie. Conservez le dossier `.assets` correspondant à côté du projet, en particulier si la géométrie est stockée en binaire.
 
 Dans une installation gérée, choisir **File → Check for updates…**. Si une version est disponible, **Open CyInstaller** affiche ses notes et les choix d’installation. Enregistrer le travail lorsque MeshShade demande de fermer. CyInstaller vérifie le paquet, l’installe et relance l’éditeur. Si une mise à jour échoue plusieurs fois avant la confirmation du démarrage, CyInstaller propose la version précédente lorsqu’elle est disponible.
 
@@ -40,4 +42,4 @@ Les préférences installées et le profil MCP restent dans `%LOCALAPPDATA%\Mesh
 
 ### Migrer une installation Windows 0.10.1 signée {#migration}
 
-Enregistrer le travail et sauvegarder les projets ainsi que `%LOCALAPPDATA%\MeshShade`. Fermer MeshShade, désinstaller la 0.10.1 avec le choix **Conserver** la configuration et les données, puis lancer le setup hors ligne 0.18.0. Depuis la CLI de l’ancienne installation, la commande est `_cyinstall\cyinstall.exe uninstall --app mrmybal.meshshade`, sans `--clean`. Le reçu signé refuse le mode GitHub lors d’une mise à jour ordinaire. Pour une ancienne version portable autonome, extraire la 0.18.0 dans un nouveau dossier et copier les projets dans `Projects` ainsi que l’ancien fichier `editor.json` dans `UserData/config` pour récupérer ses réglages.
+Enregistrer le travail et sauvegarder les projets ainsi que `%LOCALAPPDATA%\MeshShade`. Fermer MeshShade, désinstaller la 0.10.1 avec le choix **Conserver** la configuration et les données, puis lancer le setup hors ligne 0.19.0. Depuis la CLI de l’ancienne installation, la commande est `_cyinstall\cyinstall.exe uninstall --app mrmybal.meshshade`, sans `--clean`. Le reçu signé refuse le mode GitHub lors d’une mise à jour ordinaire. Pour une ancienne version portable autonome, extraire la 0.19.0 dans un nouveau dossier et copier les projets dans `Projects` ainsi que l’ancien fichier `editor.json` dans `UserData/config` pour récupérer ses réglages.

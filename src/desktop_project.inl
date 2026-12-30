@@ -117,7 +117,13 @@
         }
         if (replaced) {
             welcome = false;
+            visit.reset();
+            paused_visit.reset();
             moving.reset();
+            reset_door_drag();
+            door_locked = door_guides = door_tools = true;
+            door_section = door_fault = false;
+            freight = {};
             reset_paint_stroke();
             paint_queue.clear();
         }
@@ -201,6 +207,21 @@
     }
 
     void finish_project_io() {
+        // A linked walk stores the static surroundings, not a second editable
+        // project. Carry it along on Save As, without replacing an existing walk.
+        if (job_tool=="scene.save" && !project_path.empty() && job_project!=project_path) {
+            std::ifstream input(visit_path(),std::ios::binary);
+            char magic[8];
+            if (input.read(magic,8) && (std::string_view(magic,8)=="MSWALK02" || std::string_view(magic,8)=="MSWALK03")) {
+                auto companion=job_project;
+                companion.replace_extension(".walk");
+                std::error_code ec;
+                if (!std::filesystem::copy_file(visit_path(),companion,std::filesystem::copy_options::skip_existing,ec)) {
+                    if (ec) error="Projet enregistré. Copie de la visite impossible.";
+                    else message="Projet enregistré. Fichier de visite existant conservé.";
+                }
+            }
+        }
         if (!restoring.empty()) {
             // A restored copy belongs to no file until the user chooses one.
             session.set_document_file({}, std::nullopt);

@@ -44,6 +44,7 @@ Surface vertexMain(VertexIn input) {
     output.localPosition = input.axisX.xyz*p.x + input.axisY.xyz*p.y + input.axisZ.xyz*p.z;
     output.world = output.localPosition + input.offset.xyz;
     output.clip = mul(view.clipFromWorld, float4(output.world, 1.0));
+    if (view.offsetAndMode.w == 4.0 && input.wear == 6.0) output.clip.z *= 1.00035;
     float3 n = input.normal / scale;
     output.normal = normalize(input.axisX.xyz*n.x + input.axisY.xyz*n.y + input.axisZ.xyz*n.z);
     output.uv = input.uv;
@@ -57,9 +58,82 @@ float gridLine(float2 xy) {
     return 1.0 - min(min(delta.x, delta.y), 1.0);
 }
 
+float walkLight(uint i) {
+    return lighting[1+i/4][i%4];
+}
+
+float floorLight(float2 pos) {
+    float4 grid = lighting[0];
+    float2 xy = (pos-grid.xy)*grid.z;
+    float radius = max(abs(xy.x-grid.w*.5),abs(xy.y-grid.w*.5));
+    if (radius>=grid.w*.48) return 1;
+    uint width = uint(grid.w);
+    uint index = uint(xy.y)*width+uint(xy.x);
+    float a = lerp(walkLight(index),walkLight(index+1),frac(xy.x));
+    float b = lerp(walkLight(index+width),walkLight(index+width+1),frac(xy.x));
+    return lerp(.36+.64*lerp(a,b,frac(xy.y)),1.,smoothstep(.35,.48,radius/grid.w));
+}
+
+float3 orbitalSky(float3 ray) {
+    float2 st = float2(atan2(ray.y,ray.x),asin(clamp(ray.z,-1,1)))*265;
+    float2 seed = frac(floor(st)*float2(.11369,.13787));
+    float hash = frac(145.7*dot(seed,seed.yx+.13));
+    float star = smoothstep(.989,1,hash)*(1-smoothstep(.04,.47,length(frac(st)-.5)));
+    float limb = ray.z+.21+.045*ray.x;
+    float3 space = float3(.014,.028,.067)+star*.98;
+    float3 ocean = lerp(float3(.025,.11,.21),float3(.32,.54,.72),exp(min(0,limb*15)));
+    float3 haze = float3(.17,.43,.75)*exp(-abs(limb)*57);
+    return lerp(ocean,space,smoothstep(-.004,.003,limb))+haze;
+}
+
+// The walk snapshot uses packed, linear vertex colours and double-sided flat geometry.
+float4 walkSurface(Surface s, float3 eye) {
+    float3 p = s.world;
+    float3 albedo = float3(s.uv, s.mask);
+    float3 n = normalize(s.normal);
+    float3 v = normalize(eye-p);
+    if (abs(s.wear-5)<.1) return float4(orbitalSky(-v),1);
+    if (dot(v,n)<0) n = -n;
+    float dist = length(eye-p);
+    float rim = pow(1-saturate(dot(n,v)),4.0);
+    if (abs(s.wear-3)<.1) return float4(albedo,1); // signs, floor markers
+    if (abs(s.wear-1)<.1) {
+        float horizon = pow(saturate(1-abs(reflect(-v,n).z+.12)),18);
+        return float4(lerp(float3(.29,.47,.59),float3(.88,.94,.98),horizon),.16+.63*rim);
+    }
+    float2 uv = abs(n.z)>.65 ? p.xy : float2(dot(p.xy,normalize(float2(-n.y,n.x))),p.z);
+    float2 tile = abs(n.z)>.65 ? float2(2,2) : float2(2.4,1.5);
+    float2 cell = abs(frac(uv/tile+.5)-.5)*tile;
+    float aa = clamp(length(fwidth(uv))*.6,.002,.07);
+    float joint = min(cell.x,cell.y);
+    float groove = 1-smoothstep(.005,.007+aa,joint);
+    float rivet = 1-smoothstep(.016,.022+aa,length(cell-.09));
+    float grain = frac(52.982*frac(dot(floor(uv*116),float2(.06711,.005837))));
+    float finish = 1 + .055*(grain-.5);
+    if (s.wear<.1 || s.wear>5.5) finish *= 1-(.52*groove+.42*rivet)*(1-smoothstep(10,42,dist));
+    if (n.z>.92 && abs(eye.z-p.z-1.68)<.30) finish *= floorLight(p.xy);
+
+    // A soft ceiling wash plus grazing light to distinguish both sides of an opening.
+    float3 local = float3((.5-frac(p.xy/8))*8, eye.z-p.z+3.1);
+    float3 light = normalize(local);
+    float power = clamp(1.37-dot(local,local)*.022,.24,1.0);
+    float height = smoothstep(-1.6,-.3,p.z-eye.z);
+    float3 ambient = float3(.32,.39,.48)*(.97+.21*n.z);
+    float3 warm = float3(1,.84,.64)*power*(.35+1.12*saturate(dot(n,light)));
+    float window = saturate(dot(n,normalize(float3(.55,-.74,.82))));
+    float highlight = pow(saturate(dot(n,normalize(light+v))),32);
+    float3 col = albedo*(ambient+warm+.21*window)*finish;
+    if (abs(n.z)<.25) col *= .69+.31*height;
+    col += float3(.16,.135,.09)*highlight*power + float3(.026,.054,.084)*rim;
+    if (abs(s.wear-2)<.1) col = albedo*2.6+float3(.25,.2,.13);
+    col = lerp(col,float3(.105,.16,.22),min(.68,1-exp(-dist*.004)));
+    return float4(pow(saturate(col),.4545),1);
+}
+
 [shader("fragment")]
 float4 fragmentMain(Surface surface) : SV_Target {
     float3 eye = view.eyeAndMetallic.xyz;
+    if (view.offsetAndMode.w == 4.0) return walkSurface(surface, eye);
     if (view.offsetAndMode.w == 2.0) {
         float2 xy = surface.world.xy;
         float dist = length(surface.world - eye);

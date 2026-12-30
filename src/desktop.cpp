@@ -1,11 +1,14 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "vulkan_viewport.hpp"
+#include "walk.hpp"
 #include "desktop_entry.hpp"
 #include "cyinstaller_update.hpp"
 #include "path_scene.hpp"
 #include "weld.hpp"
 #include "workspaces.hpp"
 #include "meshshade/automation.hpp"
+#include "meshshade/plan.hpp"
+#include "meshshade/facility.hpp"
 #include "meshshade/preview.hpp"
 #include "meshshade/surface.hpp"
 #include "meshshade/workers.hpp"
@@ -41,12 +44,14 @@
 #include <bit>
 #include <cctype>
 #include <csignal>
+#include <cstdio>
 #include <ctime>
 #include <chrono>
 #include <cmath>
 #include <cstdlib>
 #include <deque>
 #include <future>
+#include <fstream>
 #include <functional>
 #include <span>
 #include <iostream>
@@ -228,7 +233,7 @@ struct Camera : ViewportState {
         const vec3 eye = target + distance * vec3{
             std::cos(yaw) * std::cos(pitch), std::sin(yaw) * std::cos(pitch), std::sin(pitch)};
         // Reversed depth: one at the near plane, zero at the far plane.
-        auto projection = glm::perspectiveRH_ZO(glm::radians(37.0f), aspect, 1500.0f, std::min(.02f, distance * .1f));
+        auto projection = glm::perspectiveRH_ZO(glm::radians(37.0f), aspect, std::max(1500.f, distance*2.5f), std::min(.02f, distance * .1f));
         projection[1][1] *= -1;
         return {eye, projection * glm::lookAtRH(eye, target, vec3(0, 0, 1))};
     }
@@ -554,6 +559,27 @@ struct Editor {
     bool open_sketch{};
     std::string project_name{"Untitled scene"};
     std::filesystem::path project_path, job_project, profile_file, examples_dir, documentation_file;
+    std::unique_ptr<Walk> visit, paused_visit;
+    void leave_visit() {
+        if (visit && visit->layers) {
+            visit->exit=false;
+            visit->furnishing=false;
+            visit->building_panel=false;
+            visit->outline={};
+            visit->following=visit->resume=false;
+            paused_visit=std::move(visit);
+        } else visit.reset();
+        activity.exposed=true;
+    }
+    std::filesystem::path visit_path() const {
+        return project_path.empty() ? project_path : std::filesystem::path(project_path).replace_extension(".walk");
+    }
+    void enter_visit() {
+        try {
+            visit = paused_visit ? std::move(paused_visit) : std::make_unique<Walk>(visit_path());
+            animation_playing = simulation_playing = freight.playing = false;
+        } catch (const std::exception& e) { error = to_utf8(e.what()); }
+    }
     std::vector<std::filesystem::path> recent_projects;
     std::optional<ProjectRequest> deferred_project;
     std::uint64_t document_generation = std::numeric_limits<std::uint64_t>::max(), document_id{};
@@ -1409,6 +1435,11 @@ struct Editor {
 #include "desktop_modules.inl"
 #include "desktop_face.inl"
 #include "desktop_photo.inl"
+#include "desktop_plan.inl"
+#include "desktop_freight.inl"
+#ifdef MESHSHADE_RADIAL_LAYOUT
+#include "../extensions/radial/desktop.inl"
+#endif
 #include "desktop_inspector.inl"
 #include "desktop_gizmo.inl"
 #include "desktop_layers.inl"
@@ -1462,8 +1493,10 @@ struct Editor {
             !ImGui::IsMouseHoveringRect({rect.x + rect.width - shading_tools_width - 12, rect.y + 12},
                                        {rect.x + rect.width - 12, rect.y + 49});
         const auto& io = ImGui::GetIO();
-        if (over && !moving && ImGui::IsMouseClicked(ImGuiMouseButton_Right)) orbiting = true;
-        if (over && !moving && ImGui::IsMouseClicked(ImGuiMouseButton_Middle)) panning = true;
+        const bool fixed_cut = mode == Mode::architecture && scene.plan && ((door_tools && door_section) ||
+            (scene.plan->facility && freight.cut));
+        if (over && !moving && !door_drag && !fixed_cut && ImGui::IsMouseClicked(ImGuiMouseButton_Right)) orbiting = true;
+        if (over && !moving && !door_drag && !fixed_cut && ImGui::IsMouseClicked(ImGuiMouseButton_Middle)) panning = true;
         if (!ImGui::IsMouseDown(ImGuiMouseButton_Right)) orbiting = false;
         if (!ImGui::IsMouseDown(ImGuiMouseButton_Middle)) panning = false;
         if (photo) {
@@ -1489,11 +1522,13 @@ struct Editor {
             const auto up = glm::cross(side, forward);
             orbit.target += (up * io.MouseDelta.y - side * io.MouseDelta.x) * (orbit.distance * 0.0018f);
         }
-        if (over && !moving && !photo) orbit.distance = std::clamp(orbit.distance * std::exp(-io.MouseWheel * 0.14f), closest_view, farthest_view);
+        if (over && !moving && !photo && !door_drag && !fixed_cut)
+            orbit.distance = std::clamp(orbit.distance * std::exp(-io.MouseWheel * 0.14f), closest_view, farthest_view);
         if (!moving && !io.KeyCtrl && !io.WantTextInput && !ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopupId) &&
             ImGui::IsKeyPressed(ImGuiKey_F)) orbit.frame(selection);
         save_camera(before);
-        const auto view = camera();
+        auto view = camera();
+        if (scene.plan) view.grid=false; // The station spans both sides of Z=0.
         if (photo) draw_photo(rect, *photo, scene);
         if (mode != Mode::model || !selection || selection->design || !workspaces.selection_mode() ||
             io.AppFocusLost || ImGui::IsKeyPressed(ImGuiKey_Escape)) {
@@ -1552,6 +1587,7 @@ struct Editor {
         const bool rig_used = placing || rig_pointer(rect, view, scene, selection, over && !orbiting && !panning, pressure);
         const bool retopo_used = placing || retopo_pointer(rect, view, scene, over && !orbiting && !panning);
         const bool move_used = box_input || rig_used || retopo_used ||
+            door_overlay(rect, view, scene, over && !orbiting && !panning) ||
             move_gizmo(rect, view, scene, selection, over && !orbiting && !panning);
         if (!placing) paint_input(rect, view, scene, over, pressure);
         if (stroke_object && (mode != Mode::sculpt || io.AppFocusLost || ImGui::IsKeyPressed(ImGuiKey_Escape))) {
@@ -1705,7 +1741,7 @@ struct Editor {
         if (std::exchange(activity.exposed, false) || revision != activity.revision || generation != activity.generation ||
             view != activity.view || status != activity.status || width != activity.width || height != activity.height ||
             !ImGui::GetCurrentContext()->InputEventsQueue.empty() || ImGui::IsAnyMouseDown() ||
-            simulation_playing || animation_playing || stroke_object || moving || confirm_project || next_file != FileAction::none)
+            simulation_playing || animation_playing || freight.playing || stroke_object || moving || confirm_project || next_file != FileAction::none)
             activity.last_change = now;
         activity.revision = revision;
         activity.generation = generation;
@@ -1809,7 +1845,23 @@ int meshshade::run_desktop(const std::vector<std::string>& args, const std::file
                            bool application) {
     if (args.size() == 3 && args[0] == "--render-job")
         return execute_render(resources, path_of(args[1]), path_of(args[2]));
+    if (args.size() == 3 && (args[0] == "--check-visit" || args[0] == "--check-hull" || args[0]=="--check-seal")) {
+        Walk walk(path_of(args[1]));
+        if (walk.layers) {
+            Session test(resources);
+            auto project=path_of(args[1]);
+            project.replace_extension(".meshshade");
+            test.tools().invoke("scene.open",{{"path",cymcp::path_utf8(project)}});
+            walk.synchronize(test.snapshot());
+        }
+        if (args[0]=="--check-seal") write_json(path_of(args[2]),walk.check_seal(),16*1024*1024);
+        else if (args[0]=="--check-hull") write_json(path_of(args[2]),walk.check_hull(),16*1024*1024);
+        else write_json(path_of(args[2]), walk.verify(), 1024*1024);
+        return 0;
+    }
     int smoke = 0, port = 0, smoke_idle = 0;
+    bool measure = false, start_visit = false;
+    std::filesystem::path smoke_export;
     std::optional<std::string> mcp_profile;
     const auto* configured_tools = std::getenv("MESHSHADE_MCP_TOOLS");
     std::string mcp_tools = configured_tools && *configured_tools ? configured_tools : "full";
@@ -1817,8 +1869,10 @@ int meshshade::run_desktop(const std::vector<std::string>& args, const std::file
     std::filesystem::path initial_project, capture, replay_path, report_path, initial_live;
     int initial_width = 1440, initial_height = 880;
     for (std::size_t i = 0; i < args.size(); ++i) {
+        if (args[i] == "--visit") { start_visit = true; continue; }
         if (args[i] == "--help") {
-            std::cout << "MeshShade [--open PROJECT] [--link-unreal FILE] [--mcp-port PORT] [--mcp-profile PROFILE] [--mcp-tools TOOLS] [--smoke FRAME_COUNT]\n";
+            std::cout << "MeshShade --open PROJECT --visit | --check-visit FILE.walk REPORT.json | --check-hull FILE.walk REPORT.json | --check-seal FILE.walk REPORT.json\n";
+            std::cout << "MeshShade [--open PROJECT] [--link-unreal FILE] [--mcp-port PORT] [--mcp-profile PROFILE] [--mcp-tools TOOLS] [--smoke FRAME_COUNT [--smoke-report FILE] [--smoke-metrics] [--smoke-export FILE.glb]]\n";
             return 0;
         }
         if (args[i] == "--version") {
@@ -1861,6 +1915,14 @@ int meshshade::run_desktop(const std::vector<std::string>& args, const std::file
             report_path = path_of(args[++i]);
             continue;
         }
+        if (args[i] == "--smoke-metrics") {
+            measure = true;
+            continue;
+        }
+        if (args[i] == "--smoke-export" && i + 1 < args.size()) {
+            smoke_export = path_of(args[++i]);
+            continue;
+        }
         if (args[i] == "--size" && i + 1 < args.size()) {
             const auto& size = args[++i];
             const auto split = size.find('x');
@@ -1882,7 +1944,11 @@ int meshshade::run_desktop(const std::vector<std::string>& args, const std::file
     }
     if (!capture.empty() && (!smoke || capture.extension() != ".png"))
         throw std::invalid_argument("--capture requires --smoke and an output .png");
-    if (!smoke && (!replay_path.empty() || !report_path.empty() || smoke_idle))
+    if (measure && report_path.empty())
+        throw std::invalid_argument("--smoke-metrics requires --smoke-report");
+    if (!smoke_export.empty() && smoke_export.extension() != ".glb")
+        throw std::invalid_argument("--smoke-export requires an output .glb");
+    if (!smoke && (!replay_path.empty() || !report_path.empty() || !smoke_export.empty() || smoke_idle))
         throw std::invalid_argument("Editor replay requires a hidden --smoke run");
     const auto replay = replay_path.empty() ? Json::array() : read_json(replay_path, 64 * 1024);
     if (!replay.is_array()) throw std::invalid_argument("Expected an array of editor input events");
@@ -1979,6 +2045,10 @@ int meshshade::run_desktop(const std::vector<std::string>& args, const std::file
     Editor editor(session, window.get(), uv_canvas, comparison_canvas, updates);
     editor.cyveyl_available = renderer.hardware_ray_query() && !cyveyl_worker(resources).empty();
     editor.initialize_project(initial_project, resources, application, smoke != 0);
+    if (start_visit) {
+        if (initial_project.empty()) throw std::invalid_argument("--visit requires --open PROJECT");
+        editor.visit=std::make_unique<Walk>(editor.visit_path());
+    }
     if (!initial_project.empty()) {
         const auto opened=session.snapshot();
         const auto active=std::ranges::find(opened.objects,opened.selected,&Object::id);
@@ -2011,6 +2081,13 @@ int meshshade::run_desktop(const std::vector<std::string>& args, const std::file
         static_cast<Editor*>(glfwGetWindowUserPointer(handle))->activity.exposed = true;
     });
     int rendered = 0;
+    Json walk_checks=Json::array();
+    Json metrics = Json::object();
+    if (measure) {
+        metrics["frame_ms"]=Json::array();
+        metrics["gestures"]=Json::array();
+        metrics["device"]=renderer.device_name();
+    }
     int path_frames = 0;
     std::size_t input_index = 0;
     std::shared_ptr<const Scene> document;
@@ -2019,6 +2096,7 @@ int meshshade::run_desktop(const std::vector<std::string>& args, const std::file
     int failures = 0, frame_errors = 0, idle_frames = 0;
     double idle_until = 0, retry_at = 0;
     while (!glfwWindowShouldClose(window.get())) {
+        const double frame_start = measure ? glfwGetTime() : 0.;
         // Hidden runs draw every frame. The editor sleeps while nothing on screen can change.
         if ((smoke && rendered < smoke) || editor.activity.drawing) glfwPollEvents();
         else glfwWaitEventsTimeout(.05);
@@ -2036,6 +2114,7 @@ int meshshade::run_desktop(const std::vector<std::string>& args, const std::file
             editor.tick_links();
             updates.poll();
             if (editor.close_requested && !editor.file_job.valid()) {
+                editor.visit.reset();
                 editor.close_requested = false;
                 editor.request_project(ProjectAction::close);
             } else if (editor.close_requested) editor.message = "MeshShade will close when " + editor.job_title + " completes";
@@ -2049,12 +2128,38 @@ int meshshade::run_desktop(const std::vector<std::string>& args, const std::file
             const int samples = renderer.preview_samples();
             editor.activity.drawing = editor.needs_frame(
                 path_shown && samples > 0 && samples < VulkanViewport::preview_sample_limit, cyveyl_preview.pending.valid());
+            if (editor.visit && (editor.visit->following || editor.visit->ride.lift>=0 || ImGui::IsAnyItemActive()))
+                editor.activity.drawing=true;
+            if (editor.visit) {
+                ImGui::GetIO().ConfigFlags &= ~ImGuiConfigFlags_NavEnableKeyboard;
+                for (auto k : {ImGuiKey_W,ImGuiKey_A,ImGuiKey_Z,ImGuiKey_Q,ImGuiKey_S,ImGuiKey_D,
+                               ImGuiKey_LeftArrow,ImGuiKey_RightArrow,ImGuiKey_UpArrow,ImGuiKey_DownArrow})
+                    if (ImGui::IsKeyDown(k)) editor.activity.drawing=true;
+            } else ImGui::GetIO().ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard;
             if ((!smoke || settled) && !editor.activity.drawing) continue;
             ImGui_ImplVulkan_NewFrame();
             ImGui_ImplGlfw_NewFrame();
+            const auto prior_preview=editor.door_serial;
+            const auto prior_yaw=editor.orbit.yaw;
+            double pointer_start=0.;
+            const Json* walk_probe=nullptr;
             while (input_index < replay.size() && replay[input_index].at("frame") == rendered) {
                 const auto& event = replay[input_index++];
+                // Hidden regression runs only. Limit replay to in-memory geometry/history edits.
+                if (event.contains("visit_edit")) {
+                    const auto& edit=event.at("visit_edit");
+                    const auto tool=edit.at("tool").get<std::string>();
+                    if (tool!="mesh.add" && tool!="object.transform" && tool!="object.visibility" &&
+                        tool!="mesh.array" && tool!="object.remove" && tool!="plan.apply" && tool!="walk.apply" && tool!="walk.build" && tool!="walk.wall" &&
+                        tool!="history.undo" && tool!="history.redo")
+                        throw std::invalid_argument("Unsupported walk replay edit");
+                    auto params=edit.value("args",Json::object());
+                    if (tool=="plan.apply" || tool=="walk.apply" || tool=="walk.build" || tool=="walk.wall") params["expected_revision"]=session.revision();
+                    session.tools().invoke(tool,params);
+                }
+                if (event.contains("visit_probe")) walk_probe=&event.at("visit_probe");
                 auto& input = ImGui::GetIO();
+                if (measure && event.contains("mouse")) pointer_start=glfwGetTime();
                 if (event.contains("mouse")) input.AddMousePosEvent(event["mouse"][0].get<float>(), event["mouse"][1].get<float>());
                 if (event.contains("right")) input.AddMouseButtonEvent(ImGuiMouseButton_Right, event["right"].get<bool>());
                 if (event.contains("wheel")) input.AddMouseWheelEvent(0, event["wheel"].get<float>());
@@ -2067,13 +2172,115 @@ int meshshade::run_desktop(const std::vector<std::string>& args, const std::file
                         std::pair{"save", ImGuiKey_S}, std::pair{"undo", ImGuiKey_Z}, std::pair{"play", ImGuiKey_Space},
                         std::pair{"search", ImGuiKey_F}, std::pair{"enter", ImGuiKey_Enter},
                         std::pair{"insert_key", ImGuiKey_I}, std::pair{"rotate", ImGuiKey_R}, std::pair{"face", ImGuiKey_3},
-                        std::pair{"select_box", ImGuiKey_B}};
+                        std::pair{"select_box", ImGuiKey_B}, std::pair{"visit", ImGuiKey_F9},
+                        std::pair{"doors",ImGuiKey_F4},
+                        std::pair{"layout",ImGuiKey_F5},
+                        std::pair{"levels",ImGuiKey_F6},
+                        std::pair{"contours",ImGuiKey_F7},
+                        std::pair{"walls",ImGuiKey_F8},
+                        std::pair{"destinations", ImGuiKey_M}, std::pair{"hud", ImGuiKey_H},
+                        std::pair{"home", ImGuiKey_Home}, std::pair{"forward", ImGuiKey_W},
+                        std::pair{"left", ImGuiKey_Q}, std::pair{"right", ImGuiKey_D},
+                        std::pair{"turn", ImGuiKey_RightArrow},std::pair{"up", ImGuiKey_UpArrow}};
                     const auto name = event.at("key").get<std::string>();
                     const auto key = std::ranges::find_if(accepted, [&](const auto& item) { return item.first == name; });
                     if (key != accepted.end()) input.AddKeyEvent(key->second, event.value("down", true));
                 }
             }
             ImGui::NewFrame();
+            if (editor.visit && editor.visit->layers && !editor.file_job.valid()) {
+                auto& walk=*editor.visit;
+                const auto& keys=ImGui::GetIO();
+                if (keys.KeyCtrl && !walk.picker && !keys.WantTextInput) {
+                    if (ImGui::IsKeyPressed(ImGuiKey_Z,false)) walk.history=keys.KeyShift ? 1 : -1;
+                    if (ImGui::IsKeyPressed(ImGuiKey_S,false)) editor.save_project(false);
+                }
+                if (walk.history || !walk.edit.is_null()) {
+                    const bool applied=walk.history ?
+                        editor.invoke(walk.history<0 ? "history.undo" : "history.redo") :
+                        editor.invoke(walk.wall_edit?"walk.wall":walk.edit.is_array()?"walk.build":walk.layout_edit?"walk.apply":"plan.apply",
+                            {{"expected_revision",walk.synced_revision},{"changes",walk.edit.is_array()?walk.edit:Json::array({walk.edit})}});
+                    walk.edit_error=applied ? "" : editor.error;
+                    walk.edit=nullptr; walk.history=0; walk.layout_edit=walk.wall_edit=false;
+                }
+            }
+            if (!editor.visit && (ImGui::IsKeyPressed(ImGuiKey_F5,false) || ImGui::IsKeyPressed(ImGuiKey_F6,false) ||
+                ImGui::IsKeyPressed(ImGuiKey_F7,false) || ImGui::IsKeyPressed(ImGuiKey_F8,false)) &&
+                !editor.file_job.valid() && !editor.welcome &&
+                !ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopupId) && session.snapshot().layout)
+                editor.enter_visit();
+            if (ImGui::IsKeyPressed(ImGuiKey_F9,false) && !editor.file_job.valid() && !editor.welcome &&
+                !ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopupId)) {
+                if (editor.visit) editor.leave_visit();
+                else editor.enter_visit();
+                editor.activity.exposed=true;
+            }
+            if (auto* linked=editor.visit ? editor.visit.get() : editor.paused_visit.get();
+                linked && linked->layers && linked->synced_revision!=session.revision()) {
+                if (!document || document->revision!=session.revision())
+                    document=std::make_shared<const Scene>(session.snapshot());
+                linked->synchronize(*document);
+            }
+            if (walk_probe) {
+                auto* linked=editor.visit ? editor.visit.get() : editor.paused_visit.get();
+                if (!linked || !linked->layers) throw std::invalid_argument("Expected a synchronized walk");
+                auto result=linked->report();
+                result["frame"]=rendered;
+                result["active"]=bool(editor.visit);
+                result["samples"]=Json::array();
+                for (auto& sample:walk_probe->at("points")) {
+                    const auto i=linked->map.cell({sample.at(0).get<double>(),sample.at(1).get<double>()});
+                    result["samples"].push_back(linked->map.open(i,sample.at(2).get<double>()));
+                }
+                if (walk_probe->contains("walls")) {
+                    result["walls"]=Json::array();
+                    for (auto& sample:walk_probe->at("walls")) result["walls"].push_back(
+                        linked->wall_at({sample.at(0).get<double>(),sample.at(1).get<double>()},sample.at(2).get<double>()));
+                }
+                if (walk_probe->contains("slabs")) {
+                    result["slabs"]=Json::array();
+                    for (auto& sample:walk_probe->at("slabs")) result["slabs"].push_back(
+                        linked->slab_at({sample.at(0).get<double>(),sample.at(1).get<double>()},sample.at(2).get<double>()));
+                }
+                if (walk_probe->contains("platforms")) {
+                    result["platforms"]=Json::array();
+                    for (auto& sample:walk_probe->at("platforms")) result["platforms"].push_back(
+                        linked->slab_at({sample.at(0).get<double>(),sample.at(1).get<double>()},sample.at(2).get<double>(),true));
+                }
+                if (walk_probe->value("compare",false)) {
+                    Walk fresh(editor.visit_path());
+                    fresh.synchronize(*document);
+                    result["identical_masks"]=fresh.map.levels==linked->map.levels;
+                    result["same_structure"]=fresh.structure_report()==linked->structure_report();
+                    if (linked->target>=0) {
+                        fresh.here=linked->here;
+                        fresh.guide(linked->target,false);
+                        result["same_access"]=fresh.blocked==linked->blocked;
+                        result["same_transfer"]=fresh.leg.lift==linked->leg.lift && fresh.leg.stop==linked->leg.stop;
+                        result["same_length"]=std::abs(fresh.meters-linked->meters)<.001;
+                    }
+                }
+                walk_checks.push_back(std::move(result));
+            }
+            if (editor.visit) {
+                auto& visit=*editor.visit;
+                const auto size=ImGui::GetIO().DisplaySize;
+                const auto camera=visit.display(smoke ? 1./30 : std::min<double>(.09,ImGui::GetIO().DeltaTime));
+                ImGui::Render();
+                path_shown=false;
+                const bool shown=renderer.render(ImGui::GetDrawData(),visit.scene,{0,0,size.x,size.y},camera,false,
+                    smoke && rendered+1==smoke ? capture : std::filesystem::path{});
+                if (shown) {
+                    if (measure && !settled) metrics["frame_ms"].push_back((glfwGetTime()-frame_start)*1000.);
+                    if (!rendered && !smoke) updates.after_startup();
+                    failures=0;
+                    if (settled) ++idle_frames;
+                    ++rendered;
+                    if (smoke && rendered==smoke) idle_until=glfwGetTime()+smoke_idle;
+                }
+                if (visit.exit) editor.leave_visit();
+                continue;
+            }
 #ifdef _WIN32
             if (ImGui::IsKeyPressed(ImGuiKey_F1, false)) editor.open_documentation();
 #endif
@@ -2095,9 +2302,13 @@ int meshshade::run_desktop(const std::vector<std::string>& args, const std::file
             static_cast<ViewportState&>(editor.orbit) = session.viewport();
             const auto workspace = std::ranges::find(workspace_ids, editor.orbit.workspace);
             if (workspace != workspace_ids.end()) editor.mode = static_cast<Mode>(workspace - workspace_ids.begin());
+            if (editor.mode != Mode::architecture || !scene.plan ||
+                (editor.door_drag && editor.door_drag->revision != scene.revision)) editor.reset_door_drag();
             editor.tick_simulation(scene);
             editor.tick_animation(scene);
-            const auto& displayed = editor.mode == Mode::animation ? editor.displayed_animation(scene) :
+            const bool facility = editor.mode==Mode::architecture && scene.plan && scene.plan->facility;
+            if (!facility) editor.freight.playing=false;
+            const auto& displayed = facility ? editor.show_facility(scene) : editor.mode == Mode::animation ? editor.displayed_animation(scene) :
                 editor.mode == Mode::physics ? editor.displayed_simulation(scene) : editor.displayed_modeling(scene);
             const auto triangles = count_triangles(displayed);
             const bool path_available = triangles <= renderer.path_capacity();
@@ -2154,7 +2365,8 @@ int meshshade::run_desktop(const std::vector<std::string>& args, const std::file
             float scene_target = body * editor.scene_fraction;
             if (editor.scene_fraction == default_scene_fraction && layer_panel)
                 scene_target = std::min(265.f, std::max(136.f, body * .33f));
-            if (editor.scene_fraction == default_scene_fraction && editor.mode == Mode::physics)
+            if (editor.scene_fraction == default_scene_fraction &&
+                (editor.mode == Mode::physics || (editor.mode == Mode::architecture && scene.plan)))
                 scene_target = std::min(scene_target, 48.f + 28.f * static_cast<float>(scene.objects.size()));
             if (editor.scene_fraction == default_scene_fraction &&
                 (editor.mode == Mode::model || editor.mode == Mode::sculpt || editor.mode == Mode::animation || editor.mode == Mode::retopo))
@@ -2216,14 +2428,14 @@ int meshshade::run_desktop(const std::vector<std::string>& args, const std::file
                 editor.split_control("##scene-resize", {dock_x + 3, top + scene_height - 3}, {right - 3, 6}, true, body,
                                      width, scene_height / body);
             const bool show_cyveyl = cyveyl_preview.draw(session,displayed,editor.orbit,rect,
-                editor.cyveyl_available && editor.orbit.cyveyl_preview && !uv_only && !welcome && !editor.photo_shown &&
+                editor.cyveyl_available && !facility && editor.orbit.cyveyl_preview && !editor.door_preview && !uv_only && !welcome && !editor.photo_shown &&
                 !editor.inspector.preview_surface && !editor.move_preview && !editor.simulation_playing &&
                 !editor.animation_playing && !(editor.mode == Mode::animation && editor.rig_preview_bone) &&
                 triangles>0,smoke && rendered+1==smoke,editor.error);
             editor.cyveyl_view_frames=show_cyveyl?cyveyl_preview.ready:0;
-            const bool path_preview = !show_cyveyl && !uv_only && path_available && !editor.inspector.preview_surface && !editor.move_preview && !editor.simulation_playing &&
+            const bool path_preview = !facility && !show_cyveyl && !uv_only && path_available && !editor.inspector.preview_surface && !editor.move_preview && !editor.door_preview && !editor.simulation_playing &&
                 !editor.animation_playing && !(editor.mode == Mode::animation && editor.rig_preview_bone) &&
-                (smoke && capture.empty() && !settled ? rendered % 2 == 1 : editor.orbit.path_preview);
+                !measure && (smoke && capture.empty() && !settled ? rendered % 2 == 1 : editor.orbit.path_preview);
             editor.footer({0, height - status_height}, width, triangles, renderer.device_name(), port, path_preview,
                           renderer.hardware_ray_query(), renderer.preview_samples());
             ImGui::Render();
@@ -2249,7 +2461,7 @@ int meshshade::run_desktop(const std::vector<std::string>& args, const std::file
             if (show_cyveyl) draw_rect.width=0;
             // A scene the GPU refused stays hidden until an edit or a retry two seconds later. The interface
             // remains usable to undo or save.
-            const auto& requested = preview ? *preview : displayed;
+            const auto& requested = preview ? *preview : editor.door_preview ? *editor.door_preview : displayed;
             const auto view_key = (held->revision << 1 | std::uint64_t{path_preview}) + 1;
             static const Scene blank;
             attempted_view = view_key;
@@ -2258,6 +2470,31 @@ int meshshade::run_desktop(const std::vector<std::string>& args, const std::file
                                                    camera, path_preview,
                                                    smoke && rendered + 1 == smoke ? capture : std::filesystem::path{});
             if (presented) {
+                if (measure && !settled) {
+                    // Time through the return of present, not display scan-out. Keep file I/O
+                    // out of the measured interval by benchmarking without --capture.
+                    const double end=glfwGetTime();
+                    metrics["frame_ms"].push_back((end-frame_start)*1000.);
+                    const bool door=editor.door_preview && prior_preview!=editor.door_serial;
+                    if (pointer_start && (door || (editor.orbiting && prior_yaw!=editor.orbit.yaw))) {
+                        Json event{{"frame",rendered},{"ms",(end-pointer_start)*1000.},{"kind",door?"door":"orbit"}};
+                        if (door) event["width"]=active_bay(*editor.door_preview,editor.freight.destination).width;
+                        metrics["gestures"].push_back(std::move(event));
+                    }
+                    if (rendered+1==smoke) {
+                        metrics["size"]={width,height};
+                        metrics["display_objects"]=requested.objects.size();
+                        metrics["exploded"]=facility && editor.freight.shown_exploded;
+                        metrics["guides"]=facility && editor.freight.panel!=2 ? editor.freight.guides : editor.door_guides;
+                        metrics["panel"]=facility ? editor.freight.panel : -1;
+                        metrics["cut"]=editor.door_section || (facility && editor.freight.cut);
+                        std::size_t shifted=0;
+                        for (std::size_t i=0;i<std::min(requested.objects.size(),scene.objects.size());++i)
+                            if (requested.objects[i].id==scene.objects[i].id &&
+                                requested.objects[i].position!=scene.objects[i].position) ++shifted;
+                        metrics["shifted_objects"]=shifted;
+                    }
+                }
                 failures = 0;
                 if (settled) ++idle_frames;
                 if (rendered == 0 && !smoke) updates.after_startup();
@@ -2275,6 +2512,8 @@ int meshshade::run_desktop(const std::vector<std::string>& args, const std::file
             }
         } catch (const std::exception& failure) {
             ++frame_errors;
+            editor.visit.reset();
+            editor.paused_visit.reset();
             std::cerr << "Frame error: " << failure.what() << std::endl;
             const auto* gpu = dynamic_cast<const VulkanError*>(&failure);
             auto& context = *ImGui::GetCurrentContext();
@@ -2303,15 +2542,20 @@ int meshshade::run_desktop(const std::vector<std::string>& args, const std::file
             }
         }
     }
+    if (smoke && !smoke_export.empty() && !frame_errors && rendered>=smoke)
+        session.tools().invoke("mesh.export", {{"path",cymcp::path_utf8(smoke_export)},{"up","y"}});
     if (smoke && !report_path.empty()) {
         auto offers = Json::array();
         for (const auto& offer : editor.recovery.offers) offers.push_back(offer.name);
         write_json(report_path, {{"scene", session.tools().invoke("scene.inspect", Json::object())},
+            {"visit",editor.visit ? editor.visit->report() : Json(nullptr)},
+            {"visit_checks",std::move(walk_checks)},
             {"view", session.tools().invoke("view.inspect", Json::object())}, {"modified", editor.modified()},
             {"cyveyl_frames", editor.cyveyl_view_frames}, {"project", cymcp::path_utf8(editor.project_path)},
             {"title", editor.last_window_title}, {"message", editor.message}, {"error", editor.error},
             {"frame_errors", frame_errors}, {"idle_frames", idle_frames}, {"recovery_offers", offers},
-            {"pending_project", editor.deferred_project.has_value()}, {"welcome", editor.welcome}}, 4 * 1024 * 1024);
+            {"metrics",std::move(metrics)}, {"pending_project", editor.deferred_project.has_value()},
+            {"welcome", editor.welcome}}, (measure ? 16 : 4) * 1024 * 1024);
     }
     editor.recovery.finish();
     glfwSetWindowRefreshCallback(window.get(), nullptr);

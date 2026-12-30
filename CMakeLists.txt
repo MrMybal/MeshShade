@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-set(MESHSHADE_VERSION "0.18.0" CACHE STRING "MeshShade release version")
+set(MESHSHADE_VERSION "0.19.0" CACHE STRING "MeshShade release version")
 project(MeshShade VERSION "${MESHSHADE_VERSION}" LANGUAGES C CXX)
 
 if(MSVC AND CMAKE_GENERATOR MATCHES "Ninja")
@@ -10,6 +10,7 @@ include(FetchContent)
 include(CTest)
 
 option(MESHSHADE_DESKTOP "Build the Vulkan desktop editor" ON)
+option(MESHSHADE_RADIAL_LAYOUT "Include the optional v3 station layout in the CLI and editor" ON)
 option(MESHSHADE_HTTP "Enable loopback automation for the desktop editor" ON)
 option(MESHSHADE_AI "Build the local design assistant" ${MESHSHADE_HTTP})
 option(MESHSHADE_APP_LOCAL_CRT "Install the redistributable MSVC runtime with the Windows binaries" OFF)
@@ -45,7 +46,7 @@ set(CYMCP_BUILD_TESTS OFF)
 add_subdirectory("${cymcpsdk_SOURCE_DIR}" "${CMAKE_BINARY_DIR}/deps/cymcpsdk" EXCLUDE_FROM_ALL)
 
 add_library(meshshade_sdk STATIC src/animation.cpp src/bim.cpp src/bevel.cpp src/automation.cpp src/boolean.cpp src/exact_cut.cpp src/contacts.cpp src/native_exchange.cpp src/parameter_docs.cpp src/uv_unwrap.cpp src/revolve.cpp
-    src/geometry.cpp src/graph.cpp src/graph_operators.cpp src/modifiers.cpp
+    src/geometry.cpp src/graph.cpp src/graph_operators.cpp src/modifiers.cpp src/plan.cpp src/facility.cpp src/freight.cpp
     src/character_fit.cpp src/cydna_export.cpp src/image.cpp src/morph.cpp src/face.cpp src/face_seat.cpp src/photo.cpp src/photo_fit.cpp src/preview.cpp src/raster.cpp src/smooth_field.cpp src/mesh_file.cpp src/paint.cpp src/physics.cpp src/plugins.cpp src/retopology.cpp src/rig.cpp src/session.cpp src/shaderixel_bake.cpp src/surface.cpp src/surface_report.cpp
     src/textures.cpp src/production.cpp src/topology.cpp src/workflow.cpp src/sweep.cpp src/edge_wear.cpp src/workers.cpp)
 find_package(Threads REQUIRED)
@@ -92,6 +93,25 @@ if(MESHSHADE_DESKTOP)
     include(cmake/Desktop.cmake)
     if(MESHSHADE_CYVEYL_SOURCE_DIR)
         include(cmake/Cyveyl.cmake)
+    endif()
+endif()
+
+if(MESHSHADE_RADIAL_LAYOUT)
+    # Keep project-specific generation out of MeshShade::SDK. Only the hosts
+    # that request this format install its layout provider.
+    add_library(meshshade_radial OBJECT extensions/radial/layout.cpp)
+    target_link_libraries(meshshade_radial PRIVATE MeshShade::SDK)
+    if(MSVC)
+        target_compile_options(meshshade_radial PRIVATE /utf-8 /permissive- /W4)
+        target_compile_definitions(meshshade_radial PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
+    endif()
+    foreach(host meshshade-cli meshshade meshshade-app)
+        if(TARGET ${host})
+            target_sources(${host} PRIVATE $<TARGET_OBJECTS:meshshade_radial>)
+        endif()
+    endforeach()
+    if(TARGET meshshade-desktop)
+        target_compile_definitions(meshshade-desktop PRIVATE MESHSHADE_RADIAL_LAYOUT)
     endif()
 endif()
 
@@ -198,6 +218,10 @@ if(MESHSHADE_HTTP)
 endif()
 
 if(BUILD_TESTING)
+    add_executable(meshshade_fine_boundary tests/fine_boundary.cpp)
+    target_compile_features(meshshade_fine_boundary PRIVATE cxx_std_20)
+    target_include_directories(meshshade_fine_boundary PRIVATE src "${glm_SOURCE_DIR}")
+    add_test(NAME meshshade_fine_boundary COMMAND meshshade_fine_boundary)
     set(MESHSHADE_CYDNA_SOURCE_DIR "" CACHE PATH "Optional CyDNA checkout for testing binary interoperability")
     if(MESHSHADE_CYDNA_SOURCE_DIR)
         add_subdirectory("${MESHSHADE_CYDNA_SOURCE_DIR}" "${CMAKE_BINARY_DIR}/deps/cydna" EXCLUDE_FROM_ALL)
@@ -256,6 +280,29 @@ if(BUILD_TESTING)
             COMMAND "${Python3_EXECUTABLE}" -B "${PROJECT_SOURCE_DIR}/tests/mesh_regressions.py"
                 "$<TARGET_FILE:meshshade-cli>")
         set_tests_properties(meshshade_mesh_regressions PROPERTIES SKIP_RETURN_CODE 77)
+        add_test(NAME meshshade_plan
+            COMMAND "${Python3_EXECUTABLE}" -B "${PROJECT_SOURCE_DIR}/tests/plan.py"
+                "$<TARGET_FILE:meshshade-cli>")
+        add_test(NAME meshshade_facility
+            COMMAND "${Python3_EXECUTABLE}" -B "${PROJECT_SOURCE_DIR}/tests/facility.py"
+                "$<TARGET_FILE:meshshade-cli>")
+        if(MESHSHADE_RADIAL_LAYOUT)
+            add_test(NAME meshshade_station
+                COMMAND "${Python3_EXECUTABLE}" -B "${PROJECT_SOURCE_DIR}/tests/station.py"
+                    "$<TARGET_FILE:meshshade-cli>")
+            add_test(NAME meshshade_incremental
+                COMMAND "${Python3_EXECUTABLE}" -B "${PROJECT_SOURCE_DIR}/tests/incremental.py"
+                    "$<TARGET_FILE:meshshade-cli>")
+        endif()
+        add_test(NAME meshshade_layouts
+            COMMAND "${Python3_EXECUTABLE}" -B "${PROJECT_SOURCE_DIR}/tests/layouts.py"
+                "$<TARGET_FILE:meshshade-cli>")
+        add_test(NAME meshshade_bay
+            COMMAND "${Python3_EXECUTABLE}" -B "${PROJECT_SOURCE_DIR}/tests/bay.py"
+                "$<TARGET_FILE:meshshade-cli>")
+        if(NOT MESHSHADE_RADIAL_LAYOUT)
+            set_tests_properties(meshshade_bay PROPERTIES ENVIRONMENT "MESHSHADE_TEST_NO_RADIAL=1")
+        endif()
         add_test(NAME meshshade_project_regressions
             COMMAND "${Python3_EXECUTABLE}" -B "${PROJECT_SOURCE_DIR}/tests/project_regressions.py"
                 "$<TARGET_FILE:meshshade-cli>")
@@ -273,11 +320,19 @@ if(BUILD_TESTING)
         add_test(NAME meshshade_automation
             COMMAND "${Python3_EXECUTABLE}" "${PROJECT_SOURCE_DIR}/tests/automation.py"
                 "$<TARGET_FILE:meshshade-cli>")
+        if(MESHSHADE_DESKTOP)
+            add_test(NAME meshshade_visit
+                COMMAND "${Python3_EXECUTABLE}" -B "${PROJECT_SOURCE_DIR}/tests/visit.py"
+                    "$<TARGET_FILE:meshshade>")
+        endif()
         if(MESHSHADE_DESKTOP AND MESHSHADE_HTTP)
             add_test(NAME meshshade_desktop_regressions
                 COMMAND "${Python3_EXECUTABLE}" -B "${PROJECT_SOURCE_DIR}/tests/desktop_regressions.py"
                     "$<TARGET_FILE:meshshade>")
             set_tests_properties(meshshade_desktop_regressions PROPERTIES RUN_SERIAL TRUE TIMEOUT 300 SKIP_RETURN_CODE 77)
+            if(NOT MESHSHADE_RADIAL_LAYOUT)
+                set_tests_properties(meshshade_desktop_regressions PROPERTIES ENVIRONMENT "MESHSHADE_TEST_NO_RADIAL=1")
+            endif()
         endif()
     endif()
 endif()

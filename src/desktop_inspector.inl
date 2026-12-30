@@ -53,7 +53,7 @@
                 open_sketch = false;
                 break;
             case Mode::architecture:
-                workspaces.bim(object, direct);
+                door_inspector(scene, object, direct);
                 break;
             case Mode::graph:
                 if (object && object->source == "graph") {

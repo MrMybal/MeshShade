@@ -22,7 +22,7 @@ app = Path(sys.argv[1]).resolve()
 tools = app.parent if (app.parent / "resources").is_dir() else app.parent / "bin"
 cli = tools / ("meshshade-cli" + app.suffix)
 sys.path.insert(0, str(tools / "resources"))
-from meshshade_sdk import Client, MeshShadeError
+from meshshade_sdk import Client, MeshShadeError, PlanPreviews
 
 
 def run_editor(folder, project, *flags, events=(), frames=30, env=None, check=True):
@@ -421,6 +421,214 @@ def photos(client, folder):
     print("Photo strip, display modes and the photo camera verified.")
 
 
+def layouts(client, folder):
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "examples"))
+    from build_layouts import create as build_layout
+
+    for name in ("Atelier","Soute"):
+        original = build_layout(client,name)
+        project = folder / (name+".meshshade")
+        client.invoke("scene.save",path=str(project))
+        capture = folder / (name+".png")
+        def replay(points, modified=False):
+            report = run_editor(folder,project,"--capture",str(capture),events=clicks(points,start=3,gap=8),
+                                frames=len(points)*8+10)
+            assert not report["error"] and not report["frame_errors"], report["error"]
+            assert report["modified"] is modified
+            scene = report["scene"]
+            assert scene["plan"]["bindings"]==original["bindings"]
+            assert len(scene["objects"])==len(original["bindings"])
+            return scene
+        if name=="Atelier":
+            replay([[1408,469],[1180,525]])  # lower level
+            ground = capture.read_bytes()
+            replay([[1408,469],[1180,548]])  # upper level
+            assert capture.read_bytes()!=ground
+            replay([[1240,594]])             # stair section
+            basis, actual = folder/"original.glb", folder/"display.glb"
+            # Compare the same reloaded geometry on both sides. Opening a text project
+            # can re-normalize normals and change the sign bit of float zero.
+            client.invoke("scene.open", path=str(project))
+            client.invoke("mesh.export", path=str(basis), up="y")
+            for restore in (False, True):
+                points = [[1131,557],[1131,707]] + ([[1131,707]] if restore else [])
+                result = run_editor(folder, project, "--smoke-metrics","--smoke-export",str(actual),
+                                    events=clicks(points,start=3,gap=8), frames=34)
+                stats = result["metrics"]
+                assert not result["error"] and not result["modified"] and not stats["guides"]
+                assert stats["exploded"] != restore and (stats["shifted_objects"] == 0) == restore
+                assert len(stats["frame_ms"]) == 34 and actual.read_bytes() == basis.read_bytes()
+                actual.unlink()
+        else:
+            replay([[1260,412],[1403,538],[1190,593]])  # crew path
+            replay([[1365,413]])                       # cargo gauge
+            closed=replay([[1221,608]],True)
+            assert not closed["plan"]["definition"]["openings"][0]["open"]
+    print("Both facilities, storey filter, section, crew path and cargo gate verified")
+
+
+def station(client, folder):
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "examples"))
+    from build_confluence import create
+    initial = create(client)
+    project, capture = folder / "Station.meshshade", folder / "station.png"
+    client.invoke("scene.save", path=str(project))
+
+    def replay(points, extra=(), modified=False):
+        events = clicks(points, start=3, gap=8) + list(extra)
+        report = run_editor(folder, project, "--capture", str(capture), events=events,
+                            frames=max(e["frame"] for e in events)+9)
+        assert not report["error"] and not report["frame_errors"], report["error"]
+        assert report["modified"] is modified
+        scene = report["scene"]
+        assert scene["plan"]["bindings"] == initial["bindings"]
+        assert len(scene["objects"]) == len(initial["bindings"])
+        return scene
+
+    replay([[1250,475]])
+    with Image.open(capture) as image:
+        # The underground floor must not disappear behind the world grid.
+        assert min(image.getpixel((520,410))[:3]) > 75
+    replay([[1301,412]])
+    with Image.open(capture) as image:
+        assert min(image.getpixel((522,346))[:3]) > 75
+    replay([[1301,412],[1140,510],[1140,510]])
+    arrival = replay([[1230,413],[1399,454],[1188,601],[1260,510]])
+    assert arrival["selected"] == initial["bindings"]["residence.murL"]
+    edit = [dict(frame=20,text="6"),dict(frame=22,key="enter")]
+    local = replay([[1140,724]],edit,True)["plan"]["definition"]
+    assert local["arms"][0]["overrides"] == {"porteL":{"width":6}}
+    assert local["template"]["openings"][1]["width"] == 10
+    shared = replay([[1131,657],[1140,724]],edit,True)["plan"]["definition"]
+    assert shared["template"]["openings"][1]["width"] == 6 and not any(a["overrides"] for a in shared["arms"])
+    print("Station floor, flight, pause, rotated arrival and local/shared controls verified")
+
+
+def delivery(client, folder):
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "examples"))
+    from build_escale import create
+
+    project = folder / "Escale.meshshade"
+    capture = folder / "delivery.png"
+
+    def replay(points, extra=(), modified=False):
+        events = clicks(points, start=3, gap=8) + list(extra)
+        report = run_editor(folder, project, "--capture", str(capture), events=events, frames=44)
+        assert not report["error"] and not report["frame_errors"], report["error"]
+        assert report["modified"] is modified
+        scene = report["scene"]
+        assert len(scene["objects"]) == len(original)  # No animated preview parts in the saved document.
+        if not modified:
+            assert scene["plan"]["definition"] == spec
+            assert [o["position"] for o in scene["objects"]] == [o["position"] for o in original]
+        return scene
+
+    create(client)
+    original = client.invoke("scene.inspect")["objects"]
+    spec = client.invoke("plan.inspect")["plan"]
+    client.invoke("scene.save", path=str(project))
+    heavy = [[1404,455], [1168,508]]
+    replay([[1254,414], [1250,508]])
+    with Image.open(capture) as image:
+        # Filled headroom inside the section and untouched grid outside it.
+        assert image.getpixel((490,435))[1] > image.getpixel((490,400))[1] + 12
+    for points in ([[1259,509]], heavy + [[1262,508]], heavy + [[1130,574], [840,815]]):
+        scene = replay(points)
+        assert scene["selected"] == scene["plan"]["bindings"]["murL" if len(points)>1 else "murT"]
+        with Image.open(capture) as image:
+            r, g, b = image.getpixel((660,457))[:3]
+            assert r > g + 30 and g > b + 40, (r,g,b)
+    replay([[1140,510], [1140,510]])  # Start and pause.
+    drag = [dict(frame=27, mouse=[839,367], shift=True), dict(frame=29, left=True),
+            dict(frame=31, mouse=[794,367]), dict(frame=33, mouse=[735,367]), dict(frame=35, left=False),
+            dict(frame=36, shift=False)]
+    gate = heavy + [[1374,414]]
+    scene = replay(gate, drag, True)
+    assert [o["width"] for o in scene["plan"]["definition"]["openings"]] == [10,6]
+    replay(gate, drag+[dict(frame=39, ctrl=True, key="undo"), dict(frame=41, ctrl=False, key="undo", down=False)])
+
+    create(client, obstacle=True)
+    original = client.invoke("scene.inspect")["objects"]
+    client.invoke("scene.save", path=str(project))
+    scene = replay(heavy + [[1174,532]])
+    assert scene["selected"] == original[-1]["id"]
+    with Image.open(capture) as image:
+        colors = image.convert("RGB").crop((200,200,950,700)).getcolors(375000)
+        assert sum(n for n, (r,g,b) in colors if r>225 and g<140 and b<120) > 2500
+    print("Stair cut, two arrivals, ramp, playback, heavy door drag, undo and obstacle focus verified")
+
+
+def freight(client, folder):
+    from concurrent.futures import ThreadPoolExecutor
+
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "examples"))
+    from build_transit import crossing
+
+    def replay(project, events, width, modified, revision, centre=8):
+        report = run_editor(folder, project, "--capture", str(folder / "door.png"), events=events, frames=38)
+        assert not report["error"] and not report["frame_errors"], report
+        assert report["modified"] is modified and report["scene"]["revision"] == revision, report
+        plan = report["scene"]["plan"]["definition"]
+        assert plan["openings"][0]["width"] == width, report
+        assert plan["openings"][0]["center_from_start"] == centre
+        assert report["scene"]["objects"][0]["design"]["openings"][0]["offset"] == centre - width / 2
+        return report
+
+    # Default 1440 x 880 editor. Drag the right jamb in three increments,
+    # with Shift snapping to decimetres. No document edit before release.
+    drag = [dict(frame=3, mouse=[851, 380], shift=True), dict(frame=5, left=True),
+            dict(frame=8, mouse=[823, 380]), dict(frame=10, mouse=[794, 380]), dict(frame=12, mouse=[742, 380])]
+    release = [dict(frame=15, left=False), dict(frame=16, shift=False)]
+    undo = [dict(frame=20, ctrl=True, key="undo"), dict(frame=22, ctrl=False, key="undo", down=False)]
+    redo = [dict(frame=25, ctrl=True, shift=True, key="undo"),
+            dict(frame=27, ctrl=False, shift=False, key="undo", down=False)]
+    for angle in (0, 120):
+        client.invoke("scene.new", reset_history=True)
+        plan = client.invoke("plan.apply", expected_revision=client.invoke("plan.inspect")["revision"], plan=crossing(angle))
+        x, y, z = plan["threshold_world"]
+        client.invoke("view.set", workspace="architecture", target=[x, y, z+3], yaw=math.radians(angle-90),
+                      pitch=0, distance=22)
+        project = folder / f"Transit-{angle}.meshshade"
+        client.invoke("scene.save", path=str(project))
+        replay(project, drag + release, 6, True, 2)
+        replay(project, drag + release + undo, 10, False, 3)
+        replay(project, drag + release + undo + redo, 6, True, 4)
+    replay(project, drag, 10, False, 1)
+    with Image.open(folder / "door.png") as image:
+        # New solid to the right of the jamb, before publication.
+        pixel = image.convert("RGB").getpixel((805, 355))
+        assert min(pixel) > 85, pixel
+    replay(project, drag + [dict(frame=13, key="escape")] + release, 10, False, 1)
+    replay(project, clicks([[1330, 503]], start=4) + [dict(frame=10, text="6"), dict(frame=12, key="enter")], 6, True, 2)
+    move = clicks([[1130, 471]], start=3) + [dict(frame=10, mouse=[579, 380], shift=True), dict(frame=12, left=True),
+                                           dict(frame=15, mouse=[641, 380]), dict(frame=18, mouse=[688, 380]),
+                                           dict(frame=21, left=False), dict(frame=22, shift=False)]
+    shifted = replay(project, move, 10, True, 2, centre=10)
+    assert shifted["scene"]["plan"]["definition"]["routes"] == crossing(120)["routes"]
+    # Width and the projection of the two intrusions in the horizontal cut.
+    replay(project, drag + release + clicks([[1340, 367]], start=20), 6, True, 2)
+    with Image.open(folder / "door.png") as image:
+        for x in (404, 754):
+            r, g, b = image.convert("RGB").getpixel((x, 462))
+            assert r > g + 75 and r > b + 75, (r, g, b)
+
+    with live_editor(folder, project) as (editor, _, _):
+        before = editor.invoke("plan.inspect")
+
+        previews = PlanPreviews()
+        revision = before["revision"]
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            requests = [pool.submit(editor.invoke, "plan.preview",
+                                    **previews.request(revision, [dict(id="o17", width=w)]))
+                        for w in (10, 6)]
+            assert previews.accept(requests[1].result(), revision)
+            assert not previews.accept(requests[0].result(), revision)
+            current = previews.current(revision)
+            assert current["width"] == 6 and not current["clear"]
+        assert editor.invoke("plan.inspect") == before
+    print("Freight drag, cancellation, single undo, redo, numeric input and concurrent previews verified.")
+
+
 def resilience(client, folder):
     client.invoke("scene.new")
     obj = client.invoke("mesh.add", type="box", name="Wide")["id"]
@@ -449,7 +657,9 @@ def idle(client, folder):
 def main():
     with Client(str(cli)) as client, tempfile.TemporaryDirectory() as directory:
         folder = Path(directory).resolve()
-        checks = [offline, shading, empty_decal, guards, recovery, strokes, faces, photos, resilience, idle]
+        checks = [offline, shading, empty_decal, guards, recovery, strokes, faces, photos, freight, delivery, station, layouts, resilience, idle]
+        if os.environ.get("MESHSHADE_TEST_NO_RADIAL"):
+            checks.remove(station)
         for check in checks:
             if len(sys.argv) < 3 or check.__name__ in sys.argv[2:]:
                 check(client, folder)

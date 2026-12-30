@@ -1,9 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "meshshade/session.hpp"
+#include "walk_layout.hpp"
 #include "parameter_docs.hpp"
 #include "organic.hpp"
 #include "meshshade/surface.hpp"
 #include "meshshade/bim.hpp"
+#include "meshshade/plan.hpp"
+#include "meshshade/facility.hpp"
 #include "meshshade/graph.hpp"
 #include "meshshade/workers.hpp"
 #include "meshshade/boolean.hpp"
@@ -985,6 +988,29 @@ Json describe(const Scene& scene, bool document = false, BinaryWriter* file = nu
         })) result["version"] = 11;
     if (document && std::ranges::any_of(scene.objects, [](const Object& o) { return !o.zones.empty() || o.photos; })) result["version"] = 12;
     if (file) result["version"] = 12;
+    if (scene.plan) {
+        result["version"] = 13;
+        result["plan"] = {{"wall_object", scene.plan->object}, {"definition", scene.plan->definition}};
+        if (scene.plan->facility) {
+            result["version"] = scene.plan->facility->station ? 15 : 14;
+            result["plan"]["bindings"] = scene.plan->facility->ids;
+        }
+    }
+    if (scene.layout && document) {
+        result["version"]=16;
+        result["walk_layout"]={{"catalogue",*scene.layout->catalogue},{"changes",scene.layout->changes}};
+        if (scene.layout->building) {
+            result["version"]=std::ranges::any_of(scene.layout->building->source,
+                [](const auto& entry){return entry.contains("contours");}) ? 18 : 17;
+            result["walk_layout"]["building"]=scene.layout->building->save();
+            if (auto& env=scene.layout->building->envelope)
+                result["version"]=env->explicit_step()?env->step_format():env->subquectometres()?36:env->quectometres()?35:env->rontometres()?34:
+                    env->yoctometres()?33:env->zeptometres()?32:
+                    env->attometres()?31:env->femtometres()?30:
+                    env->picometres()?29:env->nanometres()?28:env->micrometres()?27:env->fine()?26:
+                    env->seal?25:env->connections?24:env->integrity?23:env->topology?22:env->models?21:env->profiles?20:19;
+        }
+    }
     return result;
 }
 
@@ -1043,9 +1069,50 @@ void check_placement(const Object& object) {
 
 Scene load_scene(const Json& data, std::uint64_t& next_id, BinaryReader* file = nullptr) {
     const auto& version = data.at("version");
-    if (!version.is_number_integer() || version < 1 || version > 12 || data.at("units") != "metre")
+    if (!version.is_number_integer() || version < 1 || version > WalkEnvelope::latest_scale().format || data.at("units") != "metre" ||
+        (version>=16)!=data.contains("walk_layout") ||
+        (version>=16 && (version>=17)!=data.at("walk_layout").contains("building")) ||
+        (version >= 13) != data.contains("plan"))
         throw Error("UnsupportedProject", "Unsupported project version or unit system");
     Scene next;
+    if (version>=16) next.layout=std::make_shared<WalkLayout>(data.at("walk_layout"));
+    if (version>=17 && (bool(next.layout->building->envelope)!=(version>=19) ||
+        (version>=19 && next.layout->building->envelope->profiles!=(version>=20)) ||
+        (version>=20 && bool(next.layout->building->envelope->models)!=(version>=21)) ||
+        (version>=19 && next.layout->building->envelope->topology!=(version>=22)) ||
+        (version>=19 && next.layout->building->envelope->integrity!=(version>=23)) ||
+        (version>=19 && bool(next.layout->building->envelope->connections)!=(version>=24)) ||
+        (version>=19 && bool(next.layout->building->envelope->seal)!=(version>=25)) ||
+        (version>=19 && next.layout->building->envelope->fine()!=(version>=26)) ||
+        (version>=19 && next.layout->building->envelope->micrometres()!=(version>=27)) ||
+        (version>=19 && next.layout->building->envelope->nanometres()!=(version>=28)) ||
+        (version>=19 && next.layout->building->envelope->picometres()!=(version>=29)) ||
+        (version>=19 && next.layout->building->envelope->femtometres()!=(version>=30)) ||
+        (version>=19 && next.layout->building->envelope->attometres()!=(version>=31)) ||
+        (version>=19 && next.layout->building->envelope->zeptometres()!=(version>=32)) ||
+        (version>=19 && next.layout->building->envelope->yoctometres()!=(version>=33)) ||
+        (version>=19 && next.layout->building->envelope->rontometres()!=(version>=34)) ||
+        (version>=19 && next.layout->building->envelope->quectometres()!=(version>=35)) ||
+        (version>=19 && next.layout->building->envelope->subquectometres()!=(version>=36)) ||
+        (version>=19 && next.layout->building->envelope->explicit_step()!=(version>=37)) ||
+        (version>=37 && next.layout->building->envelope->step_format()!=version)))
+        throw Error("InvalidProject","Les parois ne correspondent pas au format du projet.");
+    if (version>=17) for (auto& item:next.layout->building->source)
+        if (item.at("type")=="level" && item.contains("contours")!=(version>=18))
+            throw Error("InvalidProject","Les contours ne correspondent pas au format du projet.");
+    if (data.contains("plan")) {
+        const auto& plan = data.at("plan");
+        cymcp::validate(plan.at("wall_object"), id_schema);
+        if (version >= 14) {
+            if (plan.at("definition").at("version")!=std::min(15,version.get<int>())-12)
+                throw Error("InvalidPlan","Inconsistent plan and project versions");
+            Scene generated;
+            construct_facility(generated, plan.at("definition"), nullptr,
+                plan.at("bindings").get<std::map<std::string,std::uint64_t>>());
+            next.plan = generated.plan;
+            if (next.plan->object != plan.at("wall_object")) throw Error("InvalidPlan", "Bad plan owner");
+        } else next.plan = read_plan(plan.at("definition"), plan.at("wall_object").get<std::uint64_t>());
+    }
     if (data.contains("animation")) {
         const auto& range = data.at("animation");
         next.animation.first = animation_integer(range.at("first"), 1, animation_limit);
@@ -1166,7 +1233,10 @@ Scene load_scene(const Json& data, std::uint64_t& next_id, BinaryReader* file = 
             if (body.at("kind") != "none") object.body = std::make_shared<Json>(body);
         }
         set_object_pose(object, read_pose(entry, object_pose(object)));
-        if (object.design && (object.rotation != vec3(0) || object.scale != vec3(1)))
+        if (object.design && (!next.plan || (next.plan->object != object.id &&
+            !(next.plan->facility && next.plan->facility->station && object.design->contains("component") &&
+              next.plan->facility->ids.contains(object.design->at("component").get<std::string>())))) &&
+            (object.rotation != vec3(0) || object.scale != vec3(1)))
             throw Error("InvalidProject", "A procedural or engineering design must be baked before rotating or scaling");
         if (entry.contains("keyframes")) {
             if (object.design) throw Error("InvalidProject", "Bake a design before attaching an animation track");
@@ -1211,6 +1281,7 @@ Scene load_scene(const Json& data, std::uint64_t& next_id, BinaryReader* file = 
     next.selected = selected.get<std::uint64_t>();
     if (next.selected && std::ranges::find(next.objects, next.selected, &Object::id) == next.objects.end())
         throw Error("InvalidProject", "Selected object is missing");
+    check_plan_binding(next);
     if (data.contains("physics")) next.physics = read_physics_cache(next, data.at("physics"));
     if (data.contains("retopology")) next.retopology = read_retopology(data.at("retopology"), next.objects);
     return next;
@@ -1278,7 +1349,7 @@ bool same_drawables(const Scene& first, const Scene& second) {
 }
 
 bool same_document(const Scene& first, const Scene& second) {
-    return first.connections==second.connections && first.physics == second.physics && first.retopology == second.retopology &&
+    return first.layout==second.layout && first.plan == second.plan && first.connections==second.connections && first.physics == second.physics && first.retopology == second.retopology &&
         first.animation == second.animation && first.sky == second.sky && first.lights == second.lights &&
         std::ranges::equal(first.objects, second.objects, [](const Object& a, const Object& b) {
             return a.group==b.group && a.layer_names==b.layer_names && a.support==b.support && a.segments==b.segments && a.rings==b.rings && a.seamless==b.seamless && a.material.gltf==b.material.gltf && a.lod_of==b.lod_of && a.lod_distance==b.lod_distance && a.instance_of==b.instance_of && a.sockets == b.sockets && a.id == b.id && a.name == b.name && a.source == b.source && a.design == b.design &&
@@ -1580,6 +1651,7 @@ bool recall_level(const Object& old, Object& object) {
 }
 
 void Session::prepare(const Scene& base, Scene& next) {
+    check_plan_binding(next, &base);
     for (const auto& object : next.objects) {
         const auto old = std::ranges::find(base.objects, object.id, &Object::id);
         if (old == base.objects.end() || object_pose(*old) != object_pose(object) || old->array_step != object.array_step ||
@@ -2126,6 +2198,9 @@ void Session::register_tools() {
     };
     const Json profile_name{{"type", "string"}, {"minLength", 1}, {"maxLength", 128}};
 #include "session_profiles.inl"
+#include "session_plan.inl"
+#include "session_walk.inl"
+#include "session_building.inl"
 #include "session_decal_tools.inl"
     change("mesh.frame", "Create a hollow frame in the XZ plane with optional clipped corners and UVs.",
         {{"name", profile_name}, {"position", vec_schema()}, {"dimensions", vec_schema(.001f, 10000)},
@@ -3060,6 +3135,21 @@ void Session::register_engineering() {
                 const auto key = params.value("opening", 0u);
                 const auto found = std::ranges::find_if(openings, [=](const Json& entry) { return entry.at("id") == key; });
                 if (key && found == openings.end()) throw Error("OpeningNotFound", "The wall has no opening with that ID");
+                if (const auto* bay = bound_bay(next, object.id)) {
+                    if (remove || key != 1)
+                        throw Error("PlanOwner", "The delivery route requires its original opening");
+                    edit_plan(next, Json::array({{{"id", bay->opening}, {"width", params.at("width")},
+                        {"center_from_start", params.at("offset").get<double>() + params.at("width").get<double>() * .5},
+                        {"height", params.at("height")}, {"sill", params.at("sill")}}}));
+                    if (params.contains("name") && !next.plan->facility) {
+                        auto updated = *object.design;
+                        updated["openings"][0]["name"] = params.at("name");
+                        object.design = std::make_shared<const Json>(std::move(updated));
+                    }
+                    auto result = describe(object);
+                    commit(std::move(next));
+                    return result;
+                }
                 if (remove) {
                     openings.erase(found);
                 } else {
@@ -3090,11 +3180,16 @@ void Session::register_engineering() {
         [this](const Json& params, const cymcp::CallContext& context) {
             Json objects = Json::array();
             const auto storey = params.value("storey", "Level 0");
-            for (const auto& object : snapshot().objects) {
+            const auto scene=snapshot();
+            if (scene.plan && scene.plan->facility)
+                throw Error("PlanFormat","Use plan.section or mesh.export for a construction with slab reservations");
+            for (const auto& object : scene.objects) {
                 if (object.source != "bim" || !object.design || !object.design->value("parametric", false))
                     continue;
                 const auto level = object.design->value("storey", Json{{"name", "Level 0"}, {"elevation", 0}});
                 if (level.at("name") != storey) continue;
+                if (object.rotation != vec3(0))
+                    throw Error("PlanFormat", "SVG storeys require axis-aligned walls. Use the local plan section for a rotated bay");
                 objects.push_back({{"name", object.name}, {"kind", object.design->at("class")},
                     {"size", array(object.dimensions)}, {"center", array(object.position)},
                     {"elevation", level.at("elevation")}, {"axis", object.design->value("axis", "x")},
@@ -3190,6 +3285,10 @@ void Session::register_engineering() {
                                [](unsigned char value) { return static_cast<char>(std::tolower(value)); });
                 auto scene = snapshot();
                 const auto selected = params.value("id", std::uint64_t{});
+                if (ifc && scene.plan && scene.plan->facility)
+                    throw Error("PlanFormat", "Use mesh.export for a construction with slab reservations");
+                if (ifc && scene.plan && scene.plan->yaw != 0 && (!selected || selected == scene.plan->object))
+                    throw Error("PlanFormat", "IFC requires an axis-aligned BIM wall. Use mesh.export for a rotated bay");
                 if (params.contains("local_fbx_name")) {
                     if (extension!=".fbx" || !selected) throw Error("Export","Local FBX needs a single selected source");
                     auto& obj=find_object(scene,params);

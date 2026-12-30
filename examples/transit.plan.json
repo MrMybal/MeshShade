@@ -1,0 +1,38 @@
+{
+  "schema": "meshshade.plan",
+  "version": 1,
+  "unit": "m",
+  "up": "Z",
+  "frames": [
+    {"id": "escale", "origin": [0, 0, 0], "yaw_deg": 0}
+  ],
+  "levels": [
+    {"id": "transit", "frame": "escale", "elevation": -54}
+  ],
+  "walls": [
+    {
+      "id": "w17", "level": "transit",
+      "start_xy": [257, -18.68], "end_xy": [273, -18.68],
+      "thickness": 0.4, "height": 6
+    }
+  ],
+  "openings": [
+    {
+      "id": "o17", "host": "w17", "center_from_start": 8,
+      "width": 10, "height": 5.4, "sill": 0
+    }
+  ],
+  "loads": [
+    {
+      "id": "p20", "size_xy": [6.56, 2.92],
+      "clearance_half_xy": [3.37, 1.6], "clearance_z": [0.181, 3.42]
+    }
+  ],
+  "routes": [
+    {
+      "id": "r17", "frame": "escale", "mode": "freight",
+      "load": "p20", "via_opening": "o17", "yaw_deg": 0,
+      "points": [[265, -36.5, -54], [265, -12.68, -54]]
+    }
+  ]
+}

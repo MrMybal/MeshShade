@@ -57,6 +57,9 @@
             }
             ImGui::Separator();
             if (ImGui::MenuItem("Load study scene", nullptr, false, !file_job.valid())) request_project(ProjectAction::demo);
+            std::error_code ec;
+            if (!file_job.valid() && std::filesystem::is_regular_file(visit_path(),ec) &&
+                ImGui::MenuItem("Visite à pied", "F9")) enter_visit();
 #ifdef _WIN32
             if (ImGui::MenuItem("Documentation", "F1")) open_documentation();
 #endif

@@ -11,8 +11,8 @@
     </td>
     <td width="300" align="right" valign="top">
       <p><sub>Application license</sub><br><a href="LICENSE"><strong>GPL-3.0-or-later</strong></a></p>
-      <p><sub>Version</sub><br><a href="CHANGELOG.md"><strong>0.18.0</strong></a><br><strong>In development</strong></p>
-      <p><a href="https://github.com/MrMybal/MeshShade/releases/tag/v0.18.0"><strong>Release files</strong></a><br><sub>Windows x64 · Linux x64</sub></p>
+      <p><sub>Version</sub><br><a href="CHANGELOG.md"><strong>0.19.0</strong></a><br><strong>In development</strong></p>
+      <p><a href="https://github.com/MrMybal/MeshShade/releases/tag/v0.19.0"><strong>Release files</strong></a><br><sub>Windows x64 · Linux x64</sub></p>
     </td>
   </tr>
 </table>
@@ -25,7 +25,7 @@
 
 MeshShade is a native C++20 and Vulkan 3D editor for artists, technical designers and developers who want to work on the same model from the viewport, scripts or an MCP client.
 
-MeshShade 0.18.0 reopens projects affected by UV seams, handles long sequences of Boolean cuts and keeps Shaderixel relief in GLB files. Run `material.audit` before export to find missing images or textures without UVs. [Release notes](VERSION.md)
+MeshShade 0.19.0 lets you edit a multilevel plan and explore it at eye level. Collisions and route guidance follow changes to the geometry. [Release notes](VERSION.md)
 
 ![MeshShade retopology workspace with the projected cage and editing tools](.CyDocBuild/assets/workspace.png)
 
@@ -41,13 +41,13 @@ MeshShade 0.18.0 reopens projects affected by UV seams, handles long sequences o
 
 ## Installation
 
-Download the Windows x64 offline setup, the Linux x64 .run or .deb, or the complete `*-portable.zip`. Linux targets Ubuntu 24.04-compatible systems. Both platforms need a Vulkan 1.1-capable driver. [Release files](https://github.com/MrMybal/MeshShade/releases/tag/v0.18.0)
+Download the Windows x64 offline setup, the Linux x64 .run or .deb, or the complete `*-portable.zip`. Linux targets Ubuntu 24.04-compatible systems. Both platforms need a Vulkan 1.1-capable driver. [Release files](https://github.com/MrMybal/MeshShade/releases/tag/v0.19.0)
 
 On Windows, the setup offers `%LOCALAPPDATA%\Programs\MeshShade` for the current user. You can choose another empty folder where you have write access. For portable use, extract the full archive and launch **MeshShade.exe** on Windows or **MeshShade** on Linux. Install Blender separately for Blender-backed tools.
 
-**Updating from 0.17.0?** Save your work and choose **File → Check for updates… → Open CyInstaller**. For a Debian package, install the new `.deb` over the existing package.
+**Updating from 0.18.0?** Save your work and choose **File → Check for updates… → Open CyInstaller**. For a Debian package, install the new `.deb` over the existing package.
 
-CyInstaller checks each download against its SHA-256 checksum over HTTPS. Existing signed Windows 0.10.1 installations require uninstalling while keeping configuration and data, followed by the 0.18.0 offline setup. [Installation and migration manual](Documentation/Documentation.html#/en/install)
+CyInstaller checks each download against its SHA-256 checksum over HTTPS. Existing signed Windows 0.10.1 installations require uninstalling while keeping configuration and data, followed by the 0.19.0 offline setup. [Installation and migration manual](Documentation/Documentation.html#/en/install)
 
 ## Build from source
 
@@ -77,7 +77,7 @@ Use CyInstaller 0.1.1 and verify its download checksums before running the nativ
 
 ```sh
 python3 scripts/package-cyinstaller.py build --app-dir build/stage --out out/linux-x64 --engine ./tools/cyinstall
-python3 scripts/package-cyinstaller.py merge out/win-x64 out/linux-x64 --out out/v0.18.0 --engine ./tools/cyinstall
+python3 scripts/package-cyinstaller.py merge out/win-x64 out/linux-x64 --out out/v0.19.0 --engine ./tools/cyinstall
 ```
 
 </details>

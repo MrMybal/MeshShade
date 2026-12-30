@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "meshshade/geometry.hpp"
+#include "walk_integrity.hpp"
 #include "organic.hpp"
 #include "parallel.hpp"
 #include "weld.hpp"
@@ -562,6 +563,7 @@ std::vector<std::uint32_t> orientation_plan(const Mesh& mesh, const cymcp::Cance
 }
 #include "quality.inl"
 #include "crossing.inl"
+#include "walk_integrity.inl"
 #include "quality_uv.inl"
 #include "organic.inl"
 #include "compare_views.inl"
