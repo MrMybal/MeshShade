@@ -462,7 +462,7 @@ def layouts(client, folder):
         else:
             replay([[1260,412],[1403,538],[1190,593]])  # crew path
             replay([[1365,413]])                       # cargo gauge
-            closed=replay([[1221,608]],True)
+            closed=replay([[1280,608]],True)  # Click the label, clear of the variable-width route button.
             assert not closed["plan"]["definition"]["openings"][0]["open"]
     print("Both facilities, storey filter, section, crew path and cargo gate verified")
 
